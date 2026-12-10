@@ -32,10 +32,18 @@ function base64UrlEncode(str: string): string {
     .replace(/=+$/, "");
 }
 
+function normalizeCrlf(input: string): string {
+  return input.replace(/\r\n|\r|\n/g, "\r\n");
+}
+
+function sanitizeHeaderValue(value: string): string {
+  return value.replace(/[\r\n]+/g, " ").trim();
+}
+
 function htmlToPlainText(html: string): string {
   return html
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/p>/gi, "\n\n")
+    .replace(/<br\s*\/?>/gi, "\r\n")
+    .replace(/<\/p>/gi, "\r\n\r\n")
     .replace(/<[^>]+>/g, "")
     .replace(/&nbsp;/g, " ")
     .replace(/&amp;/g, "&")
@@ -98,29 +106,30 @@ function generateMessageId(from: string): string {
 }
 
 export function buildRawEmail(draft: EmailDraft): string {
-  const messageId = generateMessageId(draft.from);
+  const from = sanitizeHeaderValue(draft.from);
+  const messageId = generateMessageId(from);
   const lines: string[] = [
-    `From: ${draft.from}`,
-    `To: ${draft.to.join(", ")}`,
+    `From: ${from}`,
+    `To: ${draft.to.map(sanitizeHeaderValue).join(", ")}`,
   ];
 
   if (draft.cc && draft.cc.length > 0) {
-    lines.push(`Cc: ${draft.cc.join(", ")}`);
+    lines.push(`Cc: ${draft.cc.map(sanitizeHeaderValue).join(", ")}`);
   }
   if (draft.bcc && draft.bcc.length > 0) {
-    lines.push(`Bcc: ${draft.bcc.join(", ")}`);
+    lines.push(`Bcc: ${draft.bcc.map(sanitizeHeaderValue).join(", ")}`);
   }
 
   lines.push(`Date: ${new Date().toUTCString()}`);
   lines.push(`Message-ID: ${messageId}`);
-  lines.push(`Subject: ${draft.subject}`);
+  lines.push(`Subject: ${sanitizeHeaderValue(draft.subject)}`);
   lines.push(`MIME-Version: 1.0`);
 
   if (draft.inReplyTo) {
-    lines.push(`In-Reply-To: ${draft.inReplyTo}`);
+    lines.push(`In-Reply-To: ${sanitizeHeaderValue(draft.inReplyTo)}`);
   }
   if (draft.references) {
-    lines.push(`References: ${draft.references}`);
+    lines.push(`References: ${sanitizeHeaderValue(draft.references)}`);
   }
 
   const { html: processedHtml, images: inlineImages } = extractInlineImages(draft.htmlBody);
@@ -152,13 +161,14 @@ export function buildRawEmail(draft: EmailDraft): string {
       // Inline image parts
       for (const img of inlineImages) {
         lines.push(`--${relatedBoundary}`);
-        lines.push(`Content-Type: ${img.mimeType}`);
+        lines.push(`Content-Type: ${sanitizeHeaderValue(img.mimeType)}`);
         lines.push("Content-Transfer-Encoding: base64");
         lines.push(`Content-ID: <${img.cid}>`);
         lines.push("Content-Disposition: inline");
         lines.push("");
-        for (let i = 0; i < img.base64.length; i += 76) {
-          lines.push(img.base64.slice(i, i + 76));
+        const cleanBase64 = img.base64.replace(/\s+/g, "");
+        for (let i = 0; i < cleanBase64.length; i += 76) {
+          lines.push(cleanBase64.slice(i, i + 76));
         }
         lines.push("");
       }
@@ -174,12 +184,13 @@ export function buildRawEmail(draft: EmailDraft): string {
       lines.push("");
       // Attachment parts
       for (const att of draft.attachments!) {
+        const cleanFilename = sanitizeHeaderValue(att.filename).replace(/"/g, "'");
         lines.push(`--${mixedBoundary}`);
-        lines.push(`Content-Type: ${att.mimeType}; name="${att.filename}"`);
+        lines.push(`Content-Type: ${sanitizeHeaderValue(att.mimeType)}; name="${cleanFilename}"`);
         lines.push("Content-Transfer-Encoding: base64");
-        lines.push(`Content-Disposition: attachment; filename="${att.filename}"`);
+        lines.push(`Content-Disposition: attachment; filename="${cleanFilename}"`);
         lines.push("");
-        const raw = att.content;
+        const raw = att.content.replace(/\s+/g, "");
         for (let i = 0; i < raw.length; i += 76) {
           lines.push(raw.slice(i, i + 76));
         }
@@ -194,5 +205,5 @@ export function buildRawEmail(draft: EmailDraft): string {
     lines.push(...buildAlternativePart(altBoundary, processedHtml));
   }
 
-  return base64UrlEncode(lines.join("\r\n"));
+  return base64UrlEncode(normalizeCrlf(lines.join("\r\n")));
 }

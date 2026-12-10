@@ -22,6 +22,7 @@ import { AiTaskExtractDialog } from "@/components/tasks/AiTaskExtractDialog";
 import { ErrorBoundary } from "@/components/ui/ErrorBoundary";
 import { MessageSkeleton } from "@/components/ui/Skeleton";
 import { RawMessageModal } from "./RawMessageModal";
+import { buildForwardQuoteHtml, buildReplyQuoteHtml } from "@/components/composer/editorConfig";
 
 interface ThreadViewProps {
   thread: Thread;
@@ -64,6 +65,8 @@ export function ThreadView({ thread }: ThreadViewProps) {
   const taskSidebarVisible = useUIStore((s) => s.taskSidebarVisible);
   const [showTaskExtract, setShowTaskExtract] = useState(false);
   const updateThread = useThreadStore((s) => s.updateThread);
+  const searchMessageIds = useThreadStore((s) => s.searchMessageIds);
+  const targetMessage = useThreadStore((s) => s.targetMessage);
   const [messages, setMessages] = useState<DbMessage[]>([]);
   const [loading, setLoading] = useState(true);
   const markedReadRef = useRef<string | null>(null);
@@ -129,6 +132,15 @@ export function ThreadView({ thread }: ThreadViewProps) {
   const openComposer = useComposerStore((s) => s.openComposer);
   const openMenu = useContextMenuStore((s) => s.openMenu);
   const defaultReplyMode = useUIStore((s) => s.defaultReplyMode);
+  const targetMessageId =
+    searchMessageIds?.get(thread.id) ??
+    (targetMessage?.threadId === thread.id ? targetMessage.messageId : null) ??
+    thread.pickedMessageId ??
+    null;
+  const matchedMsgIdx = targetMessageId
+    ? messages.findIndex((m) => m.id === targetMessageId)
+    : -1;
+  const defaultExpandedIdx = matchedMsgIdx >= 0 ? matchedMsgIdx : messages.length - 1;
   const lastMessage = messages[messages.length - 1];
 
   const handleReply = useCallback(() => {
@@ -138,7 +150,7 @@ export function ThreadView({ thread }: ThreadViewProps) {
       mode: "reply",
       to: replyTo ? [replyTo] : [],
       subject: `Re: ${lastMessage.subject ?? ""}`,
-      bodyHtml: buildQuote(lastMessage),
+      bodyHtml: buildReplyQuoteHtml(lastMessage),
       threadId: lastMessage.thread_id,
       inReplyToMessageId: lastMessage.id,
     });
@@ -161,7 +173,7 @@ export function ThreadView({ thread }: ThreadViewProps) {
       to: Array.from(allRecipients),
       cc: ccList,
       subject: `Re: ${lastMessage.subject ?? ""}`,
-      bodyHtml: buildQuote(lastMessage),
+      bodyHtml: buildReplyQuoteHtml(lastMessage),
       threadId: lastMessage.thread_id,
       inReplyToMessageId: lastMessage.id,
     });
@@ -173,7 +185,7 @@ export function ThreadView({ thread }: ThreadViewProps) {
       mode: "forward",
       to: [],
       subject: `Fwd: ${lastMessage.subject ?? ""}`,
-      bodyHtml: buildForwardQuote(lastMessage),
+      bodyHtml: buildForwardQuoteHtml(lastMessage),
       threadId: lastMessage.thread_id,
       inReplyToMessageId: lastMessage.id,
     });
@@ -238,6 +250,13 @@ export function ThreadView({ thread }: ThreadViewProps) {
       messageRefs.current[focusedMsgIdx]!.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
   }, [focusedMsgIdx]);
+
+  // Scroll the clicked/target message into view when opening a grouped thread
+  useEffect(() => {
+    if (!loading && matchedMsgIdx >= 0 && messages.length > 1 && messageRefs.current[matchedMsgIdx]) {
+      messageRefs.current[matchedMsgIdx]!.scrollIntoView({ behavior: "auto", block: "nearest" });
+    }
+  }, [loading, thread.id, matchedMsgIdx, messages.length]);
 
   // Arrow key handler for message navigation (only in full-screen thread view)
   // In split-pane mode, arrows navigate the thread list instead (handled by useKeyboardShortcuts)
@@ -431,6 +450,7 @@ export function ThreadView({ thread }: ThreadViewProps) {
                 ref={(el) => { messageRefs.current[i] = el; }}
                 message={msg}
                 isLast={i === messages.length - 1}
+                defaultExpanded={i === defaultExpandedIdx}
                 focused={i === focusedMsgIdx}
                 blockImages={blockImages}
                 senderAllowlisted={msg.from_address ? allowlistedSenders.has(msg.from_address) : false}
@@ -513,19 +533,4 @@ export function ThreadView({ thread }: ThreadViewProps) {
       )}
     </div>
   );
-}
-
-function buildQuote(msg: DbMessage): string {
-  const date = new Date(msg.date).toLocaleString();
-  const from = msg.from_name
-    ? `${escapeHtml(msg.from_name)} &lt;${escapeHtml(msg.from_address ?? "")}&gt;`
-    : escapeHtml(msg.from_address ?? "Unknown");
-  const body = msg.body_html ? sanitizeHtml(msg.body_html) : escapeHtml(msg.body_text ?? "");
-  return `<br><br><div style="border-left:2px solid #ccc;padding-left:12px;margin-left:0;color:#666">On ${date}, ${from} wrote:<br>${body}</div>`;
-}
-
-function buildForwardQuote(msg: DbMessage): string {
-  const date = new Date(msg.date).toLocaleString();
-  const body = msg.body_html ? sanitizeHtml(msg.body_html) : escapeHtml(msg.body_text ?? "");
-  return `<br><br>---------- Forwarded message ---------<br>From: ${escapeHtml(msg.from_name ?? "")} &lt;${escapeHtml(msg.from_address ?? "")}&gt;<br>Date: ${date}<br>Subject: ${escapeHtml(msg.subject ?? "")}<br>To: ${escapeHtml(msg.to_addresses ?? "")}<br><br>${body}`;
 }

@@ -5,9 +5,10 @@ import { Modal } from "@/components/ui/Modal";
 interface SetupClientIdProps {
   onComplete: () => void;
   onCancel: () => void;
+  onUseGmailImap?: () => void;
 }
 
-export function SetupClientId({ onComplete, onCancel }: SetupClientIdProps) {
+export function SetupClientId({ onComplete, onCancel, onUseGmailImap }: SetupClientIdProps) {
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
   const [saving, setSaving] = useState(false);
@@ -70,20 +71,33 @@ export function SetupClientId({ onComplete, onCancel }: SetupClientIdProps) {
           Required for Web application credentials
         </p>
 
-        <div className="flex gap-3 justify-end">
-          <button
-            onClick={onCancel}
-            className="px-4 py-2 text-sm text-text-secondary hover:text-text-primary transition-colors"
-          >
-            Cancel
-          </button>
-          <button
-            onClick={handleSave}
-            disabled={!clientId.trim() || !clientSecret.trim() || saving}
-            className="px-4 py-2 text-sm bg-accent text-white rounded-lg hover:bg-accent-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            {saving ? "Saving..." : "Save & Continue"}
-          </button>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {onUseGmailImap ? (
+            <button
+              type="button"
+              onClick={onUseGmailImap}
+              className="text-xs text-accent hover:underline"
+            >
+              Use Gmail IMAP (App Password, no Client ID)
+            </button>
+          ) : (
+            <div />
+          )}
+          <div className="flex gap-3">
+            <button
+              onClick={onCancel}
+              className="px-4 py-2 text-sm text-text-secondary hover:text-text-primary transition-colors"
+            >
+              Cancel
+            </button>
+            <button
+              onClick={handleSave}
+              disabled={!clientId.trim() || !clientSecret.trim() || saving}
+              className="px-4 py-2 text-sm bg-accent text-white rounded-lg hover:bg-accent-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {saving ? "Saving..." : "Save & Continue"}
+            </button>
+          </div>
         </div>
       </div>
     </Modal>

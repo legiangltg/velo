@@ -6,6 +6,7 @@ import {
   discoverSettings,
   getDefaultSmtpPort,
   getDefaultImapPort,
+  getExchangeOnlineSettings,
 } from "./autoDiscovery";
 
 describe("extractDomain", () => {
@@ -43,13 +44,30 @@ describe("extractDomain", () => {
 });
 
 describe("findWellKnownProvider", () => {
+  it("returns settings for gmail.com and googlemail.com", () => {
+    for (const domain of ["gmail.com", "googlemail.com"]) {
+      const result = findWellKnownProvider(domain);
+      expect(result).not.toBeNull();
+      expect(result!.settings).toEqual({
+        imapHost: "imap.gmail.com",
+        imapPort: 993,
+        imapSecurity: "ssl",
+        smtpHost: "smtp.gmail.com",
+        smtpPort: 465,
+        smtpSecurity: "ssl",
+      });
+      expect(result!.authMethods).toEqual(["password", "oauth2"]);
+      expect(result!.oauthProviderId).toBe("google");
+    }
+  });
+
   it("returns settings for outlook.com", () => {
     const result = findWellKnownProvider("outlook.com");
     expect(result).not.toBeNull();
     expect(result!.settings.imapHost).toBe("imap-mail.outlook.com");
     expect(result!.settings.smtpHost).toBe("smtp-mail.outlook.com");
     expect(result!.settings.smtpPort).toBe(587);
-    expect(result!.authMethods).toEqual(["oauth2"]);
+    expect(result!.authMethods).toEqual(["oauth2", "password"]);
     expect(result!.oauthProviderId).toBe("microsoft");
   });
 
@@ -172,6 +190,24 @@ describe("discoverSettings", () => {
     const result = discoverSettings("user@me.com");
     expect(result).not.toBeNull();
     expect(result!.settings.imapHost).toBe("imap.mail.me.com");
+  });
+
+  it("discovers Exchange Online settings for onmicrosoft.com subdomains", () => {
+    const result = discoverSettings("alice@contoso.onmicrosoft.com");
+    expect(result).not.toBeNull();
+    expect(result!.settings.imapHost).toBe("outlook.office365.com");
+    expect(result!.settings.imapPort).toBe(993);
+    expect(result!.settings.smtpHost).toBe("smtp.office365.com");
+    expect(result!.settings.smtpPort).toBe(587);
+    expect(result!.settings.smtpSecurity).toBe("starttls");
+    expect(result!.authMethods).toEqual(["oauth2", "password"]);
+    expect(result!.oauthProviderId).toBe("microsoft");
+  });
+
+  it("returns Exchange Online defaults via getExchangeOnlineSettings", () => {
+    const s = getExchangeOnlineSettings();
+    expect(s.imapHost).toBe("outlook.office365.com");
+    expect(s.smtpHost).toBe("smtp.office365.com");
   });
 });
 

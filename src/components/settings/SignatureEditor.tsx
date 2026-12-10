@@ -7,6 +7,7 @@ import { Trash2, Pencil, Code } from "lucide-react";
 import { TextField } from "@/components/ui/TextField";
 import { EditorToolbar } from "@/components/composer/EditorToolbar";
 import { useAccountStore } from "@/stores/accountStore";
+import { sanitizeHtml } from "@/utils/sanitize";
 import {
   getSignaturesForAccount,
   insertSignature,
@@ -14,6 +15,10 @@ import {
   deleteSignature,
   type DbSignature,
 } from "@/services/db/signatures";
+
+function hasRichHtmlMarkup(html: string): boolean {
+  return /<(table|thead|tbody|tr|td|th|div|span|font|center|style)\b|\sstyle\s*=/i.test(html);
+}
 
 export function SignatureEditor() {
   const activeAccountId = useAccountStore((s) => s.activeAccountId);
@@ -96,8 +101,14 @@ export function SignatureEditor() {
     setEditingId(sig.id);
     setName(sig.name);
     setIsDefault(sig.is_default === 1);
+    setRawHtml(sig.body_html);
     setShowForm(true);
-    editor?.commands.setContent(sig.body_html);
+    if (hasRichHtmlMarkup(sig.body_html)) {
+      setIsHtmlMode(true);
+    } else {
+      setIsHtmlMode(false);
+      editor?.commands.setContent(sig.body_html);
+    }
   }, [editor]);
 
   const handleDelete = useCallback(async (id: string) => {
@@ -111,32 +122,43 @@ export function SignatureEditor() {
       {signatures.map((sig) => (
         <div
           key={sig.id}
-          className="flex items-center justify-between py-2 px-3 bg-bg-secondary rounded-md"
+          className="py-2.5 px-3 bg-bg-secondary rounded-md"
         >
-          <div className="flex-1 min-w-0">
-            <div className="text-sm font-medium text-text-primary flex items-center gap-2">
-              {sig.name}
-              {sig.is_default === 1 && (
-                <span className="text-[0.625rem] bg-accent/10 text-accent px-1.5 py-0.5 rounded">
-                  Default
-                </span>
-              )}
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex-1 min-w-0">
+              <div className="text-sm font-medium text-text-primary flex items-center gap-2">
+                {sig.name}
+                {sig.is_default === 1 && (
+                  <span className="text-[0.625rem] bg-accent/10 text-accent px-1.5 py-0.5 rounded">
+                    Default
+                  </span>
+                )}
+              </div>
+            </div>
+            <div className="flex items-center gap-1">
+              <button
+                onClick={() => handleEdit(sig)}
+                className="p-1 text-text-tertiary hover:text-text-primary"
+                title="Edit signature"
+              >
+                <Pencil size={13} />
+              </button>
+              <button
+                onClick={() => handleDelete(sig.id)}
+                className="p-1 text-text-tertiary hover:text-danger"
+                title="Delete signature"
+              >
+                <Trash2 size={13} />
+              </button>
             </div>
           </div>
-          <div className="flex items-center gap-1">
-            <button
-              onClick={() => handleEdit(sig)}
-              className="p-1 text-text-tertiary hover:text-text-primary"
-            >
-              <Pencil size={13} />
-            </button>
-            <button
-              onClick={() => handleDelete(sig.id)}
-              className="p-1 text-text-tertiary hover:text-danger"
-            >
-              <Trash2 size={13} />
-            </button>
-          </div>
+          {sig.body_html && sig.body_html !== "<p></p>" && (
+            <div
+              data-testid={`signature-preview-${sig.id}`}
+              className="mt-2 pt-2 border-t border-border-secondary prose prose-sm max-w-none text-xs text-text-primary overflow-x-auto"
+              dangerouslySetInnerHTML={{ __html: sanitizeHtml(sig.body_html) }}
+            />
+          )}
         </div>
       ))}
 
@@ -158,19 +180,39 @@ export function SignatureEditor() {
               <button
                 type="button"
                 onClick={toggleHtmlMode}
-                className={`p-1.5 mr-1 rounded transition-colors ${isHtmlMode ? "text-accent bg-accent/10" : "text-text-tertiary hover:text-text-primary"}`}
+                className={`flex items-center gap-1 px-2 py-1 mr-1 text-[0.6875rem] font-medium rounded transition-colors ${isHtmlMode ? "text-accent bg-accent/10" : "text-text-tertiary hover:text-text-primary"}`}
                 title={isHtmlMode ? "Switch to visual editor" : "Edit HTML source"}
               >
-                <Code size={14} />
+                <Code size={13} />
+                <span>{isHtmlMode ? "Visual" : "HTML"}</span>
               </button>
             </div>
             {isHtmlMode ? (
-              <textarea
-                value={rawHtml}
-                onChange={(e) => setRawHtml(e.target.value)}
-                className="w-full px-3 py-2 min-h-[80px] bg-bg-tertiary text-text-primary text-xs font-mono focus:outline-none resize-y"
-                spellCheck={false}
-              />
+              <div>
+                <textarea
+                  value={rawHtml}
+                  onChange={(e) => setRawHtml(e.target.value)}
+                  placeholder="Paste or write HTML signature (e.g. <table>, <b>, <a>, <img>)..."
+                  className="w-full px-3 py-2 min-h-[100px] bg-bg-tertiary text-text-primary text-xs font-mono focus:outline-none resize-y"
+                  spellCheck={false}
+                />
+                <div className="border-t border-border-primary bg-bg-primary px-3 py-2">
+                  <div className="text-[0.625rem] uppercase tracking-wider text-text-tertiary mb-1">
+                    Preview
+                  </div>
+                  {rawHtml.trim() ? (
+                    <div
+                      data-testid="signature-html-preview"
+                      className="prose prose-sm max-w-none text-xs text-text-primary overflow-x-auto"
+                      dangerouslySetInnerHTML={{ __html: sanitizeHtml(rawHtml) }}
+                    />
+                  ) : (
+                    <div className="text-xs text-text-tertiary italic">
+                      Enter HTML above to preview your signature
+                    </div>
+                  )}
+                </div>
+              </div>
             ) : (
               <EditorContent editor={editor} />
             )}

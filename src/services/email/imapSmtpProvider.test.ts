@@ -38,10 +38,14 @@ vi.mock("../imap/tauriCommands", () => ({
 
 vi.mock("../imap/messageHelper", () => ({
   findSpecialFolder: vi.fn(),
+  resolveFolderPathForLabel: vi.fn((_acc, folder) =>
+    Promise.resolve(folder === "folder-UPS" ? "UPS" : folder),
+  ),
 }));
 
 vi.mock("../db/messages", () => ({
   upsertMessage: vi.fn(),
+  getMessagesForThread: vi.fn().mockResolvedValue([]),
 }));
 
 vi.mock("../db/threads", () => ({
@@ -63,8 +67,8 @@ import {
   smtpSendEmail,
   smtpTestConnection,
 } from "../imap/tauriCommands";
-import { findSpecialFolder } from "../imap/messageHelper";
-import { upsertMessage } from "../db/messages";
+import { findSpecialFolder, resolveFolderPathForLabel } from "../imap/messageHelper";
+import { upsertMessage, getMessagesForThread } from "../db/messages";
 import { upsertThread, setThreadLabels, getThreadLabelIds } from "../db/threads";
 
 const mockImapConfig = {
@@ -273,6 +277,21 @@ describe("ImapSmtpProvider", () => {
     });
   });
 
+  describe("untrash", () => {
+    it("moves messages from Trash back to INBOX", async () => {
+      vi.mocked(imapMoveMessages).mockResolvedValue(undefined);
+
+      await provider.untrash("thread-1", ["imap-acc-1-Deleted Items-100"]);
+
+      expect(imapMoveMessages).toHaveBeenCalledWith(
+        mockImapConfig,
+        "Deleted Items",
+        [100],
+        "INBOX",
+      );
+    });
+  });
+
   describe("permanentDelete", () => {
     it("calls imapDeleteMessages for each folder group", async () => {
       vi.mocked(imapDeleteMessages).mockResolvedValue(undefined);
@@ -396,6 +415,23 @@ describe("ImapSmtpProvider", () => {
       );
 
       expect(imapMoveMessages).not.toHaveBeenCalled();
+    });
+
+    it("resolves label ID to IMAP folder path and looks up DB messages when messageIds is empty", async () => {
+      vi.mocked(getMessagesForThread).mockResolvedValueOnce([
+        { imap_folder: "INBOX", imap_uid: 77 } as never,
+      ]);
+      vi.mocked(imapMoveMessages).mockResolvedValue(undefined);
+
+      await provider.moveToFolder("thread-1", [], "folder-UPS");
+
+      expect(resolveFolderPathForLabel).toHaveBeenCalledWith("acc-1", "folder-UPS");
+      expect(imapMoveMessages).toHaveBeenCalledWith(
+        mockImapConfig,
+        "INBOX",
+        [77],
+        "UPS",
+      );
     });
   });
 
@@ -546,13 +582,22 @@ describe("ImapSmtpProvider", () => {
         "(\\Draft)",
       );
     });
+
+    it("returns real IMAP message ID when imapAppendMessage resolves appended UID", async () => {
+      vi.mocked(findSpecialFolder).mockResolvedValue("Drafts");
+      vi.mocked(imapAppendMessage).mockResolvedValue(501);
+
+      const result = await provider.createDraft("base64data");
+
+      expect(result.draftId).toBe("imap-acc-1-Drafts-501");
+    });
   });
 
   describe("updateDraft", () => {
-    it("deletes old draft and creates new one", async () => {
+    it("deletes old draft and returns updated UID draft ID when resolved", async () => {
       vi.mocked(findSpecialFolder).mockResolvedValue("Drafts");
       vi.mocked(imapDeleteMessages).mockResolvedValue(undefined);
-      vi.mocked(imapAppendMessage).mockResolvedValue(undefined);
+      vi.mocked(imapAppendMessage).mockResolvedValue(502);
 
       const result = await provider.updateDraft(
         "imap-acc-1-Drafts-500",
@@ -572,7 +617,7 @@ describe("ImapSmtpProvider", () => {
         "newBase64data",
         "(\\Draft)",
       );
-      expect(result.draftId).toMatch(/^imap-draft-/);
+      expect(result.draftId).toBe("imap-acc-1-Drafts-502");
     });
   });
 

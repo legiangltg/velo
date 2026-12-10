@@ -6,10 +6,17 @@ import { useAccountStore } from "@/stores/accountStore";
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 let unsubscribe: (() => void) | null = null;
 let currentAccountId: string | null = null;
+let isSaveInFlight = false;
+let pendingSaveRequested = false;
 
 const DEBOUNCE_MS = 3000;
 
 async function saveDraft(): Promise<void> {
+  if (isSaveInFlight) {
+    pendingSaveRequested = true;
+    return;
+  }
+
   const state = useComposerStore.getState();
   // Capture the accountId at save time to avoid mismatch if user switches accounts during debounce
   const accountId = currentAccountId;
@@ -22,14 +29,18 @@ async function saveDraft(): Promise<void> {
   // Don't save empty drafts
   if (!state.bodyHtml && !state.subject && state.to.length === 0) return;
 
+  isSaveInFlight = true;
   state.setIsSaving(true);
 
   try {
     const raw = buildRawEmail({
       from: account.email,
       to: state.to.length > 0 ? state.to : [""],
+      cc: state.cc.length > 0 ? state.cc : undefined,
+      bcc: state.bcc.length > 0 ? state.bcc : undefined,
       subject: state.subject,
       htmlBody: state.bodyHtml,
+      inReplyTo: state.inReplyToMessageId ?? undefined,
       threadId: state.threadId ?? undefined,
       attachments: state.attachments.length > 0
         ? state.attachments.map((a) => ({
@@ -40,20 +51,25 @@ async function saveDraft(): Promise<void> {
         : undefined,
     });
 
-    if (state.draftId) {
-      await updateDraftAction(accountId, state.draftId, raw, state.threadId ?? undefined);
-    } else {
-      const result = await createDraftAction(accountId, raw, state.threadId ?? undefined);
-      if (result.data && typeof result.data === "object" && "draftId" in result.data) {
-        state.setDraftId((result.data as { draftId: string }).draftId);
-      }
+    const latestDraftId = useComposerStore.getState().draftId;
+    const result = latestDraftId
+      ? await updateDraftAction(accountId, latestDraftId, raw, state.threadId ?? undefined)
+      : await createDraftAction(accountId, raw, state.threadId ?? undefined);
+
+    if (result.data && typeof result.data === "object" && "draftId" in result.data) {
+      useComposerStore.getState().setDraftId((result.data as { draftId: string }).draftId);
     }
 
-    state.setLastSavedAt(Date.now());
+    useComposerStore.getState().setLastSavedAt(Date.now());
   } catch (err) {
     console.error("Failed to auto-save draft:", err);
   } finally {
-    state.setIsSaving(false);
+    isSaveInFlight = false;
+    useComposerStore.getState().setIsSaving(false);
+    if (pendingSaveRequested) {
+      pendingSaveRequested = false;
+      scheduleSave();
+    }
   }
 }
 
@@ -101,4 +117,5 @@ export function stopAutoSave(): void {
     unsubscribe = null;
   }
   currentAccountId = null;
+  pendingSaveRequested = false;
 }

@@ -9,7 +9,11 @@ vi.mock("@/services/db/connection", async (importOriginal) => {
 });
 
 import { getDb } from "@/services/db/connection";
-import { deleteAllMessagesForAccount, updateMessageThreadIds } from "./messages";
+import {
+  deleteAllMessagesForAccount,
+  updateMessageThreadIds,
+  pruneVanishedFolderMessages,
+} from "./messages";
 import { createMockDb } from "@/test/mocks";
 
 const mockDb = createMockDb();
@@ -87,6 +91,57 @@ describe("messages service", () => {
       // Second chunk should have just 1 message
       const secondCall = mockDb.execute.mock.calls[1]!;
       expect(secondCall[1]).toHaveLength(3); // threadId + accountId + 1 ID
+    });
+  });
+
+  describe("pruneVanishedFolderMessages", () => {
+    it("deletes vanished UIDs and removes stale folder label from thread", async () => {
+      mockDb.select
+        .mockResolvedValueOnce([
+          { id: "imap-acc-1-INBOX-10", thread_id: "t-1", imap_uid: 10 },
+          { id: "imap-acc-1-INBOX-11", thread_id: "t-1", imap_uid: 11 },
+        ])
+        // remaining msgs count in t-1
+        .mockResolvedValueOnce([{ count: 1 }])
+        // remaining msgs in INBOX label for t-1
+        .mockResolvedValueOnce([{ count: 0 }])
+        // recomputeThreadStats query inside threads.ts
+        .mockResolvedValueOnce([
+          { subject: "S", snippet: "B", date: 200, is_read: 1, is_starred: 0 },
+        ]);
+
+      const pruned = await pruneVanishedFolderMessages(
+        "acc-1",
+        "INBOX",
+        "INBOX",
+        [10], // UID 11 vanished from server
+        20,
+        50,
+      );
+
+      expect(pruned).toBe(1);
+      expect(mockDb.execute).toHaveBeenCalledWith(
+        "DELETE FROM messages WHERE account_id = $1 AND id IN ($2)",
+        ["acc-1", "imap-acc-1-INBOX-11"],
+      );
+      expect(mockDb.execute).toHaveBeenCalledWith(
+        "DELETE FROM thread_labels WHERE account_id = $1 AND thread_id = $2 AND label_id = $3",
+        ["acc-1", "t-1", "INBOX"],
+      );
+    });
+  });
+
+  describe("getSyncedImapUidsForFolder", () => {
+    it("returns distinct synced imap_uid numbers for the folder", async () => {
+      mockDb.select.mockResolvedValueOnce([{ imap_uid: 10 }, { imap_uid: 25 }]);
+      const { getSyncedImapUidsForFolder } = await import("./messages");
+      const uids = await getSyncedImapUidsForFolder("acc-1", "INBOX");
+
+      expect(uids).toEqual([10, 25]);
+      expect(mockDb.select).toHaveBeenCalledWith(
+        expect.stringContaining("SELECT DISTINCT imap_uid FROM messages"),
+        ["acc-1", "INBOX"],
+      );
     });
   });
 });

@@ -9,19 +9,39 @@ import { useAccountStore } from "@/stores/accountStore";
 import { useUIStore } from "@/stores/uiStore";
 import { useActiveLabel, useSelectedThreadId, useActiveCategory } from "@/hooks/useRouteNavigation";
 import { navigateToThread, navigateToLabel } from "@/router/navigate";
-import { getThreadsForAccount, getThreadsForCategory, getThreadLabelIds, deleteThread as deleteThreadFromDb } from "@/services/db/threads";
+import {
+  getThreadsForAccount,
+  getThreadsForCategory,
+  getAvailableThreadYears,
+  getThreadLabelIds,
+  deleteThread as deleteThreadFromDb,
+} from "@/services/db/threads";
 import { getCategoriesForThreads, getCategoryUnreadCounts } from "@/services/db/threadCategories";
 import { getActiveFollowUpThreadIds } from "@/services/db/followUpReminders";
 import { getBundleRules, getHeldThreadIds, getBundleSummaries, type DbBundleRule } from "@/services/db/bundleRules";
 import { getGmailClient } from "@/services/gmail/tokenManager";
+import { deleteDraftsForThread } from "@/services/gmail/draftDeletion";
+import {
+  archiveThread,
+  trashThread,
+  untrashThread,
+  permanentDeleteThread,
+  spamThread,
+} from "@/services/emailActions";
 import { useLabelStore } from "@/stores/labelStore";
 import { useSmartFolderStore } from "@/stores/smartFolderStore";
 import { useContextMenuStore } from "@/stores/contextMenuStore";
 import { useComposerStore } from "@/stores/composerStore";
 import { getMessagesForThread } from "@/services/db/messages";
+import { searchMessages } from "@/services/db/search";
 import { getSmartFolderSearchQuery, mapSmartFolderRows, type SmartFolderRow } from "@/services/search/smartFolderQuery";
 import { getDb } from "@/services/db/connection";
-import { Archive, Trash2, X, Ban, Filter, ChevronRight, Package, FolderSearch } from "lucide-react";
+import { Archive, Trash2, RotateCcw, RefreshCw, X, Ban, Filter, ChevronRight, Package, FolderSearch } from "lucide-react";
+import {
+  triggerSync,
+  syncAccountPeriod,
+  resolveSyncPeriodRange,
+} from "@/services/gmail/syncManager";
 import { EmptyState } from "../ui/EmptyState";
 import {
   InboxClearIllustration,
@@ -44,6 +64,17 @@ const LABEL_MAP: Record<string, string> = {
   all: "", // no filter
 };
 
+function formatRecipientPreview(toAddresses: string | null | undefined): string {
+  if (!toAddresses) return "";
+  const first = toAddresses.split(",")[0]?.trim() ?? "";
+  if (!first) return "";
+  const angleMatch = /^"?([^"<]+?)"?\s*<([^>]+)>$/.exec(first);
+  const label = angleMatch
+    ? angleMatch[1]!.trim() || angleMatch[2]!.trim()
+    : first.replace(/^<|>$/g, "").trim();
+  return toAddresses.includes(",") ? `${label}, ...` : label;
+}
+
 export function EmailList({ width, listRef }: { width?: number; listRef?: React.Ref<HTMLDivElement> }) {
   const threads = useThreadStore((s) => s.threads);
   const selectedThreadId = useSelectedThreadId();
@@ -58,6 +89,11 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
   const activeLabel = useActiveLabel();
   const readFilter = useUIStore((s) => s.readFilter);
   const setReadFilter = useUIStore((s) => s.setReadFilter);
+  const yearFilter = useUIStore((s) => s.yearFilter);
+  const setYearFilter = useUIStore((s) => s.setYearFilter);
+  const monthFilter = useUIStore((s) => s.monthFilter);
+  const setMonthFilter = useUIStore((s) => s.setMonthFilter);
+  const [availableYears, setAvailableYears] = useState<number[]>([]);
   const readingPanePosition = useUIStore((s) => s.readingPanePosition);
   const userLabels = useLabelStore((s) => s.labels);
   const smartFolders = useSmartFolderStore((s) => s.folders);
@@ -74,10 +110,11 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
   const activeCategory = inboxViewMode === "split" ? routerCategory : "All";
   const setActiveCategory = inboxViewMode === "split"
     ? (cat: string) => navigateToLabel("inbox", { category: cat })
-    : () => {};
+    : () => { };
 
   const [hasMore, setHasMore] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [isManualSyncing, setIsManualSyncing] = useState(false);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const [categoryMap, setCategoryMap] = useState<Map<string, string>>(() => new Map());
   const [categoryUnreadCounts, setCategoryUnreadCounts] = useState<Map<string, number>>(() => new Map());
@@ -106,15 +143,20 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
       const draftMsg = messages[messages.length - 1];
       if (!draftMsg) return;
 
-      // Look up the Gmail draft ID so auto-save can update the existing draft
+      // Look up draft ID so auto-save and delete draft act on the existing draft
       let draftId: string | null = null;
-      try {
-        const client = await getGmailClient(activeAccountId);
-        const drafts = await client.listDrafts();
-        const match = drafts.find((d) => d.message.id === draftMsg.id);
-        if (match) draftId = match.id;
-      } catch {
-        // If we can't get draft ID, composer will create a new draft on save
+      const account = useAccountStore.getState().accounts.find((a) => a.id === activeAccountId);
+      if (account?.provider === "imap") {
+        draftId = draftMsg.id;
+      } else {
+        try {
+          const client = await getGmailClient(activeAccountId);
+          const drafts = await client.listDrafts();
+          const match = drafts.find((d) => d.message.id === draftMsg.id);
+          if (match) draftId = match.id;
+        } catch {
+          // If we can't get draft ID, composer will create a new draft on save
+        }
       }
 
       const to = draftMsg.to_addresses
@@ -146,27 +188,69 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
     if (activeLabel === "drafts") {
       handleDraftClick(thread);
     } else {
+      const store = useThreadStore.getState();
+      const targetMsgId =
+        store.searchMessageIds?.get(thread.id) ?? thread.pickedMessageId ?? null;
+      store.setTargetMessage(thread.id, targetMsgId);
       navigateToThread(thread.id);
     }
   }, [activeLabel, handleDraftClick]);
 
+  const handleManualSync = useCallback(async () => {
+    if (!activeAccountId || isManualSyncing) return;
+    setIsManualSyncing(true);
+    try {
+      const range = resolveSyncPeriodRange(yearFilter, monthFilter);
+      if (range) {
+        await syncAccountPeriod(activeAccountId, range);
+      } else {
+        await triggerSync([activeAccountId]);
+      }
+    } catch (err) {
+      console.error("Manual sync failed:", err);
+    } finally {
+      setIsManualSyncing(false);
+    }
+  }, [activeAccountId, isManualSyncing, yearFilter, monthFilter]);
+
   const handleBulkDelete = async () => {
     if (!activeAccountId || multiSelectCount === 0) return;
     const isTrashView = activeLabel === "trash";
+    const isDraftsView = activeLabel === "drafts";
     const ids = [...selectedThreadIds];
     removeThreads(ids);
     try {
-      const client = await getGmailClient(activeAccountId);
-      await Promise.all(ids.map(async (id) => {
+      for (const id of ids) {
         if (isTrashView) {
-          await client.deleteThread(id);
+          await permanentDeleteThread(activeAccountId, id, []);
           await deleteThreadFromDb(activeAccountId, id);
+        } else if (isDraftsView) {
+          const account = useAccountStore.getState().accounts.find((a) => a.id === activeAccountId);
+          if (account?.provider === "imap") {
+            await permanentDeleteThread(activeAccountId, id, []);
+          } else {
+            const client = await getGmailClient(activeAccountId);
+            await deleteDraftsForThread(client, activeAccountId, id);
+          }
         } else {
-          await client.modifyThread(id, ["TRASH"], ["INBOX"]);
+          await trashThread(activeAccountId, id, []);
         }
-      }));
+      }
     } catch (err) {
       console.error("Bulk delete failed:", err);
+    }
+  };
+
+  const handleBulkRestore = async () => {
+    if (!activeAccountId || multiSelectCount === 0) return;
+    const ids = [...selectedThreadIds];
+    removeThreads(ids);
+    try {
+      for (const id of ids) {
+        await untrashThread(activeAccountId, id, []);
+      }
+    } catch (err) {
+      console.error("Bulk restore failed:", err);
     }
   };
 
@@ -175,8 +259,9 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
     const ids = [...selectedThreadIds];
     removeThreads(ids);
     try {
-      const client = await getGmailClient(activeAccountId);
-      await Promise.all(ids.map((id) => client.modifyThread(id, undefined, ["INBOX"])));
+      for (const id of ids) {
+        await archiveThread(activeAccountId, id, []);
+      }
     } catch (err) {
       console.error("Bulk archive failed:", err);
     }
@@ -188,12 +273,9 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
     const isSpamView = activeLabel === "spam";
     removeThreads(ids);
     try {
-      const client = await getGmailClient(activeAccountId);
-      await Promise.all(ids.map((id) =>
-        isSpamView
-          ? client.modifyThread(id, ["INBOX"], ["SPAM"])
-          : client.modifyThread(id, ["SPAM"], ["INBOX"]),
-      ));
+      for (const id of ids) {
+        await spamThread(activeAccountId, id, [], !isSpamView);
+      }
     } catch (err) {
       console.error("Bulk spam failed:", err);
     }
@@ -211,7 +293,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
     // Apply read filter
     if (readFilter === "unread") filtered = filtered.filter((t) => !t.isRead);
     else if (readFilter === "read") filtered = filtered.filter((t) => t.isRead);
-    // Category filtering is now server-side (Phase 4) — no client-side filter needed
+    // Category and year/month filtering are handled server-side across folders, labels, smart folders, and search
     return filtered;
   }, [threads, readFilter, searchThreadIds]);
 
@@ -236,11 +318,32 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
     return Promise.all(
       dbThreads.map(async (t) => {
         const labelIds = await getThreadLabelIds(t.account_id, t.id);
+        let fromName = t.from_name;
+        const fromAddress = t.from_address;
+
+        if (activeLabel === "sent") {
+          const recipient = formatRecipientPreview(t.to_addresses);
+          fromName = recipient ? `Đến: ${recipient}` : (t.from_name ?? t.from_address);
+        } else if (activeLabel === "drafts") {
+          const recipient = formatRecipientPreview(t.to_addresses);
+          fromName = recipient ? `Bản nháp → ${recipient}` : "Bản nháp";
+        } else if (
+          t.from_address &&
+          t.account_email &&
+          t.from_address.toLowerCase() === t.account_email.toLowerCase() &&
+          t.to_addresses
+        ) {
+          const recipient = formatRecipientPreview(t.to_addresses);
+          if (recipient) {
+            fromName = `Tôi → ${recipient}`;
+          }
+        }
+
         return {
           id: t.id,
           accountId: t.account_id,
           subject: t.subject,
-          snippet: t.snippet,
+          snippet: t.folder_snippet ?? t.snippet,
           lastMessageAt: t.last_message_at ?? 0,
           messageCount: t.message_count,
           isRead: t.is_read === 1,
@@ -249,42 +352,61 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
           isMuted: t.is_muted === 1,
           hasAttachments: t.has_attachments === 1,
           labelIds,
-          fromName: t.from_name,
-          fromAddress: t.from_address,
+          fromName,
+          fromAddress,
+          pickedMessageId: t.picked_message_id ?? null,
         };
       }),
     );
-  }, []);
+  }, [activeLabel]);
 
   const clearSearch = useThreadStore((s) => s.clearSearch);
 
-  const loadThreads = useCallback(async () => {
+  // Clear search only when switching account, folder/label, or inbox category —
+  // never when background sync completes or year/month filter changes.
+  useEffect(() => {
+    clearSearch();
+  }, [activeAccountId, activeLabel, activeCategory, clearSearch]);
+
+  const smartFolderOffsetRef = useRef(0);
+
+  const loadThreads = useCallback(async (opts?: { silent?: boolean }) => {
     if (!activeAccountId) {
       setThreads([]);
       return;
     }
 
-    clearSearch();
-    setLoading(true);
+    const silent = opts?.silent ?? false;
+    if (!silent) {
+      setLoading(true);
+    }
     setHasMore(true);
     try {
+      const dateFilter =
+        yearFilter !== null || monthFilter !== null
+          ? { year: yearFilter, month: monthFilter }
+          : undefined;
+
       // Smart folder query path
       if (isSmartFolder && activeSmartFolder) {
         const { sql, params } = getSmartFolderSearchQuery(
           activeSmartFolder.query,
           activeAccountId,
           PAGE_SIZE,
+          dateFilter,
+          0,
         );
         const db = await getDb();
         const rows = await db.select<SmartFolderRow[]>(sql, params);
+        smartFolderOffsetRef.current = rows.length;
         const mapped = await mapSmartFolderRows(rows);
         setThreads(mapped);
-        setHasMore(false); // Smart folders load all at once
+        setHasMore(rows.length === PAGE_SIZE);
       } else {
         let dbThreads;
         // Server-side category filtering for inbox
         if (activeLabel === "inbox" && activeCategory !== "All") {
-          dbThreads = await getThreadsForCategory(activeAccountId, activeCategory, PAGE_SIZE, 0);
+          dbThreads = await getThreadsForCategory(activeAccountId, activeCategory, PAGE_SIZE, 0, dateFilter);
         } else {
           const gmailLabelId = LABEL_MAP[activeLabel] ?? activeLabel;
           dbThreads = await getThreadsForAccount(
@@ -292,6 +414,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
             gmailLabelId || undefined,
             PAGE_SIZE,
             0,
+            dateFilter,
           );
         }
 
@@ -299,47 +422,123 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
         setThreads(mapped);
         setHasMore(dbThreads.length === PAGE_SIZE);
       }
+
+      // If user is currently viewing search results, refresh search hits quietly
+      // without clearing or overwriting their search input.
+      const activeSearch = useThreadStore.getState().searchQuery;
+      if (activeSearch.trim().length >= 2) {
+        try {
+          const hits = await searchMessages(activeSearch, activeAccountId, 100, dateFilter);
+          if (useThreadStore.getState().searchQuery === activeSearch) {
+            const hitThreadIds = new Set<string>();
+            const hitMessageIds = new Map<string, string>();
+            for (const hit of hits) {
+              hitThreadIds.add(hit.thread_id);
+              if (!hitMessageIds.has(hit.thread_id)) {
+                hitMessageIds.set(hit.thread_id, hit.message_id);
+              }
+            }
+            useThreadStore.getState().setSearch(
+              activeSearch,
+              hitThreadIds,
+              hitMessageIds,
+            );
+          }
+        } catch {
+          // Keep existing search state if refresh lookup fails
+        }
+      }
     } catch (err) {
       console.error("Failed to load threads:", err);
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
-  }, [activeAccountId, activeLabel, activeCategory, isSmartFolder, activeSmartFolder, setThreads, setLoading, mapDbThreads, clearSearch]);
+  }, [activeAccountId, activeLabel, activeCategory, yearFilter, monthFilter, isSmartFolder, activeSmartFolder, setThreads, setLoading, mapDbThreads]);
 
   const loadMore = useCallback(async () => {
     if (!activeAccountId || loadingMore || !hasMore) return;
 
     setLoadingMore(true);
     try {
-      const offset = threads.length;
-      let dbThreads;
-      if (activeLabel === "inbox" && activeCategory !== "All") {
-        dbThreads = await getThreadsForCategory(activeAccountId, activeCategory, PAGE_SIZE, offset);
-      } else {
-        const gmailLabelId = LABEL_MAP[activeLabel] ?? activeLabel;
-        dbThreads = await getThreadsForAccount(
-          activeAccountId,
-          gmailLabelId || undefined,
-          PAGE_SIZE,
-          offset,
-        );
-      }
+      const dateFilter =
+        yearFilter !== null || monthFilter !== null
+          ? { year: yearFilter, month: monthFilter }
+          : undefined;
 
-      const mapped = await mapDbThreads(dbThreads);
-      if (mapped.length > 0) {
-        setThreads([...threads, ...mapped]);
+      if (isSmartFolder && activeSmartFolder) {
+        const { sql, params } = getSmartFolderSearchQuery(
+          activeSmartFolder.query,
+          activeAccountId,
+          PAGE_SIZE,
+          dateFilter,
+          smartFolderOffsetRef.current,
+        );
+        const db = await getDb();
+        const rows = await db.select<SmartFolderRow[]>(sql, params);
+        smartFolderOffsetRef.current += rows.length;
+        const mapped = await mapSmartFolderRows(rows);
+        if (mapped.length > 0) {
+          const existingIds = new Set(threads.map((t) => t.id));
+          setThreads([...threads, ...mapped.filter((t) => !existingIds.has(t.id))]);
+        }
+        setHasMore(rows.length === PAGE_SIZE);
+      } else {
+        const offset = threads.length;
+        let dbThreads;
+        if (activeLabel === "inbox" && activeCategory !== "All") {
+          dbThreads = await getThreadsForCategory(activeAccountId, activeCategory, PAGE_SIZE, offset, dateFilter);
+        } else {
+          const gmailLabelId = LABEL_MAP[activeLabel] ?? activeLabel;
+          dbThreads = await getThreadsForAccount(
+            activeAccountId,
+            gmailLabelId || undefined,
+            PAGE_SIZE,
+            offset,
+            dateFilter,
+          );
+        }
+
+        const mapped = await mapDbThreads(dbThreads);
+        if (mapped.length > 0) {
+          setThreads([...threads, ...mapped]);
+        }
+        setHasMore(dbThreads.length === PAGE_SIZE);
       }
-      setHasMore(dbThreads.length === PAGE_SIZE);
     } catch (err) {
       console.error("Failed to load more threads:", err);
     } finally {
       setLoadingMore(false);
     }
-  }, [activeAccountId, activeLabel, activeCategory, threads, loadingMore, hasMore, setThreads, mapDbThreads]);
+  }, [activeAccountId, activeLabel, activeCategory, yearFilter, monthFilter, isSmartFolder, activeSmartFolder, threads, loadingMore, hasMore, setThreads, mapDbThreads]);
 
   useEffect(() => {
     loadThreads();
   }, [loadThreads]);
+
+  useEffect(() => {
+    const currentYear = new Date().getFullYear();
+    const fallbackYears = Array.from({ length: 11 }, (_, idx) => currentYear - idx);
+    if (!activeAccountId) {
+      setAvailableYears(fallbackYears);
+      return;
+    }
+    let cancelled = false;
+    getAvailableThreadYears(activeAccountId)
+      .then((years) => {
+        if (!cancelled) {
+          const merged = Array.from(new Set([...years, ...fallbackYears])).sort((a, b) => b - a);
+          setAvailableYears(merged);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setAvailableYears(fallbackYears);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeAccountId, threads.length]);
 
   // Stable thread ID key — only changes when the actual set of thread IDs changes, not on every array reference
   const threadIdKey = useMemo(() => threads.map((t) => t.id).join(","), [threads]);
@@ -457,7 +656,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
     let timer: ReturnType<typeof setTimeout> | null = null;
     const handler = () => {
       if (timer) clearTimeout(timer);
-      timer = setTimeout(() => loadThreads(), 500);
+      timer = setTimeout(() => loadThreads({ silent: true }), 500);
     };
     window.addEventListener("velo-sync-done", handler);
     return () => {
@@ -485,13 +684,12 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
   return (
     <div
       ref={listRef}
-      className={`flex flex-col bg-bg-secondary/50 glass-panel ${
-        readingPanePosition === "right"
-          ? "min-w-[240px] shrink-0"
-          : readingPanePosition === "bottom"
-            ? "w-full border-b border-border-primary h-[40%] min-h-[200px]"
-            : "w-full flex-1"
-      }`}
+      className={`flex flex-col bg-bg-secondary/50 glass-panel ${readingPanePosition === "right"
+        ? "min-w-[240px] shrink-0"
+        : readingPanePosition === "bottom"
+          ? "w-full border-b border-border-primary h-[40%] min-h-[200px]"
+          : "w-full flex-1"
+        }`}
       style={readingPanePosition === "right" && width ? { width } : undefined}
     >
       {/* Search */}
@@ -500,31 +698,87 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
       </div>
 
       {/* Header */}
-      <div className="px-4 py-2 border-b border-border-primary flex items-center justify-between">
-        <div>
+      <div className="px-4 py-2 border-b border-border-primary flex items-center justify-between gap-2">
+        <div className="min-w-0">
           <h2 className="text-sm font-semibold text-text-primary capitalize flex items-center gap-1.5">
             {isSmartFolder && <FolderSearch size={14} className="text-accent shrink-0" />}
-            {isSmartFolder
-              ? activeSmartFolder?.name ?? "Smart Folder"
-              : activeLabel === "inbox" && inboxViewMode === "split" && activeCategory !== "All"
-                ? `Inbox — ${activeCategory}`
-                : LABEL_MAP[activeLabel] !== undefined
-                  ? activeLabel
-                  : userLabels.find((l) => l.id === activeLabel)?.name ?? activeLabel}
+            <span className="truncate">
+              {isSmartFolder
+                ? activeSmartFolder?.name ?? "Smart Folder"
+                : activeLabel === "inbox" && inboxViewMode === "split" && activeCategory !== "All"
+                  ? `Inbox — ${activeCategory}`
+                  : LABEL_MAP[activeLabel] !== undefined
+                    ? activeLabel
+                    : userLabels.find((l) => l.id === activeLabel)?.name ?? activeLabel}
+            </span>
           </h2>
           <span className="text-xs text-text-tertiary">
             {filteredThreads.length} conversation{filteredThreads.length !== 1 ? "s" : ""}
           </span>
         </div>
-        <select
-          value={readFilter}
-          onChange={(e) => setReadFilter(e.target.value as "all" | "read" | "unread")}
-          className="text-xs bg-bg-tertiary text-text-secondary px-2 py-1 rounded border border-border-primary"
-        >
-          <option value="all">All</option>
-          <option value="unread">Unread</option>
-          <option value="read">Read</option>
-        </select>
+        <div className="flex items-center gap-1 shrink-0">
+          <select
+            aria-label="Read filter"
+            value={readFilter}
+            onChange={(e) => setReadFilter(e.target.value as "all" | "read" | "unread")}
+            className="text-xs bg-bg-tertiary text-text-secondary px-1.5 py-1 rounded border border-border-primary"
+          >
+            <option value="all">All</option>
+            <option value="unread">Unread</option>
+            <option value="read">Read</option>
+          </select>
+          <select
+            aria-label="Filter by year"
+            value={yearFilter ?? ""}
+            onChange={(e) => setYearFilter(e.target.value ? Number(e.target.value) : null)}
+            className="text-xs bg-bg-tertiary text-text-secondary px-1.5 py-1 rounded border border-border-primary"
+          >
+            <option value="">Year</option>
+            {(yearFilter !== null && !availableYears.includes(yearFilter)
+              ? [yearFilter, ...availableYears]
+              : availableYears
+            ).map((yr) => (
+              <option key={yr} value={yr}>
+                {yr}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="Filter by month"
+            value={monthFilter ?? ""}
+            onChange={(e) => setMonthFilter(e.target.value ? Number(e.target.value) : null)}
+            className="text-xs bg-bg-tertiary text-text-secondary px-1.5 py-1 rounded border border-border-primary"
+          >
+            <option value="">Month</option>
+            {Array.from({ length: 12 }, (_, idx) => idx + 1).map((m) => (
+              <option key={m} value={m}>
+                {String(m).padStart(2, "0")}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            onClick={handleManualSync}
+            disabled={!activeAccountId || isManualSyncing}
+            title={
+              yearFilter !== null && monthFilter !== null
+                ? `Sync ${yearFilter}-${String(monthFilter).padStart(2, "0")}`
+                : yearFilter !== null
+                  ? `Sync year ${yearFilter}`
+                  : monthFilter !== null
+                    ? `Sync month ${String(monthFilter).padStart(2, "0")}`
+                    : "Sync now"
+            }
+            aria-label={
+              yearFilter !== null || monthFilter !== null
+                ? "Sync filtered period"
+                : "Sync now"
+            }
+            className="p-1 text-xs bg-bg-tertiary text-text-secondary hover:text-text-primary hover:bg-bg-hover rounded border border-border-primary disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+          >
+            <RefreshCw size={13} className={isManualSyncing ? "animate-spin text-accent" : ""} />
+          </button>
+        </div>
       </div>
 
       {/* Category tabs (inbox + split mode only) */}
@@ -553,6 +807,16 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
             )}
           </div>
           <div className="flex items-center gap-1">
+            {activeLabel === "trash" && (
+              <button
+                onClick={handleBulkRestore}
+                title="Restore selected to Inbox"
+                className="flex items-center gap-1 px-2 py-1 text-xs font-medium text-accent hover:bg-bg-hover rounded transition-colors"
+              >
+                <RotateCcw size={13} />
+                <span>Restore</span>
+              </button>
+            )}
             <button
               onClick={handleBulkArchive}
               title="Archive selected"
@@ -562,7 +826,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
             </button>
             <button
               onClick={handleBulkDelete}
-              title="Delete selected"
+              title={activeLabel === "trash" ? "Delete selected permanently" : "Delete selected"}
               className="p-1.5 text-text-secondary hover:text-error hover:bg-bg-hover rounded transition-colors"
             >
               <Trash2 size={14} />
@@ -595,6 +859,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
             activeAccountId={activeAccountId}
             activeLabel={activeLabel}
             readFilter={readFilter}
+            hasDateFilter={yearFilter !== null || monthFilter !== null}
             activeCategory={activeCategory}
           />
         ) : (
@@ -705,12 +970,14 @@ function EmptyStateForContext({
   activeAccountId,
   activeLabel,
   readFilter,
+  hasDateFilter,
   activeCategory,
 }: {
   searchQuery: string | null;
   activeAccountId: string | null;
   activeLabel: string;
   readFilter: string;
+  hasDateFilter: boolean;
   activeCategory: string;
 }) {
   if (searchQuery) {
@@ -718,6 +985,9 @@ function EmptyStateForContext({
   }
   if (readFilter !== "all") {
     return <EmptyState icon={Filter} title={`No ${readFilter} emails`} subtitle="Try changing the filter" />;
+  }
+  if (hasDateFilter) {
+    return <EmptyState icon={Filter} title="No matching emails" subtitle="Try selecting a different year or month" />;
   }
   if (!activeAccountId) {
     return <EmptyState illustration={NoAccountIllustration} title="No account connected" subtitle="Add a Gmail account to get started" />;

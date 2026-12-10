@@ -6,6 +6,7 @@ export function createMockGmailClient(
 ): GmailClient {
   return {
     listLabels: vi.fn(),
+    getLabel: vi.fn(),
     createLabel: vi.fn(),
     deleteLabel: vi.fn(),
     updateLabel: vi.fn(),
@@ -33,6 +34,7 @@ export function createMockEmailProvider(
   return {
     archive: vi.fn(() => Promise.resolve()),
     trash: vi.fn(() => Promise.resolve()),
+    untrash: vi.fn(() => Promise.resolve()),
     permanentDelete: vi.fn(() => Promise.resolve()),
     markRead: vi.fn(() => Promise.resolve()),
     star: vi.fn(() => Promise.resolve()),

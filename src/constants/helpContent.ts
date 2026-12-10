@@ -450,6 +450,8 @@ export const HELP_CATEGORIES: HelpCategory[] = [
         tips: [
           { text: "from:jane — emails from a specific sender" },
           { text: "to:team@ — emails sent to a specific address" },
+          { text: "cc:manager@ — emails copied (Cc) to a specific address" },
+          { text: "bcc:audit@ — emails blind-copied (Bcc) to a specific address" },
           { text: "subject:quarterly report — match subject line" },
           { text: "has:attachment — only emails with attachments" },
           { text: "is:unread / is:starred / is:read — filter by status" },
@@ -1307,7 +1309,7 @@ export const CONTEXTUAL_TIPS: Record<string, ContextualTip> = {
   },
   "search-operators": {
     title: "Search operators",
-    body: "Use from:, to:, subject:, has:attachment, is:unread, before:, after:, and label: to narrow your search.",
+    body: "Use from:, to:, cc:, bcc:, subject:, has:attachment, is:unread, before:, after:, and label: to narrow your search.",
     helpTopic: "search-navigation",
   },
   "filters": {

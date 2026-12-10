@@ -212,4 +212,18 @@ describe("uiStore", () => {
     expect(useUIStore.getState().reduceMotion).toBe(false);
   });
 
+  it("yearFilter and monthFilter default to null and update cleanly", () => {
+    expect(useUIStore.getState().yearFilter).toBeNull();
+    expect(useUIStore.getState().monthFilter).toBeNull();
+
+    useUIStore.getState().setYearFilter(2025);
+    useUIStore.getState().setMonthFilter(11);
+    expect(useUIStore.getState().yearFilter).toBe(2025);
+    expect(useUIStore.getState().monthFilter).toBe(11);
+
+    useUIStore.getState().setYearFilter(null);
+    useUIStore.getState().setMonthFilter(null);
+    expect(useUIStore.getState().yearFilter).toBeNull();
+    expect(useUIStore.getState().monthFilter).toBeNull();
+  });
 });

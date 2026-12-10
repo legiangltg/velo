@@ -5,8 +5,10 @@ import { startAutoSave, stopAutoSave } from "./draftAutoSave";
 // Mock emailActions instead of getGmailClient
 vi.mock("@/services/emailActions", () => ({
   createDraft: vi.fn().mockResolvedValue({ success: true, data: { draftId: "draft-1" } }),
-  updateDraft: vi.fn().mockResolvedValue({ success: true }),
+  updateDraft: vi.fn().mockResolvedValue({ success: true, data: { draftId: "draft-2" } }),
 }));
+
+import { updateDraft as updateDraftAction } from "@/services/emailActions";
 
 import { createMockAccountStoreState } from "@/test/mocks";
 
@@ -80,5 +82,21 @@ describe("draftAutoSave", () => {
     await vi.advanceTimersByTimeAsync(3500);
 
     expect(useComposerStore.getState().draftId).toBeNull();
+  });
+
+  it("updates draftId when updateDraft returns a new IMAP draft UID", async () => {
+    useComposerStore.setState({ draftId: "imap-acc-1-Drafts-500" });
+    startAutoSave("account-1");
+
+    useComposerStore.getState().setBodyHtml("<p>Edit 1</p>");
+    await vi.advanceTimersByTimeAsync(3500);
+
+    expect(updateDraftAction).toHaveBeenCalledWith(
+      "account-1",
+      "imap-acc-1-Drafts-500",
+      expect.any(String),
+      undefined,
+    );
+    expect(useComposerStore.getState().draftId).toBe("draft-2");
   });
 });

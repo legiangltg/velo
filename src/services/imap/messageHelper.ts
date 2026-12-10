@@ -102,6 +102,24 @@ export async function findSpecialFolder(
 }
 
 /**
+ * Resolve a label ID (e.g. "folder-UPS", "INBOX") or raw folder path to its
+ * actual IMAP folder path on the server.
+ */
+export async function resolveFolderPathForLabel(
+  accountId: string,
+  labelOrFolderPath: string,
+): Promise<string> {
+  const db = await getDb();
+  const rows = await db.select<{ imap_folder_path: string | null }[]>(
+    `SELECT imap_folder_path FROM labels
+     WHERE account_id = $1 AND (id = $2 OR imap_folder_path = $2)
+     LIMIT 1`,
+    [accountId, labelOrFolderPath],
+  );
+  return rows[0]?.imap_folder_path ?? labelOrFolderPath;
+}
+
+/**
  * Map DB security values to ImapConfig/SmtpConfig security types.
  * DB stores 'ssl'/'starttls'/'none', but configs use 'tls'/'starttls'/'none'.
  */

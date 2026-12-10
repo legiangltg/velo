@@ -17,6 +17,150 @@ export interface DbThread {
   is_muted: number;
   from_name: string | null;
   from_address: string | null;
+  to_addresses?: string | null;
+  folder_snippet?: string | null;
+  account_email?: string | null;
+  picked_message_id?: string | null;
+}
+
+type ThreadQueryScope = "inbox" | "sent" | "draft" | "folder" | "all";
+
+function buildScopedThreadQuery(
+  fromAndWhereSql: string,
+  limitParam: string,
+  offsetParam: string,
+  scope: ThreadQueryScope,
+): string {
+  const ownerExpr = "(SELECT a.email FROM accounts a WHERE a.id = m2.account_id LIMIT 1)";
+  let msgOrderPrefix = "";
+  switch (scope) {
+    case "inbox":
+      msgOrderPrefix = `CASE
+        WHEN m2.imap_folder = 'INBOX' AND lower(coalesce(m2.from_address, '')) != lower(coalesce(${ownerExpr}, '')) THEN 0
+        WHEN lower(coalesce(m2.from_address, '')) != lower(coalesce(${ownerExpr}, '')) THEN 1
+        WHEN m2.imap_folder = 'INBOX' THEN 2
+        ELSE 3
+      END ASC, `;
+      break;
+    case "sent":
+      msgOrderPrefix = `CASE
+        WHEN m2.imap_folder IN (SELECT l.imap_folder_path FROM labels l WHERE l.account_id = m2.account_id AND l.id = 'SENT' AND l.imap_folder_path IS NOT NULL) THEN 0
+        WHEN lower(coalesce(m2.from_address, '')) = lower(coalesce(${ownerExpr}, '')) THEN 1
+        ELSE 2
+      END ASC, `;
+      break;
+    case "draft":
+      msgOrderPrefix = `CASE
+        WHEN m2.imap_folder IN (SELECT l.imap_folder_path FROM labels l WHERE l.account_id = m2.account_id AND l.id = 'DRAFT' AND l.imap_folder_path IS NOT NULL) THEN 0
+        ELSE 1
+      END ASC, `;
+      break;
+    case "folder":
+      msgOrderPrefix = `CASE
+        WHEN m2.imap_folder IN (SELECT l.imap_folder_path FROM labels l WHERE l.account_id = m2.account_id AND l.id = $2 AND l.imap_folder_path IS NOT NULL) THEN 0
+        ELSE 1
+      END ASC,
+      CASE WHEN lower(coalesce(m2.from_address, '')) != lower(coalesce(${ownerExpr}, '')) THEN 0 ELSE 1 END ASC, `;
+      break;
+    default:
+      msgOrderPrefix = "";
+      break;
+  }
+
+  return `
+    WITH paged_threads AS (
+      SELECT
+        t.*,
+        (SELECT a.email FROM accounts a WHERE a.id = t.account_id LIMIT 1) AS account_email
+      ${fromAndWhereSql}
+      ORDER BY t.is_pinned DESC, t.last_message_at DESC
+      LIMIT ${limitParam} OFFSET ${offsetParam}
+    ),
+    ranked_threads AS (
+      SELECT
+        p.*,
+        (
+          SELECT m2.id FROM messages m2
+          WHERE m2.account_id = p.account_id AND m2.thread_id = p.id
+          ORDER BY ${msgOrderPrefix}m2.date DESC
+          LIMIT 1
+        ) AS picked_message_id
+      FROM paged_threads p
+    )
+    SELECT
+      r.*,
+      m.from_name,
+      m.from_address,
+      m.to_addresses,
+      m.snippet AS folder_snippet
+    FROM ranked_threads r
+    LEFT JOIN messages m ON m.account_id = r.account_id AND m.id = r.picked_message_id
+    ORDER BY r.is_pinned DESC, r.last_message_at DESC
+  `;
+}
+
+export interface ThreadDateFilter {
+  year?: number | null;
+  month?: number | null; // 1..12
+}
+
+const SYSTEM_FOLDER_LABELS = new Set(["TRASH", "SPAM", "STARRED", "SNOOZED"]);
+const MSG_DATE_MS_EXPR = "(CASE WHEN m_df.date > 100000000000 THEN m_df.date ELSE m_df.date * 1000 END)";
+
+function appendDateFilterClause(
+  dateFilter: ThreadDateFilter | undefined,
+  params: unknown[],
+  matchAnyMessageInThread = false,
+): string {
+  const year = dateFilter?.year ?? null;
+  const month = dateFilter?.month ?? null;
+  if (year === null && month === null) return "";
+
+  let threadCond = "";
+  let msgCond = "";
+
+  if (year !== null && month !== null) {
+    const startMs = new Date(year, month - 1, 1).getTime();
+    const endMs = new Date(year, month, 1).getTime();
+    const startIdx = params.length + 1;
+    const endIdx = params.length + 2;
+    params.push(startMs, endMs);
+    threadCond = `t.last_message_at >= $${startIdx} AND t.last_message_at < $${endIdx}`;
+    msgCond = `${MSG_DATE_MS_EXPR} >= $${startIdx} AND ${MSG_DATE_MS_EXPR} < $${endIdx}`;
+  } else if (year !== null) {
+    const startMs = new Date(year, 0, 1).getTime();
+    const endMs = new Date(year + 1, 0, 1).getTime();
+    const startIdx = params.length + 1;
+    const endIdx = params.length + 2;
+    params.push(startMs, endMs);
+    threadCond = `t.last_message_at >= $${startIdx} AND t.last_message_at < $${endIdx}`;
+    msgCond = `${MSG_DATE_MS_EXPR} >= $${startIdx} AND ${MSG_DATE_MS_EXPR} < $${endIdx}`;
+  } else {
+    const monthIdx = params.length + 1;
+    params.push(month);
+    threadCond = `CAST(strftime('%m', t.last_message_at / 1000, 'unixepoch', 'localtime') AS INTEGER) = $${monthIdx}`;
+    msgCond = `CAST(strftime('%m', ${MSG_DATE_MS_EXPR} / 1000, 'unixepoch', 'localtime') AS INTEGER) = $${monthIdx}`;
+  }
+
+  if (!matchAnyMessageInThread) {
+    return ` AND ${threadCond}`;
+  }
+
+  return ` AND ((${threadCond}) OR EXISTS (SELECT 1 FROM messages m_df WHERE m_df.account_id = t.account_id AND m_df.thread_id = t.id AND ${msgCond}))`;
+}
+
+export async function getAvailableThreadYears(
+  accountId: string,
+): Promise<number[]> {
+  const db = await getDb();
+  const rows = await db.select<{ year: number | null }[]>(
+    `SELECT DISTINCT CAST(strftime('%Y', last_message_at / 1000, 'unixepoch', 'localtime') AS INTEGER) AS year
+     FROM threads
+     WHERE account_id = $1 AND last_message_at IS NOT NULL AND last_message_at > 0
+     ORDER BY year DESC`,
+    [accountId],
+  );
+  return rows.map((r) => r.year).filter((y): y is number => y !== null && !Number.isNaN(y));
 }
 
 export async function getThreadsForAccount(
@@ -24,29 +168,52 @@ export async function getThreadsForAccount(
   labelId?: string,
   limit = 50,
   offset = 0,
+  dateFilter?: ThreadDateFilter,
 ): Promise<DbThread[]> {
   const db = await getDb();
   if (labelId) {
-    return db.select<DbThread[]>(
-      `SELECT t.*, m.from_name, m.from_address FROM threads t
+    const scope: ThreadQueryScope =
+      labelId === "INBOX"
+        ? "inbox"
+        : labelId === "SENT"
+          ? "sent"
+          : labelId === "DRAFT"
+            ? "draft"
+            : "folder";
+
+    const params: unknown[] = [accountId, labelId, limit, offset];
+    const isCustomLabelOrFolder = scope === "folder" && !SYSTEM_FOLDER_LABELS.has(labelId);
+    const dateClause = appendDateFilterClause(dateFilter, params, isCustomLabelOrFolder);
+    const sql = buildScopedThreadQuery(
+      `FROM threads t
        INNER JOIN thread_labels tl ON tl.account_id = t.account_id AND tl.thread_id = t.id
-       LEFT JOIN messages m ON m.account_id = t.account_id AND m.thread_id = t.id
-         AND m.date = (SELECT MAX(m2.date) FROM messages m2 WHERE m2.account_id = t.account_id AND m2.thread_id = t.id)
-       WHERE t.account_id = $1 AND tl.label_id = $2
-       GROUP BY t.account_id, t.id
-       ORDER BY t.is_pinned DESC, t.last_message_at DESC
-       LIMIT $3 OFFSET $4`,
-      [accountId, labelId, limit, offset],
+       WHERE t.account_id = $1 AND tl.label_id = $2${dateClause}
+         AND EXISTS (SELECT 1 FROM messages m_has WHERE m_has.account_id = t.account_id AND m_has.thread_id = t.id)
+       GROUP BY t.account_id, t.id`,
+      "$3",
+      "$4",
+      scope,
     );
+    return db.select<DbThread[]>(sql, params);
   }
-  return db.select<DbThread[]>(
-    `SELECT t.*, m.from_name, m.from_address FROM threads t
-     LEFT JOIN messages m ON m.account_id = t.account_id AND m.thread_id = t.id
-       AND m.date = (SELECT MAX(m2.date) FROM messages m2 WHERE m2.account_id = t.account_id AND m2.thread_id = t.id)
+
+  // All Mail excludes Trash and Spam threads
+  const params: unknown[] = [accountId, limit, offset];
+  const dateClause = appendDateFilterClause(dateFilter, params);
+  const sql = buildScopedThreadQuery(
+    `FROM threads t
      WHERE t.account_id = $1
-     ORDER BY t.is_pinned DESC, t.last_message_at DESC LIMIT $2 OFFSET $3`,
-    [accountId, limit, offset],
+       AND NOT EXISTS (
+         SELECT 1 FROM thread_labels tl
+         WHERE tl.account_id = t.account_id AND tl.thread_id = t.id
+           AND tl.label_id IN ('TRASH', 'SPAM')
+       )
+       AND EXISTS (SELECT 1 FROM messages m_has WHERE m_has.account_id = t.account_id AND m_has.thread_id = t.id)${dateClause}`,
+    "$2",
+    "$3",
+    "all",
   );
+  return db.select<DbThread[]>(sql, params);
 }
 
 export async function getThreadsForCategory(
@@ -54,35 +221,40 @@ export async function getThreadsForCategory(
   category: string,
   limit = 50,
   offset = 0,
+  dateFilter?: ThreadDateFilter,
 ): Promise<DbThread[]> {
   const db = await getDb();
   if (category === "Primary") {
     // Primary includes threads with NULL category (uncategorized)
-    return db.select<DbThread[]>(
-      `SELECT t.*, m.from_name, m.from_address FROM threads t
+    const params: unknown[] = [accountId, limit, offset];
+    const dateClause = appendDateFilterClause(dateFilter, params);
+    const sql = buildScopedThreadQuery(
+      `FROM threads t
        INNER JOIN thread_labels tl ON tl.account_id = t.account_id AND tl.thread_id = t.id
        LEFT JOIN thread_categories tc ON tc.account_id = t.account_id AND tc.thread_id = t.id
-       LEFT JOIN messages m ON m.account_id = t.account_id AND m.thread_id = t.id
-         AND m.date = (SELECT MAX(m2.date) FROM messages m2 WHERE m2.account_id = t.account_id AND m2.thread_id = t.id)
        WHERE t.account_id = $1 AND tl.label_id = 'INBOX' AND (tc.category IS NULL OR tc.category = 'Primary')
-       GROUP BY t.account_id, t.id
-       ORDER BY t.is_pinned DESC, t.last_message_at DESC
-       LIMIT $2 OFFSET $3`,
-      [accountId, limit, offset],
+         AND EXISTS (SELECT 1 FROM messages m_has WHERE m_has.account_id = t.account_id AND m_has.thread_id = t.id)${dateClause}
+       GROUP BY t.account_id, t.id`,
+      "$2",
+      "$3",
+      "inbox",
     );
+    return db.select<DbThread[]>(sql, params);
   }
-  return db.select<DbThread[]>(
-    `SELECT t.*, m.from_name, m.from_address FROM threads t
+  const params: unknown[] = [accountId, category, limit, offset];
+  const dateClause = appendDateFilterClause(dateFilter, params);
+  const sql = buildScopedThreadQuery(
+    `FROM threads t
      INNER JOIN thread_labels tl ON tl.account_id = t.account_id AND tl.thread_id = t.id
      INNER JOIN thread_categories tc ON tc.account_id = t.account_id AND tc.thread_id = t.id
-     LEFT JOIN messages m ON m.account_id = t.account_id AND m.thread_id = t.id
-       AND m.date = (SELECT MAX(m2.date) FROM messages m2 WHERE m2.account_id = t.account_id AND m2.thread_id = t.id)
      WHERE t.account_id = $1 AND tl.label_id = 'INBOX' AND tc.category = $2
-     GROUP BY t.account_id, t.id
-     ORDER BY t.is_pinned DESC, t.last_message_at DESC
-     LIMIT $3 OFFSET $4`,
-    [accountId, category, limit, offset],
+       AND EXISTS (SELECT 1 FROM messages m_has WHERE m_has.account_id = t.account_id AND m_has.thread_id = t.id)${dateClause}
+     GROUP BY t.account_id, t.id`,
+    "$3",
+    "$4",
+    "inbox",
   );
+  return db.select<DbThread[]>(sql, params);
 }
 
 export async function upsertThread(thread: {
@@ -151,6 +323,68 @@ export async function getThreadLabelIds(
   return rows.map((r) => r.label_id);
 }
 
+/**
+ * Recompute aggregate thread statistics (message_count, snippet, last_message_at,
+ * is_read, is_starred, has_attachments) from all persisted DB messages for a thread.
+ * Prevents delta sync from overwriting existing counts when adding new replies.
+ */
+export async function recomputeThreadStats(
+  accountId: string,
+  threadId: string,
+): Promise<{ isRead: boolean; isStarred: boolean; messageCount: number } | null> {
+  const db = await getDb();
+  const msgs = await db.select<
+    {
+      subject: string | null;
+      snippet: string | null;
+      date: number;
+      is_read: number;
+      is_starred: number;
+    }[]
+  >(
+    `SELECT subject, snippet, date, is_read, is_starred
+     FROM messages
+     WHERE account_id = $1 AND thread_id = $2
+     ORDER BY date ASC`,
+    [accountId, threadId],
+  );
+
+  if (msgs.length === 0) return null;
+
+  const firstMsg = msgs[0]!;
+  const lastMsg = msgs[msgs.length - 1]!;
+  const isRead = msgs.every((m) => m.is_read === 1);
+  const isStarred = msgs.some((m) => m.is_starred === 1);
+
+  await db.execute(
+    `UPDATE threads
+     SET subject = COALESCE(subject, $1),
+         snippet = $2,
+         last_message_at = $3,
+         message_count = $4,
+         is_read = $5,
+         is_starred = $6,
+         has_attachments = CASE WHEN EXISTS (
+           SELECT 1 FROM attachments a
+           INNER JOIN messages m ON m.account_id = a.account_id AND m.id = a.message_id
+           WHERE m.account_id = $7 AND m.thread_id = $8 AND a.is_inline = 0
+         ) THEN 1 ELSE 0 END
+     WHERE account_id = $7 AND id = $8`,
+    [
+      firstMsg.subject,
+      lastMsg.snippet,
+      lastMsg.date,
+      msgs.length,
+      isRead ? 1 : 0,
+      isStarred ? 1 : 0,
+      accountId,
+      threadId,
+    ],
+  );
+
+  return { isRead, isStarred, messageCount: msgs.length };
+}
+
 export async function getThreadById(
   accountId: string,
   threadId: string,
@@ -186,6 +420,86 @@ export async function getUnreadInboxCount(): Promise<number> {
   return rows[0]?.count ?? 0;
 }
 
+export interface AccountSidebarCounts {
+  navCounts: Record<string, number>;
+  labelCounts: Record<string, number>;
+  categoryCounts: Record<string, number>;
+}
+
+const NAV_LABEL_ID_MAP: Record<string, string> = {
+  INBOX: "inbox",
+  STARRED: "starred",
+  SNOOZED: "snoozed",
+  SENT: "sent",
+  DRAFT: "drafts",
+  TRASH: "trash",
+  SPAM: "spam",
+};
+
+/**
+ * Fetch thread counts for all sidebar system folders, split-inbox categories,
+ * and custom labels/IMAP folders for an account.
+ */
+export async function getSidebarFolderCounts(
+  accountId: string,
+): Promise<AccountSidebarCounts> {
+  const db = await getDb();
+  const [labelRows, allRows, categoryRows] = await Promise.all([
+    db.select<{ label_id: string; count: number }[]>(
+      `SELECT tl.label_id, COUNT(*) as count
+       FROM thread_labels tl
+       INNER JOIN threads t ON t.account_id = tl.account_id AND t.id = tl.thread_id
+       WHERE tl.account_id = $1
+         AND EXISTS (SELECT 1 FROM messages m_has WHERE m_has.account_id = t.account_id AND m_has.thread_id = t.id)
+       GROUP BY tl.label_id`,
+      [accountId],
+    ),
+    db.select<{ count: number }[]>(
+      `SELECT COUNT(*) as count
+       FROM threads t
+       WHERE t.account_id = $1
+         AND NOT EXISTS (
+           SELECT 1 FROM thread_labels tl
+           WHERE tl.account_id = t.account_id AND tl.thread_id = t.id
+             AND tl.label_id IN ('TRASH', 'SPAM')
+         )
+         AND EXISTS (SELECT 1 FROM messages m_has WHERE m_has.account_id = t.account_id AND m_has.thread_id = t.id)`,
+      [accountId],
+    ),
+    db.select<{ category: string; count: number }[]>(
+      `SELECT COALESCE(tc.category, 'Primary') as category, COUNT(*) as count
+       FROM threads t
+       INNER JOIN thread_labels tl ON tl.account_id = t.account_id AND tl.thread_id = t.id
+       LEFT JOIN thread_categories tc ON tc.account_id = t.account_id AND tc.thread_id = t.id
+       WHERE t.account_id = $1 AND tl.label_id = 'INBOX'
+         AND EXISTS (SELECT 1 FROM messages m_has WHERE m_has.account_id = t.account_id AND m_has.thread_id = t.id)
+       GROUP BY COALESCE(tc.category, 'Primary')`,
+      [accountId],
+    ),
+  ]);
+
+  const navCounts: Record<string, number> = {
+    all: allRows[0]?.count ?? 0,
+  };
+  const labelCounts: Record<string, number> = {};
+
+  for (const row of labelRows) {
+    const navId = NAV_LABEL_ID_MAP[row.label_id];
+    if (navId) {
+      navCounts[navId] = row.count;
+    } else {
+      labelCounts[row.label_id] = row.count;
+    }
+  }
+
+  const categoryCounts: Record<string, number> = {};
+  for (const row of categoryRows) {
+    categoryCounts[row.category] = row.count;
+  }
+
+  return { navCounts, labelCounts, categoryCounts };
+}
+
 export async function deleteThread(
   accountId: string,
   threadId: string,
@@ -194,6 +508,43 @@ export async function deleteThread(
   await db.execute(
     "DELETE FROM threads WHERE account_id = $1 AND id = $2",
     [accountId, threadId],
+  );
+}
+
+/**
+ * Delete a thread only if it has no remaining messages in the `messages` table.
+ * Prevents ON DELETE CASCADE from inadvertently wiping real messages during
+ * placeholder thread cleanup.
+ */
+export async function deleteThreadIfEmpty(
+  accountId: string,
+  threadId: string,
+): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    `DELETE FROM threads
+     WHERE account_id = $1 AND id = $2
+       AND NOT EXISTS (
+         SELECT 1 FROM messages WHERE account_id = $1 AND thread_id = $2
+       )`,
+    [accountId, threadId],
+  );
+}
+
+/**
+ * Remove any orphan threads for an account that have zero associated messages.
+ */
+export async function deleteEmptyThreadsForAccount(
+  accountId: string,
+): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    `DELETE FROM threads
+     WHERE account_id = $1
+       AND NOT EXISTS (
+         SELECT 1 FROM messages WHERE account_id = $1 AND thread_id = threads.id
+       )`,
+    [accountId],
   );
 }
 
@@ -260,4 +611,34 @@ export async function getMutedThreadIds(
     [accountId],
   );
   return new Set(rows.map((r) => r.id));
+}
+
+/**
+ * Given a list of candidate thread IDs, return the subset that already exist
+ * in the local database with at least one message.
+ */
+export async function getExistingThreadIds(
+  accountId: string,
+  threadIds: readonly string[],
+): Promise<Set<string>> {
+  const existing = new Set<string>();
+  if (threadIds.length === 0) return existing;
+
+  const db = await getDb();
+  const CHUNK = 400;
+  for (let i = 0; i < threadIds.length; i += CHUNK) {
+    const chunk = threadIds.slice(i, i + CHUNK);
+    const placeholders = chunk.map((_, idx) => `$${idx + 2}`).join(", ");
+    const rows = await db.select<{ id: string }[]>(
+      `SELECT t.id FROM threads t
+       WHERE t.account_id = $1
+         AND t.id IN (${placeholders})
+         AND EXISTS (SELECT 1 FROM messages m WHERE m.account_id = $1 AND m.thread_id = t.id)`,
+      [accountId, ...chunk],
+    );
+    for (const r of rows) {
+      existing.add(r.id);
+    }
+  }
+  return existing;
 }

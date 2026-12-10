@@ -42,14 +42,17 @@ import { useUIStore } from "@/stores/uiStore";
 import { useThreadStore } from "@/stores/threadStore";
 import { getEmailProvider } from "@/services/email/providerFactory";
 import { enqueuePendingOperation } from "@/services/db/pendingOperations";
+import { getDb } from "@/services/db/connection";
 import {
   archiveThread,
   trashThread,
+  untrashThread,
   permanentDeleteThread,
   starThread,
   markThreadRead,
   spamThread,
   moveThread,
+  deleteDraft,
   executeEmailAction,
 } from "./emailActions";
 import { navigateToThread, getSelectedThreadId } from "@/router/navigate";
@@ -289,6 +292,159 @@ describe("emailActions", () => {
       });
       expect(result.success).toBe(true);
       expect(mockProvider.createDraft).toHaveBeenCalledWith("base64data", undefined);
+    });
+  });
+
+  describe("messageIds resolution and local DB sync", () => {
+    it("resolves empty messageIds from DB before deleting or moving thread", async () => {
+      const mockExecute = vi.fn(() => Promise.resolve());
+      const mockSelect = vi.fn(async (sql: string) => {
+        if (sql.includes("SELECT id FROM messages")) {
+          return [{ id: "imap-acct-1-INBOX-100" }, { id: "imap-acct-1-INBOX-101" }];
+        }
+        if (sql.includes("FROM labels")) {
+          return [{ id: "TRASH", imap_folder_path: "Deleted Items" }];
+        }
+        return [];
+      });
+      vi.mocked(getDb).mockResolvedValue({ execute: mockExecute, select: mockSelect } as never);
+
+      const res = await trashThread("acct-1", "t-1", []);
+      expect(res.success).toBe(true);
+      expect(mockProvider.trash).toHaveBeenCalledWith("t-1", [
+        "imap-acct-1-INBOX-100",
+        "imap-acct-1-INBOX-101",
+      ]);
+      expect(mockExecute).toHaveBeenCalledWith(
+        expect.stringContaining("DELETE FROM thread_labels"),
+        ["acct-1", "t-1"],
+      );
+      expect(mockExecute).toHaveBeenCalledWith(
+        expect.stringContaining("UPDATE messages SET imap_folder"),
+        ["Deleted Items", "acct-1", "t-1"],
+      );
+    });
+
+    it("updates thread_labels and messages.imap_folder on moveToFolder", async () => {
+      const mockExecute = vi.fn(() => Promise.resolve());
+      const mockSelect = vi.fn(async (sql: string) => {
+        if (sql.includes("SELECT id FROM messages")) {
+          return [{ id: "imap-acct-1-INBOX-200" }];
+        }
+        if (sql.includes("FROM labels")) {
+          return [{ id: "folder-UPS", imap_folder_path: "UPS" }];
+        }
+        return [];
+      });
+      vi.mocked(getDb).mockResolvedValue({ execute: mockExecute, select: mockSelect } as never);
+
+      const res = await moveThread("acct-1", "t-2", [], "folder-UPS");
+      expect(res.success).toBe(true);
+      expect(mockProvider.moveToFolder).toHaveBeenCalledWith(
+        "t-2",
+        ["imap-acct-1-INBOX-200"],
+        "folder-UPS",
+      );
+      expect(mockExecute).toHaveBeenCalledWith(
+        expect.stringContaining("INSERT OR IGNORE INTO thread_labels"),
+        ["acct-1", "t-2", "folder-UPS"],
+      );
+      expect(mockExecute).toHaveBeenCalledWith(
+        expect.stringContaining("UPDATE messages SET imap_folder"),
+        ["UPS", "acct-1", "t-2"],
+      );
+    });
+
+    it("deletes local draft message, empty thread, and removes from store on deleteDraft", async () => {
+      vi.mocked(useThreadStore.getState).mockReturnValue(createMockThreadStoreState({
+        updateThread: mockUpdateThread,
+        removeThread: mockRemoveThread,
+      }) as never);
+
+      const mockExecute = vi.fn(() => Promise.resolve());
+      const mockSelect = vi.fn(async (sql: string) => {
+        if (sql.includes("SELECT id, thread_id FROM messages")) {
+          return [{ id: "imap-acct-1-Drafts-42", thread_id: "t-draft-42" }];
+        }
+        if (sql.includes("SELECT id FROM messages WHERE account_id = $1 AND thread_id = $2 LIMIT 1")) {
+          return [];
+        }
+        return [];
+      });
+      vi.mocked(getDb).mockResolvedValue({ execute: mockExecute, select: mockSelect } as never);
+
+      const res = await deleteDraft("acct-1", "imap-acct-1-Drafts-42", "t-draft-42");
+      expect(res.success).toBe(true);
+      expect(mockProvider.deleteDraft).toHaveBeenCalledWith("imap-acct-1-Drafts-42");
+      expect(mockExecute).toHaveBeenCalledWith(
+        "DELETE FROM messages WHERE account_id = $1 AND id = $2",
+        ["acct-1", "imap-acct-1-Drafts-42"],
+      );
+      expect(mockExecute).toHaveBeenCalledWith(
+        "DELETE FROM threads WHERE account_id = $1 AND id = $2",
+        ["acct-1", "t-draft-42"],
+      );
+      expect(mockRemoveThread).toHaveBeenCalledWith("t-draft-42");
+    });
+
+    it("preserves non-empty conversation thread when deleting a reply draft", async () => {
+      vi.mocked(useThreadStore.getState).mockReturnValue(createMockThreadStoreState({
+        updateThread: mockUpdateThread,
+        removeThread: mockRemoveThread,
+      }) as never);
+
+      const mockExecute = vi.fn(() => Promise.resolve());
+      const mockSelect = vi.fn(async (sql: string) => {
+        if (sql.includes("SELECT id, thread_id FROM messages")) {
+          return [{ id: "imap-acct-1-Drafts-99", thread_id: "t-inbox-1" }];
+        }
+        if (sql.includes("SELECT id FROM messages WHERE account_id = $1 AND thread_id = $2 LIMIT 1")) {
+          return [{ id: "imap-acct-1-INBOX-10" }];
+        }
+        return [];
+      });
+      vi.mocked(getDb).mockResolvedValue({ execute: mockExecute, select: mockSelect } as never);
+
+      const res = await deleteDraft("acct-1", "imap-acct-1-Drafts-99", "t-inbox-1");
+      expect(res.success).toBe(true);
+      expect(mockExecute).not.toHaveBeenCalledWith(
+        "DELETE FROM threads WHERE account_id = $1 AND id = $2",
+        expect.anything(),
+      );
+      expect(mockRemoveThread).not.toHaveBeenCalled();
+    });
+
+    it("restores trashed thread to INBOX via untrashThread", async () => {
+      const mockExecute = vi.fn(() => Promise.resolve());
+      const mockSelect = vi.fn(async (sql: string) => {
+        if (sql.includes("SELECT id FROM messages")) {
+          return [{ id: "imap-acct-1-Trash-55" }];
+        }
+        if (sql.includes("FROM labels")) {
+          return [{ id: "TRASH", imap_folder_path: "Trash" }];
+        }
+        return [];
+      });
+      vi.mocked(getDb).mockResolvedValue({ execute: mockExecute, select: mockSelect } as never);
+
+      const res = await untrashThread("acct-1", "t-trash-1", []);
+      expect(res.success).toBe(true);
+      expect(mockRemoveThread).toHaveBeenCalledWith("t-trash-1");
+      expect(mockProvider.untrash).toHaveBeenCalledWith("t-trash-1", [
+        "imap-acct-1-Trash-55",
+      ]);
+      expect(mockExecute).toHaveBeenCalledWith(
+        "DELETE FROM thread_labels WHERE account_id = $1 AND thread_id = $2 AND label_id = $3",
+        ["acct-1", "t-trash-1", "TRASH"],
+      );
+      expect(mockExecute).toHaveBeenCalledWith(
+        "INSERT OR IGNORE INTO thread_labels (account_id, thread_id, label_id) VALUES ($1, $2, 'INBOX')",
+        ["acct-1", "t-trash-1"],
+      );
+      expect(mockExecute).toHaveBeenCalledWith(
+        "UPDATE messages SET imap_folder = 'INBOX', imap_uid = NULL WHERE account_id = $1 AND thread_id = $2 AND imap_folder IS NOT NULL",
+        ["acct-1", "t-trash-1"],
+      );
     });
   });
 });

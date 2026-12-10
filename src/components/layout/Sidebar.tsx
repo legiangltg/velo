@@ -11,6 +11,7 @@ import { useContextMenuStore } from "@/stores/contextMenuStore";
 import { useSmartFolderStore } from "@/stores/smartFolderStore";
 import { useActiveLabel, useActiveCategory } from "@/hooks/useRouteNavigation";
 import { navigateToLabel } from "@/router/navigate";
+import { getSidebarFolderCounts, type AccountSidebarCounts } from "@/services/db/threads";
 import {
   Inbox,
   Star,
@@ -115,6 +116,7 @@ function DroppableNavItem({
 
 function DroppableLabelItem({
   label,
+  count,
   isActive,
   collapsed,
   onClick,
@@ -122,6 +124,7 @@ function DroppableLabelItem({
   onEditClick,
 }: {
   label: Label;
+  count?: number;
   isActive: boolean;
   collapsed: boolean;
   onClick: () => void;
@@ -172,6 +175,17 @@ function DroppableLabelItem({
             <Tag size={14} className="shrink-0" />
           )}
           <span className="flex-1 truncate">{label.name}</span>
+          {count !== undefined && count > 0 && (
+            <span
+              className={`text-[0.625rem] px-1.5 rounded-full leading-normal shrink-0 tabular-nums ${
+                isActive
+                  ? "bg-accent/15 text-accent"
+                  : "bg-sidebar-hover text-sidebar-text/70"
+              }`}
+            >
+              {count.toLocaleString()}
+            </span>
+          )}
           <span
             role="button"
             tabIndex={0}
@@ -251,6 +265,20 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
   }, [sidebarNavConfig]);
 
   const [labelsExpanded, setLabelsExpanded] = useState(false);
+  const [sidebarCounts, setSidebarCounts] = useState<AccountSidebarCounts>({
+    navCounts: {},
+    labelCounts: {},
+    categoryCounts: {},
+  });
+
+  const refreshSidebarCounts = useCallback(async (accountId: string) => {
+    try {
+      const counts = await getSidebarFolderCounts(accountId);
+      setSidebarCounts(counts);
+    } catch (err) {
+      console.error("Failed to load folder counts:", err);
+    }
+  }, []);
 
   // Inline label editing state
   const [editingLabelId, setEditingLabelId] = useState<string | null>(null);
@@ -264,12 +292,15 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
     openMenu("sidebarNav", { x: e.clientX, y: e.clientY }, { navId });
   }, [openMenu]);
 
-  // Load labels when active account changes
+  // Load labels and folder counts when active account changes
   useEffect(() => {
     if (activeAccountId) {
       loadLabels(activeAccountId);
+      refreshSidebarCounts(activeAccountId);
+    } else {
+      setSidebarCounts({ navCounts: {}, labelCounts: {}, categoryCounts: {} });
     }
-  }, [activeAccountId, loadLabels]);
+  }, [activeAccountId, loadLabels, refreshSidebarCounts]);
 
   // Load smart folders when active account changes
   useEffect(() => {
@@ -279,25 +310,33 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
     }
   }, [activeAccountId, loadSmartFolders, refreshSmartFolderCounts]);
 
-  // Reload labels and smart folder counts on sync completion (debounced to avoid waterfall from multiple emitters)
+  // Reload labels, folder counts, and smart folder counts on sync completion or local mutations
   useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const handler = () => {
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => {
+    let syncTimer: ReturnType<typeof setTimeout> | null = null;
+    const handleSyncDone = () => {
+      if (syncTimer) clearTimeout(syncTimer);
+      syncTimer = setTimeout(() => {
         if (activeAccountId) {
           loadLabels(activeAccountId);
           refreshSmartFolderCounts(activeAccountId);
+          refreshSidebarCounts(activeAccountId);
         }
         useUIStore.getState().setSyncingFolder(null);
       }, 500);
     };
-    window.addEventListener("velo-sync-done", handler);
-    return () => {
-      window.removeEventListener("velo-sync-done", handler);
-      if (timer) clearTimeout(timer);
+    const handleCountsChanged = () => {
+      if (activeAccountId) {
+        refreshSidebarCounts(activeAccountId);
+      }
     };
-  }, [activeAccountId, loadLabels, refreshSmartFolderCounts]);
+    window.addEventListener("velo-sync-done", handleSyncDone);
+    window.addEventListener("velo-counts-changed", handleCountsChanged);
+    return () => {
+      window.removeEventListener("velo-sync-done", handleSyncDone);
+      window.removeEventListener("velo-counts-changed", handleCountsChanged);
+      if (syncTimer) clearTimeout(syncTimer);
+    };
+  }, [activeAccountId, loadLabels, refreshSmartFolderCounts, refreshSidebarCounts]);
 
   const handleDeleteLabel = useCallback(async (labelId: string) => {
     if (!activeAccountId) return;
@@ -389,6 +428,18 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
                     {!collapsed && (
                       <span className="flex-1 truncate">{item.label}</span>
                     )}
+                    {item.id !== "tasks" && !collapsed && (sidebarCounts.navCounts[item.id] ?? 0) > 0 && (
+                      <span
+                        data-testid={`nav-count-${item.id}`}
+                        className={`text-[0.625rem] px-1.5 rounded-full leading-normal shrink-0 tabular-nums ${
+                          (isInbox ? (activeLabel === "inbox" && (inboxViewMode === "unified" || activeCategory === "Primary")) : activeLabel === item.id)
+                            ? "bg-accent/15 text-accent"
+                            : "bg-sidebar-hover text-sidebar-text/70"
+                        }`}
+                      >
+                        {sidebarCounts.navCounts[item.id]!.toLocaleString()}
+                      </span>
+                    )}
                     {item.id === "tasks" && taskIncompleteCount > 0 && !collapsed && (
                       <span className="text-[0.625rem] bg-accent/15 text-accent px-1.5 rounded-full leading-normal">
                         {taskIncompleteCount}
@@ -442,6 +493,11 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
                       >
                         <CatIcon size={14} className="shrink-0" />
                         <span className="flex-1 truncate">{cat.label}</span>
+                        {(sidebarCounts.categoryCounts[cat.id] ?? 0) > 0 && (
+                          <span className="text-[0.625rem] px-1.5 rounded-full leading-normal shrink-0 tabular-nums bg-sidebar-hover text-sidebar-text/70">
+                            {sidebarCounts.categoryCounts[cat.id]!.toLocaleString()}
+                          </span>
+                        )}
                       </button>
                     );
                   })}
@@ -528,6 +584,7 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
               <div key={label.id}>
                 <DroppableLabelItem
                   label={label}
+                  count={sidebarCounts.labelCounts[label.id]}
                   isActive={activeLabel === label.id}
                   collapsed={collapsed}
                   onClick={() => navigateToLabel(label.id)}
@@ -552,6 +609,7 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
                     <div key={label.id}>
                       <DroppableLabelItem
                         label={label}
+                        count={sidebarCounts.labelCounts[label.id]}
                         isActive={activeLabel === label.id}
                         collapsed={collapsed}
                         onClick={() => navigateToLabel(label.id)}

@@ -1,12 +1,16 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { deltaSync } from "./sync";
+import { deltaSync, syncPeriod } from "./sync";
 import { GmailClient } from "./client";
 
 // Mock all DB modules
+vi.mock("../db/labels", () => ({
+  upsertLabel: vi.fn(),
+}));
 vi.mock("../db/threads", () => ({
   upsertThread: vi.fn(),
   setThreadLabels: vi.fn(),
   getMutedThreadIds: vi.fn().mockResolvedValue(new Set()),
+  getExistingThreadIds: vi.fn().mockResolvedValue(new Set()),
 }));
 vi.mock("../db/messages", () => ({
   upsertMessage: vi.fn(),
@@ -180,5 +184,51 @@ describe("deltaSync notifications", () => {
     await deltaSync(client, "account-1", "99");
 
     expect(mockNotify).not.toHaveBeenCalled();
+  });
+});
+
+describe("syncPeriod prioritization", () => {
+  it("fetches missing threads before refreshing existing threads", async () => {
+    const { getExistingThreadIds } = await import("../db/threads");
+    vi.mocked(getExistingThreadIds).mockResolvedValue(new Set(["t-existing"]));
+
+    const fetchOrder: string[] = [];
+    const client = {
+      listLabels: vi.fn().mockResolvedValue({ labels: [] }),
+      listThreads: vi.fn().mockResolvedValue({
+        threads: [{ id: "t-existing" }, { id: "t-missing-1" }, { id: "t-missing-2" }],
+      }),
+      getThread: vi.fn().mockImplementation(async (threadId: string) => {
+        fetchOrder.push(threadId);
+        return {
+          id: threadId,
+          historyId: "500",
+          messages: [
+            {
+              id: `msg-${threadId}`,
+              threadId,
+              labelIds: ["INBOX"],
+              snippet: "test",
+              historyId: "500",
+              internalDate: "1704067200000",
+              payload: { partId: "", mimeType: "text/plain", filename: "", headers: [], body: { size: 0 } },
+              sizeEstimate: 100,
+            },
+          ],
+        };
+      }),
+    } as unknown as GmailClient;
+
+    const start = new Date(2025, 2, 1);
+    const end = new Date(2025, 3, 1);
+    await syncPeriod(client, "account-1", start, end, "100");
+
+    expect(client.listThreads).toHaveBeenCalledWith(
+      expect.objectContaining({
+        q: `after:${Math.floor(start.getTime() / 1000)} before:${Math.floor(end.getTime() / 1000)}`,
+      }),
+    );
+    expect(fetchOrder.slice(0, 2)).toEqual(["t-missing-1", "t-missing-2"]);
+    expect(fetchOrder[2]).toBe("t-existing");
   });
 });

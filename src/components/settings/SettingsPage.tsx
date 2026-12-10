@@ -46,6 +46,7 @@ import { SubscriptionManager } from "./SubscriptionManager";
 import { SmartFolderEditor } from "./SmartFolderEditor";
 import { QuickStepEditor } from "./QuickStepEditor";
 import { SmartLabelEditor } from "./SmartLabelEditor";
+import { SyncAuditSection } from "./SyncAuditSection";
 import { SHORTCUTS, getDefaultKeyMap } from "@/constants/shortcuts";
 import { useShortcutStore } from "@/stores/shortcutStore";
 import { COLOR_THEMES } from "@/constants/themes";
@@ -106,6 +107,10 @@ export function SettingsPage() {
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
   const [apiSettingsSaved, setApiSettingsSaved] = useState(false);
+  const [msClientId, setMsClientId] = useState("");
+  const [msClientSecret, setMsClientSecret] = useState("");
+  const [msTenantId, setMsTenantId] = useState("");
+  const [msSettingsSaved, setMsSettingsSaved] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncPeriodDays, setSyncPeriodDays] = useState("365");
   const [blockRemoteImages, setBlockRemoteImages] = useState(true);
@@ -155,6 +160,12 @@ export function SettingsPage() {
       setClientId(id ?? "");
       const secret = await getSecureSetting("google_client_secret");
       setClientSecret(secret ?? "");
+      const savedMsId = await getSetting("microsoft_client_id");
+      setMsClientId(savedMsId ?? "");
+      const savedMsSecret = await getSecureSetting("microsoft_client_secret");
+      setMsClientSecret(savedMsSecret ?? "");
+      const savedMsTenant = await getSetting("microsoft_tenant_id");
+      setMsTenantId(savedMsTenant ?? "");
       const blockImg = await getSetting("block_remote_images");
       setBlockRemoteImages(blockImg !== "false");
       const phishingEnabled = await getSetting("phishing_detection_enabled");
@@ -268,6 +279,14 @@ export function SettingsPage() {
     setTimeout(() => setApiSettingsSaved(false), 2000);
   }, [clientId, clientSecret]);
 
+  const handleSaveMicrosoftSettings = useCallback(async () => {
+    await setSetting("microsoft_client_id", msClientId.trim());
+    await setSecureSetting("microsoft_client_secret", msClientSecret.trim());
+    await setSetting("microsoft_tenant_id", msTenantId.trim());
+    setMsSettingsSaved(true);
+    setTimeout(() => setMsSettingsSaved(false), 2000);
+  }, [msClientId, msClientSecret, msTenantId]);
+
   const handleManualSync = useCallback(async () => {
     const activeIds = accounts.filter((a) => a.isActive).map((a) => a.id);
     if (activeIds.length === 0) return;
@@ -317,7 +336,14 @@ export function SettingsPage() {
     async (accountId: string, email: string) => {
       setReauthStatus((prev) => ({ ...prev, [accountId]: "authorizing" }));
       try {
-        await reauthorizeAccount(accountId, email);
+        const { getAccount } = await import("@/services/db/accounts");
+        const dbAccount = await getAccount(accountId);
+        if (dbAccount?.provider === "imap" && dbAccount.auth_method === "oauth2") {
+          const { reauthorizeOAuthImapAccount } = await import("@/services/oauth/oauthTokenManager");
+          await reauthorizeOAuthImapAccount(accountId);
+        } else {
+          await reauthorizeAccount(accountId, email);
+        }
         setReauthStatus((prev) => ({ ...prev, [accountId]: "done" }));
         setTimeout(() => {
           setReauthStatus((prev) => ({ ...prev, [accountId]: "idle" }));
@@ -970,6 +996,46 @@ export function SettingsPage() {
                     </div>
                   </Section>
 
+                  <Section title="Microsoft / Exchange Online OAuth">
+                    <p className="text-xs text-text-tertiary mb-3">
+                      Leave Client ID blank to use the built-in Thunderbird-style Microsoft OAuth2 sign-in. Set a custom Azure App Registration Client ID or Tenant ID below for private/enterprise apps (redirect URI:{" "}
+                      <code className="bg-bg-tertiary px-1 rounded">http://127.0.0.1:17248</code>).
+                    </p>
+                    <div className="space-y-3">
+                      <TextField
+                        label="Client ID (optional)"
+                        size="md"
+                        type="text"
+                        value={msClientId}
+                        onChange={(e) => setMsClientId(e.target.value)}
+                        placeholder="Leave blank for default Thunderbird-style sign-in"
+                      />
+                      <TextField
+                        label="Client Secret (optional)"
+                        size="md"
+                        type="password"
+                        value={msClientSecret}
+                        onChange={(e) => setMsClientSecret(e.target.value)}
+                        placeholder="Only needed for confidential Web apps"
+                      />
+                      <TextField
+                        label="Tenant ID (optional)"
+                        size="md"
+                        type="text"
+                        value={msTenantId}
+                        onChange={(e) => setMsTenantId(e.target.value)}
+                        placeholder="common (default), organizations, or Tenant GUID"
+                      />
+                      <Button
+                        variant="primary"
+                        size="md"
+                        onClick={handleSaveMicrosoftSettings}
+                      >
+                        {msSettingsSaved ? "Saved!" : "Save"}
+                      </Button>
+                    </div>
+                  </Section>
+
                   <Section title="Sync">
                     <div className="flex items-center justify-between">
                       <span className="text-sm text-text-secondary">
@@ -1022,12 +1088,16 @@ export function SettingsPage() {
                         <option value="90">Last 90 days</option>
                         <option value="180">Last 180 days</option>
                         <option value="365">Last 1 year</option>
+                        <option value="730">Last 2 years</option>
+                        <option value="0">All time</option>
                       </select>
                     </SettingRow>
                     <p className="text-xs text-text-tertiary">
                       Changes apply on the next full resync.
                     </p>
                   </Section>
+
+                  <SyncAuditSection />
 
                   <SyncOfflineSection />
                 </>
@@ -1727,10 +1797,17 @@ function DeveloperTab() {
 
 function AboutTab() {
   const [appVersion, setAppVersion] = useState("");
+  const [portableInfo, setPortableInfo] = useState<{
+    is_portable: boolean;
+    data_dir: string | null;
+  } | null>(null);
 
   useEffect(() => {
     import("@tauri-apps/api/app").then(({ getVersion }) =>
       getVersion().then(setAppVersion),
+    );
+    import("@/utils/portable").then(({ getPortableConfig }) =>
+      getPortableConfig().then(setPortableInfo),
     );
   }, []);
 
@@ -1754,6 +1831,18 @@ function AboutTab() {
         <p className="text-sm text-text-secondary leading-relaxed">
           A fast, open-source desktop email client built with privacy in mind. Your emails stay on your machine — no cloud, no tracking.
         </p>
+        {portableInfo && (
+          <div className="mt-3 px-3 py-2 rounded-lg bg-bg-secondary text-xs text-text-secondary">
+            <span className="font-medium text-text-primary">Storage Mode: </span>
+            {portableInfo.is_portable ? (
+              <>
+                Portable (<code className="text-accent">{portableInfo.data_dir}</code>)
+              </>
+            ) : (
+              "Standard (AppData)"
+            )}
+          </div>
+        )}
       </Section>
 
       <Section title="Links">

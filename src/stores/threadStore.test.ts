@@ -184,4 +184,19 @@ describe("threadStore", () => {
     const other = useThreadStore.getState().threads.find((t) => t.id === "thread-2");
     expect(other?.isRead).toBe(true); // was already true
   });
+
+  it("stores searchMessageIds and targetMessage and resets searchMessageIds on clearSearch", () => {
+    const hitMap = new Map([["thread-1", "msg-older"]]);
+    useThreadStore.getState().setSearch("budget", new Set(["thread-1"]), hitMap);
+    expect(useThreadStore.getState().searchMessageIds?.get("thread-1")).toBe("msg-older");
+
+    useThreadStore.getState().setTargetMessage("thread-1", "msg-older");
+    expect(useThreadStore.getState().targetMessage).toEqual({
+      threadId: "thread-1",
+      messageId: "msg-older",
+    });
+
+    useThreadStore.getState().clearSearch();
+    expect(useThreadStore.getState().searchMessageIds).toBeNull();
+  });
 });

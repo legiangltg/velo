@@ -3,14 +3,14 @@ import type { Thread } from "@/stores/threadStore";
 import { useThreadStore } from "@/stores/threadStore";
 import { useAccountStore } from "@/stores/accountStore";
 import { useActiveLabel } from "@/hooks/useRouteNavigation";
-import { archiveThread, trashThread, permanentDeleteThread, markThreadRead, starThread, spamThread } from "@/services/emailActions";
+import { archiveThread, trashThread, untrashThread, permanentDeleteThread, markThreadRead, starThread, spamThread } from "@/services/emailActions";
 import { deleteThread as deleteThreadFromDb, pinThread as pinThreadDb, unpinThread as unpinThreadDb, muteThread as muteThreadDb, unmuteThread as unmuteThreadDb } from "@/services/db/threads";
 import { deleteDraftsForThread } from "@/services/gmail/draftDeletion";
 import { snoozeThread } from "@/services/snooze/snoozeManager";
 import { getGmailClient } from "@/services/gmail/tokenManager";
 import { SnoozeDialog } from "./SnoozeDialog";
 import { FollowUpDialog } from "./FollowUpDialog";
-import { Archive, Trash2, MailOpen, Mail, Star, Clock, Ban, Pin, MailMinus, BellRing, VolumeX, Reply, ReplyAll, Forward, FolderInput, Printer, Download, ExternalLink, PanelRightClose, PanelRightOpen, ListTodo } from "lucide-react";
+import { Archive, Trash2, RotateCcw, MailOpen, Mail, Star, Clock, Ban, Pin, MailMinus, BellRing, VolumeX, Reply, ReplyAll, Forward, FolderInput, Printer, Download, ExternalLink, PanelRightClose, PanelRightOpen, ListTodo } from "lucide-react";
 import type { DbMessage } from "@/services/db/messages";
 import { insertFollowUpReminder, getFollowUpForThread, cancelFollowUpForThread } from "@/services/db/followUpReminders";
 import { Button } from "@/components/ui/Button";
@@ -45,6 +45,8 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
   const [showFollowUp, setShowFollowUp] = useState(false);
   const [hasFollowUp, setHasFollowUp] = useState(false);
   const isSpamView = activeLabel === "spam";
+  const isTrashView = activeLabel === "trash";
+  const isTrashed = isTrashView || thread.labelIds.includes("TRASH");
   const hasLastMessage = !!messages?.length;
 
   // Check if thread has an active follow-up reminder
@@ -70,6 +72,11 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
     await archiveThread(activeAccountId, thread.id, []);
   };
 
+  const handleRestore = async () => {
+    if (!activeAccountId) return;
+    await untrashThread(activeAccountId, thread.id, []);
+  };
+
   const handleDelete = async () => {
     if (!activeAccountId) return;
     const isTrashView = activeLabel === "trash";
@@ -78,12 +85,17 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
       await permanentDeleteThread(activeAccountId, thread.id, []);
       await deleteThreadFromDb(activeAccountId, thread.id);
     } else if (isDraftsView) {
-      removeThread(thread.id);
-      try {
-        const client = await getGmailClient(activeAccountId);
-        await deleteDraftsForThread(client, activeAccountId, thread.id);
-      } catch (err) {
-        console.error("Failed to delete drafts:", err);
+      const account = useAccountStore.getState().accounts.find((a) => a.id === activeAccountId);
+      if (account?.provider === "imap") {
+        await permanentDeleteThread(activeAccountId, thread.id, []);
+      } else {
+        removeThread(thread.id);
+        try {
+          const client = await getGmailClient(activeAccountId);
+          await deleteDraftsForThread(client, activeAccountId, thread.id);
+        } catch (err) {
+          console.error("Failed to delete drafts:", err);
+        }
       }
     } else {
       await trashThread(activeAccountId, thread.id, []);
@@ -237,8 +249,27 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
         )}
 
         {/* Core actions group */}
+        {isTrashed && (
+          <Button
+            variant="secondary"
+            size="xs"
+            icon={<RotateCcw size={14} />}
+            onClick={handleRestore}
+            title="Restore to Inbox"
+            className="text-accent hover:text-accent"
+          >
+            Restore
+          </Button>
+        )}
         <Button variant="secondary" iconOnly icon={<Archive size={15} />} onClick={handleArchive} title="Archive (e)" />
-        <Button variant="secondary" iconOnly icon={<Trash2 size={15} />} onClick={handleDelete} title="Delete (#)" />
+        <Button
+          variant="secondary"
+          iconOnly
+          icon={<Trash2 size={15} />}
+          onClick={handleDelete}
+          title={isTrashView ? "Delete Permanently (#)" : "Delete (#)"}
+          className={isTrashView ? "text-error hover:text-error" : ""}
+        />
         <Button
           variant="secondary"
           iconOnly

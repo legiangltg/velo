@@ -161,6 +161,24 @@ describe("GmailApiProvider", () => {
     });
   });
 
+  describe("untrash", () => {
+    it("removes TRASH and adds INBOX label", async () => {
+      vi.mocked(mockClient.modifyThread).mockResolvedValue({
+        id: "thread-1",
+        historyId: "123",
+        messages: [],
+      });
+
+      await provider.untrash("thread-1", ["msg-1"]);
+
+      expect(mockClient.modifyThread).toHaveBeenCalledWith(
+        "thread-1",
+        ["INBOX"],
+        ["TRASH"],
+      );
+    });
+  });
+
   describe("permanentDelete", () => {
     it("calls deleteThread", async () => {
       vi.mocked(mockClient.deleteThread).mockResolvedValue(undefined);

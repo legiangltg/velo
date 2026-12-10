@@ -9,6 +9,7 @@ use tauri_plugin_autostart::MacosLauncher;
 mod commands;
 mod imap;
 mod oauth;
+mod portable;
 mod smtp;
 
 #[tauri::command]
@@ -60,6 +61,16 @@ pub fn run() {
         }
     }
 
+    // Configure Portable Mode before Tauri / WebView2 initialization so WebView2
+    // user data and logs stay inside `<exe_dir>/data/` when portable markers are present.
+    let portable_dir = portable::init_portable_dirs();
+    #[cfg(windows)]
+    if let Some(ref dir) = portable_dir {
+        let webview_dir = dir.join("webview");
+        let _ = std::fs::create_dir_all(&webview_dir);
+        std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &webview_dir);
+    }
+
     tauri::Builder::default()
         // Single instance MUST be first
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
@@ -88,8 +99,16 @@ pub fn run() {
         .plugin(tauri_plugin_os::init())
         .invoke_handler(tauri::generate_handler![
             oauth::start_oauth_server,
+            oauth::start_oauth_webview,
             oauth::oauth_exchange_token,
             oauth::oauth_refresh_token,
+            portable::get_portable_config,
+            portable::portable_read_key,
+            portable::portable_write_key,
+            portable::portable_cache_write,
+            portable::portable_cache_read,
+            portable::portable_cache_remove,
+            portable::portable_cache_clear,
             set_tray_tooltip,
             close_splashscreen,
             open_devtools,
@@ -113,19 +132,27 @@ pub fn run() {
             commands::smtp_send_email,
             commands::smtp_test_connection,
         ])
-        .setup(|app| {
+        .setup(move |app| {
             {
                 let level = if cfg!(debug_assertions) {
                     log::LevelFilter::Debug
                 } else {
                     log::LevelFilter::Info
                 };
-                app.handle().plugin(
-                    tauri_plugin_log::Builder::default()
-                        .level(level)
-                        .level_for("sqlx::query", log::LevelFilter::Warn)
-                        .build(),
-                )?;
+                let mut log_builder = tauri_plugin_log::Builder::default()
+                    .level(level)
+                    .level_for("sqlx::query", log::LevelFilter::Warn);
+                if let Some(ref dir) = portable_dir {
+                    use tauri_plugin_log::{Target, TargetKind};
+                    log_builder = log_builder.targets([
+                        Target::new(TargetKind::Stdout),
+                        Target::new(TargetKind::Folder {
+                            path: dir.join("logs"),
+                            file_name: Some("velo".into()),
+                        }),
+                    ]);
+                }
+                app.handle().plugin(log_builder.build())?;
             }
 
             #[cfg(not(target_os = "linux"))]

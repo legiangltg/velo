@@ -38,16 +38,20 @@ fn configure_tcp_socket(stream: &TcpStream) {
 
 // ---------- XOAUTH2 authenticator ----------
 
+/// Build raw SASL XOAUTH2 initial client response bytes:
+/// `user=<user>\x01auth=Bearer <access_token>\x01\x01`
+fn build_xoauth2_payload(user: &str, access_token: &str) -> Vec<u8> {
+    format!("user={user}\x01auth=Bearer {access_token}\x01\x01").into_bytes()
+}
+
 struct XOAuth2 {
     response: Vec<u8>,
 }
 
 impl XOAuth2 {
     fn new(user: &str, access_token: &str) -> Self {
-        // XOAUTH2 format: "user=" {user} "\x01auth=Bearer " {token} "\x01\x01"
-        let s = format!("user={}\x01auth=Bearer {}\x01\x01", user, access_token);
         Self {
-            response: s.into_bytes(),
+            response: build_xoauth2_payload(user, access_token),
         }
     }
 }
@@ -163,7 +167,29 @@ async fn connect_inner(config: &ImapConfig) -> Result<ImapSession, String> {
     }
 
     let stream = connect_stream(config).await?;
-    let client = Client::new(stream);
+    let mut client = Client::new(stream);
+
+    // Consume the initial server greeting (* OK / * PREAUTH) before authenticating.
+    // Without this, async_imap::Client::authenticate reads the greeting as the
+    // response to AUTHENTICATE instead of the `+ ` continuation challenge and hangs.
+    let greeting = tokio::time::timeout(IMAP_CMD_TIMEOUT, client.read_response())
+        .await
+        .map_err(|_| format!(
+            "Reading server greeting timed out after {}s — check your server settings or network connection",
+            IMAP_CMD_TIMEOUT.as_secs()
+        ))?
+        .ok_or_else(|| "IMAP server closed connection before sending greeting".to_string())?
+        .map_err(|e| format!("Failed to read IMAP greeting: {e}"))?;
+
+    if matches!(
+        greeting.parsed(),
+        async_imap::imap_proto::Response::Done {
+            status: async_imap::imap_proto::Status::Bye,
+            ..
+        }
+    ) {
+        return Err("IMAP server rejected connection (BYE)".to_string());
+    }
 
     tokio::time::timeout(AUTH_TIMEOUT, authenticate(client, config))
         .await
@@ -257,7 +283,7 @@ pub async fn fetch_messages(
     // Some IMAP servers return empty streams for UID FETCH despite valid UIDs.
     let fetches = tokio::time::timeout(IMAP_FETCH_TIMEOUT, async {
         let stream = session
-            .uid_fetch(uid_range, "UID FLAGS INTERNALDATE BODY.PEEK[]")
+            .uid_fetch(uid_range, "(UID FLAGS INTERNALDATE BODY.PEEK[])")
             .await
             .map_err(|e| format!("UID FETCH {folder} uids={uid_range} failed: {e}"))?;
         Ok::<_, String>(stream.collect::<Vec<_>>().await)
@@ -336,7 +362,7 @@ pub async fn fetch_message_body(
     let uid_str = uid.to_string();
     let fetches: Vec<_> = tokio::time::timeout(IMAP_FETCH_TIMEOUT, async {
         let stream = session
-            .uid_fetch(&uid_str, "UID FLAGS BODY.PEEK[]")
+            .uid_fetch(&uid_str, "(UID FLAGS BODY.PEEK[])")
             .await
             .map_err(|e| format!("UID FETCH failed: {e}"))?;
         Ok::<_, String>(stream.collect::<Vec<_>>().await)
@@ -366,27 +392,78 @@ pub async fn fetch_message_body(
     parse_message(&parser, raw, uid, folder, raw_size, is_read, is_starred, is_draft, None)
 }
 
+/// Search for UIDs strictly greater than `last_uid` using RFC 3501 `UID <n>:*`.
+/// Uses `mailbox.uid_next` for O(1) skip when no new messages exist and falls back
+/// to `UID SEARCH ALL` if a non-compliant server rejects `UID <n>:*` or returns empty
+/// despite `UIDNEXT > last_uid + 1`.
+async fn search_uids_after<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug>(
+    session: &mut Session<S>,
+    folder: &str,
+    last_uid: u32,
+    uid_next: Option<u32>,
+) -> Result<Vec<u32>, String> {
+    let start_uid = last_uid.saturating_add(1);
+
+    if let Some(next) = uid_next {
+        if next > 0 && next <= start_uid {
+            return Ok(vec![]);
+        }
+    }
+
+    let uid_query = format!("UID {start_uid}:*");
+    match tokio::time::timeout(IMAP_SEARCH_TIMEOUT, session.uid_search(&uid_query)).await {
+        Ok(Ok(uids)) => {
+            let mut result: Vec<u32> = uids.into_iter().filter(|&u| u > last_uid).collect();
+            result.sort();
+            if result.is_empty() && uid_next.is_some_and(|next| next > start_uid) {
+                log::warn!(
+                    "search_uids_after {folder}: `{uid_query}` returned empty despite UIDNEXT={:?}, falling back to ALL",
+                    uid_next,
+                );
+                if let Ok(Ok(all_uids)) =
+                    tokio::time::timeout(IMAP_SEARCH_TIMEOUT, session.uid_search("ALL")).await
+                {
+                    let mut fallback: Vec<u32> =
+                        all_uids.into_iter().filter(|&u| u > last_uid).collect();
+                    fallback.sort();
+                    return Ok(fallback);
+                }
+            }
+            Ok(result)
+        }
+        Ok(Err(e)) => {
+            log::warn!(
+                "search_uids_after {folder}: `{uid_query}` failed ({e}), falling back to ALL",
+            );
+            if let Ok(Ok(all_uids)) =
+                tokio::time::timeout(IMAP_SEARCH_TIMEOUT, session.uid_search("ALL")).await
+            {
+                let mut fallback: Vec<u32> =
+                    all_uids.into_iter().filter(|&u| u > last_uid).collect();
+                fallback.sort();
+                return Ok(fallback);
+            }
+            Err(format!("UID SEARCH failed: {e}"))
+        }
+        Err(_) => Err(format!(
+            "UID SEARCH timed out after {}s — check your server settings or network connection",
+            IMAP_SEARCH_TIMEOUT.as_secs()
+        )),
+    }
+}
+
 /// Get UIDs of messages newer than `last_uid`.
 pub async fn fetch_new_uids(
     session: &mut ImapSession,
     folder: &str,
     last_uid: u32,
 ) -> Result<Vec<u32>, String> {
-    tokio::time::timeout(IMAP_CMD_TIMEOUT, session.select(folder))
+    let mailbox = tokio::time::timeout(IMAP_CMD_TIMEOUT, session.select(folder))
         .await
         .map_err(|_| format!("SELECT {folder} timed out after {}s — check your server settings or network connection", IMAP_CMD_TIMEOUT.as_secs()))?
         .map_err(|e| format!("SELECT {folder} failed: {e}"))?;
 
-    let query = format!("{}:*", last_uid + 1);
-    let uids = tokio::time::timeout(IMAP_SEARCH_TIMEOUT, session.uid_search(&query))
-        .await
-        .map_err(|_| format!("UID SEARCH timed out after {}s — check your server settings or network connection", IMAP_SEARCH_TIMEOUT.as_secs()))?
-        .map_err(|e| format!("UID SEARCH failed: {e}"))?;
-
-    // Filter out last_uid itself (IMAP returns it if it's the highest UID)
-    let mut result: Vec<u32> = uids.into_iter().filter(|&u| u > last_uid).collect();
-    result.sort();
-    Ok(result)
+    search_uids_after(session, folder, last_uid, mailbox.uid_next).await
 }
 
 /// Search for all UIDs in a folder using `UID SEARCH ALL`.
@@ -526,17 +603,77 @@ pub async fn delete_messages(
     Ok(())
 }
 
+/// Extract a header value (case-insensitive) from raw RFC 2822 bytes.
+fn extract_raw_header(raw_message: &[u8], header_name: &str) -> Option<String> {
+    let raw_str = std::str::from_utf8(raw_message).ok()?;
+    let header_end = raw_str
+        .find("\r\n\r\n")
+        .or_else(|| raw_str.find("\n\n"))
+        .unwrap_or(raw_str.len());
+    let header_section = &raw_str[..header_end];
+    let target = header_name.to_ascii_lowercase();
+
+    for line in header_section.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if let Some((name, value)) = trimmed.split_once(':') {
+            if name.trim().to_ascii_lowercase() == target {
+                let val = value.trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Best-effort lookup of a newly appended message's UID by its Message-ID header.
+async fn find_uid_by_message_id(
+    session: &mut ImapSession,
+    folder: &str,
+    message_id: &str,
+) -> Option<u32> {
+    if tokio::time::timeout(IMAP_CMD_TIMEOUT, session.select(folder))
+        .await
+        .ok()?
+        .is_err()
+    {
+        return None;
+    }
+
+    let cleaned = message_id.trim().replace('"', "");
+    if cleaned.is_empty() {
+        return None;
+    }
+    let query = format!("HEADER Message-ID \"{cleaned}\"");
+    let uids = tokio::time::timeout(IMAP_SEARCH_TIMEOUT, session.uid_search(&query))
+        .await
+        .ok()?
+        .ok()?;
+    uids.into_iter().max()
+}
+
 /// Append a raw message to a folder (for saving sent mail or drafts).
+/// For drafts (`\\Draft` flag), performs a best-effort lookup of the appended UID
+/// via the `Message-ID` header so subsequent draft updates/deletions can remove it.
 pub async fn append_message(
     session: &mut ImapSession,
     folder: &str,
     flags: Option<&str>,
     raw_message: &[u8],
-) -> Result<(), String> {
+) -> Result<Option<u32>, String> {
     tokio::time::timeout(IMAP_FETCH_TIMEOUT, session.append(folder, flags, None, raw_message))
         .await
         .map_err(|_| format!("APPEND timed out after {}s — check your server settings or network connection", IMAP_FETCH_TIMEOUT.as_secs()))?
-        .map_err(|e| format!("APPEND failed: {e}"))
+        .map_err(|e| format!("APPEND failed: {e}"))?;
+
+    if flags.is_some_and(|f| f.contains("Draft")) {
+        if let Some(msg_id) = extract_raw_header(raw_message, "Message-ID") {
+            return Ok(find_uid_by_message_id(session, folder, &msg_id).await);
+        }
+    }
+
+    Ok(None)
 }
 
 /// Get folder status (UIDVALIDITY, UIDNEXT, MESSAGES, UNSEEN).
@@ -682,8 +819,8 @@ pub async fn fetch_raw_message(
 /// For each folder: SELECT, compare UIDVALIDITY, UID SEARCH for new messages.
 /// This replaces N separate connections (status + fetch_new_uids per folder)
 /// with a single connection that checks all folders.
-pub async fn delta_check_folders(
-    session: &mut ImapSession,
+pub async fn delta_check_folders<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug>(
+    session: &mut Session<S>,
     folders: &[DeltaCheckRequest],
 ) -> Result<Vec<DeltaCheckResult>, String> {
     let mut results = Vec::with_capacity(folders.len());
@@ -710,24 +847,16 @@ pub async fn delta_check_folders(
                 uidvalidity: current_uidvalidity,
                 new_uids: vec![],
                 uidvalidity_changed: true,
+                exists: Some(mailbox.exists),
             });
             continue;
         }
 
-        // UID SEARCH for messages newer than last_uid
-        let query = format!("{}:*", req.last_uid + 1);
-        let new_uids = match tokio::time::timeout(IMAP_SEARCH_TIMEOUT, session.uid_search(&query)).await {
-            Ok(Ok(uids)) => {
-                let mut result: Vec<u32> = uids.into_iter().filter(|&u| u > req.last_uid).collect();
-                result.sort();
-                result
-            }
-            Ok(Err(e)) => {
-                log::warn!("delta_check: UID SEARCH {} failed: {e}", req.folder);
-                vec![]
-            }
-            Err(_) => {
-                log::warn!("delta_check: UID SEARCH {} timed out after {}s", req.folder, IMAP_SEARCH_TIMEOUT.as_secs());
+        // UID SEARCH for messages newer than last_uid (RFC 3501 `UID <n>:*`)
+        let new_uids = match search_uids_after(session, &req.folder, req.last_uid, mailbox.uid_next).await {
+            Ok(uids) => uids,
+            Err(e) => {
+                log::warn!("delta_check: {} for {}: {e}", req.folder, req.last_uid);
                 vec![]
             }
         };
@@ -737,10 +866,21 @@ pub async fn delta_check_folders(
             uidvalidity: current_uidvalidity,
             new_uids,
             uidvalidity_changed: false,
+            exists: Some(mailbox.exists),
         });
     }
 
     Ok(results)
+}
+
+/// Build an RFC 3501 IMAP SEARCH query from optional `SINCE` and `BEFORE` dates (`DD-Mon-YYYY`).
+fn build_date_search_query(since_date: Option<&str>, before_date: Option<&str>) -> String {
+    match (since_date, before_date) {
+        (Some(since), Some(before)) => format!("SINCE {since} BEFORE {before}"),
+        (Some(since), None) => format!("SINCE {since}"),
+        (None, Some(before)) => format!("BEFORE {before}"),
+        (None, None) => "ALL".to_string(),
+    }
 }
 
 /// Search a folder: SELECT → UID SEARCH, returning UIDs and folder status without fetching bodies.
@@ -751,6 +891,7 @@ pub async fn search_folder(
     session: &mut ImapSession,
     folder: &str,
     since_date: Option<String>,
+    before_date: Option<String>,
 ) -> Result<ImapFolderSearchResult, String> {
     // SELECT the folder
     let mailbox = tokio::time::timeout(IMAP_CMD_TIMEOUT, session.select(folder))
@@ -766,11 +907,8 @@ pub async fn search_folder(
         highest_modseq: mailbox.highest_modseq,
     };
 
-    // UID SEARCH with optional SINCE date filter (RFC 3501 §6.4.4)
-    let search_query = match &since_date {
-        Some(date) => format!("SINCE {date}"),
-        None => "ALL".to_string(),
-    };
+    // UID SEARCH with optional SINCE / BEFORE date filter (RFC 3501 §6.4.4)
+    let search_query = build_date_search_query(since_date.as_deref(), before_date.as_deref());
     let uids_raw = tokio::time::timeout(IMAP_SEARCH_TIMEOUT, session.uid_search(&search_query))
         .await
         .map_err(|_| format!("UID SEARCH {search_query} {folder} timed out after {}s — check your server settings or network connection", IMAP_SEARCH_TIMEOUT.as_secs()))?
@@ -861,7 +999,7 @@ pub async fn sync_folder(
 
         let fetches = tokio::time::timeout(IMAP_FETCH_TIMEOUT, async {
             let stream = session
-                .uid_fetch(&uid_set, "UID FLAGS INTERNALDATE BODY.PEEK[]")
+                .uid_fetch(&uid_set, "(UID FLAGS INTERNALDATE BODY.PEEK[])")
                 .await
                 .map_err(|e| format!("UID FETCH {folder} uids={uid_set} failed: {e}"))?;
             Ok::<_, String>(stream.collect::<Vec<_>>().await)
@@ -961,8 +1099,8 @@ pub async fn raw_fetch_messages(
     // LOGIN
     let login_cmd = if config.auth_method == "oauth2" {
         // XOAUTH2: AUTHENTICATE XOAUTH2 <base64>
-        let xoauth2 = format!("user={}\x01auth=Bearer {}\x01\x01", config.username, config.password);
-        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, xoauth2.as_bytes());
+        let xoauth2 = build_xoauth2_payload(&config.username, &config.password);
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &xoauth2);
         format!("a1 AUTHENTICATE XOAUTH2 {b64}\r\n")
     } else {
         format!("a1 LOGIN \"{}\" \"{}\"\r\n", config.username, config.password)
@@ -1062,8 +1200,14 @@ pub async fn raw_fetch_diagnostic(
         output.push_str(&format!("S: {}", String::from_utf8_lossy(&buf[..n])));
     }
 
-    // LOGIN
-    let login_cmd = format!("a1 LOGIN \"{}\" \"{}\"\r\n", config.username, config.password);
+    // LOGIN or XOAUTH2
+    let login_cmd = if config.auth_method == "oauth2" {
+        let xoauth2 = build_xoauth2_payload(&config.username, &config.password);
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &xoauth2);
+        format!("a1 AUTHENTICATE XOAUTH2 {b64}\r\n")
+    } else {
+        format!("a1 LOGIN \"{}\" \"{}\"\r\n", config.username, config.password)
+    };
     stream.write_all(login_cmd.as_bytes()).await.map_err(|e| format!("LOGIN: {e}"))?;
     let n = stream.read(&mut buf).await.map_err(|e| format!("LOGIN read: {e}"))?;
     output.push_str(&format!("S: {}", String::from_utf8_lossy(&buf[..n])));
@@ -1832,5 +1976,159 @@ fn format_address_list(addr: Option<&mail_parser::Address>) -> Option<String> {
         None
     } else {
         Some(parts.join(", "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_xoauth2_payload_format() {
+        let payload = build_xoauth2_payload("user@contoso.com", "tok123");
+        assert_eq!(payload, b"user=user@contoso.com\x01auth=Bearer tok123\x01\x01");
+    }
+
+    #[test]
+    fn test_xoauth2_authenticator_sends_once() {
+        let mut auth = XOAuth2::new("user@contoso.com", "tok123");
+        assert_eq!(
+            auth.process(b""),
+            b"user=user@contoso.com\x01auth=Bearer tok123\x01\x01"
+        );
+        // Second challenge (error response) returns empty slice
+        assert!(auth.process(b"error").is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_xoauth2_handshake_consumes_greeting_and_succeeds() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+
+        let server_task = tokio::spawn(async move {
+            // 1. Send Exchange Online-style greeting
+            server_io
+                .write_all(b"* OK Microsoft Exchange IMAP4 service ready.\r\n")
+                .await
+                .unwrap();
+
+            // 2. Read tagged AUTHENTICATE XOAUTH2 command
+            let mut reader = BufReader::new(server_io);
+            let mut cmd = String::new();
+            reader.read_line(&mut cmd).await.unwrap();
+            let tag = cmd.split_whitespace().next().unwrap().to_string();
+            assert!(cmd.ends_with("AUTHENTICATE XOAUTH2\r\n"));
+
+            // 3. Send continuation prompt `+ `
+            reader.get_mut().write_all(b"+ \r\n").await.unwrap();
+
+            // 4. Read base64 XOAUTH2 payload
+            let mut b64_line = String::new();
+            reader.read_line(&mut b64_line).await.unwrap();
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(b64_line.trim())
+                .unwrap();
+            assert_eq!(
+                decoded,
+                b"user=gianglt@hilo.com.vn\x01auth=Bearer my-access-token\x01\x01"
+            );
+
+            // 5. Send tagged OK
+            reader
+                .get_mut()
+                .write_all(format!("{tag} OK AUTHENTICATE completed.\r\n").as_bytes())
+                .await
+                .unwrap();
+        });
+
+        let mut client = Client::new(client_io);
+        let greeting = client.read_response().await.unwrap().unwrap();
+        assert!(!matches!(
+            greeting.parsed(),
+            async_imap::imap_proto::Response::Done {
+                status: async_imap::imap_proto::Status::Bye,
+                ..
+            }
+        ));
+
+        let auth = XOAuth2::new("gianglt@hilo.com.vn", "my-access-token");
+        let _session = client
+            .authenticate("XOAUTH2", auth)
+            .await
+            .map_err(|(e, _)| e)
+            .unwrap();
+
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_delta_check_uses_uid_search_key() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+
+        let server_task = tokio::spawn(async move {
+            server_io.write_all(b"* OK IMAP ready\r\n").await.unwrap();
+            let mut reader = BufReader::new(server_io);
+
+            // LOGIN
+            let mut cmd = String::new();
+            reader.read_line(&mut cmd).await.unwrap();
+            let tag = cmd.split_whitespace().next().unwrap().to_string();
+            reader.get_mut().write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await.unwrap();
+
+            // SELECT INBOX
+            cmd.clear();
+            reader.read_line(&mut cmd).await.unwrap();
+            let tag = cmd.split_whitespace().next().unwrap().to_string();
+            reader.get_mut().write_all(
+                b"* 100 EXISTS\r\n* OK [UIDVALIDITY 42] ok\r\n* OK [UIDNEXT 70003] ok\r\n"
+            ).await.unwrap();
+            reader.get_mut().write_all(format!("{tag} OK [READ-WRITE] SELECT completed\r\n").as_bytes()).await.unwrap();
+
+            // Expect RFC 3501 `UID SEARCH UID 70001:*` (not sequence-set `70001:*`)
+            cmd.clear();
+            reader.read_line(&mut cmd).await.unwrap();
+            let tag = cmd.split_whitespace().next().unwrap().to_string();
+            assert!(
+                cmd.contains("UID SEARCH UID 70001:*"),
+                "Expected UID SEARCH with UID keyword, got: {cmd}",
+            );
+            reader.get_mut().write_all(b"* SEARCH 70001 70002\r\n").await.unwrap();
+            reader.get_mut().write_all(format!("{tag} OK SEARCH completed\r\n").as_bytes()).await.unwrap();
+        });
+
+        let mut client = Client::new(client_io);
+        client.read_response().await.unwrap().unwrap();
+        let mut session = client.login("user", "pass").await.map_err(|(e, _)| e).unwrap();
+
+        let results = delta_check_folders(
+            &mut session,
+            &[DeltaCheckRequest {
+                folder: "INBOX".to_string(),
+                last_uid: 70000,
+                uidvalidity: 42,
+            }],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].new_uids, vec![70001, 70002]);
+        server_task.await.unwrap();
+    }
+
+    #[test]
+    fn test_build_date_search_query() {
+        assert_eq!(build_date_search_query(None, None), "ALL");
+        assert_eq!(
+            build_date_search_query(Some("1-Jan-2025"), None),
+            "SINCE 1-Jan-2025"
+        );
+        assert_eq!(
+            build_date_search_query(None, Some("1-Feb-2025")),
+            "BEFORE 1-Feb-2025"
+        );
+        assert_eq!(
+            build_date_search_query(Some("1-Jan-2025"), Some("1-Feb-2025")),
+            "SINCE 1-Jan-2025 BEFORE 1-Feb-2025"
+        );
     }
 }

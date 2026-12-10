@@ -7,6 +7,8 @@ vi.mock("./tokenManager", () => ({
 vi.mock("./sync", () => ({
   initialSync: vi.fn(),
   deltaSync: vi.fn(),
+  syncPeriod: vi.fn(),
+  syncMissingForLabel: vi.fn(),
 }));
 vi.mock("../db/accounts", () => ({
   getAccount: vi.fn(),
@@ -25,6 +27,8 @@ vi.mock("../db/messages", () => ({
 vi.mock("../imap/imapSync", () => ({
   imapInitialSync: vi.fn(),
   imapDeltaSync: vi.fn(),
+  imapSyncPeriod: vi.fn(),
+  imapSyncFolderMissing: vi.fn(),
 }));
 vi.mock("../db/folderSyncState", () => ({
   clearAllFolderSyncStates: vi.fn(),
@@ -52,11 +56,16 @@ import {
   startBackgroundSync,
   stopBackgroundSync,
   triggerSync,
+  syncAccountPeriod,
+  syncMissingForFolder,
+  resolveSyncPeriodRange,
   onSyncStatus,
 } from "./syncManager";
-import { getAccount } from "../db/accounts";
+import { getAccount, type DbAccount } from "../db/accounts";
+import { getSetting } from "../db/settings";
 import { getGmailClient } from "./tokenManager";
-import { initialSync, deltaSync } from "./sync";
+import { initialSync, deltaSync, syncPeriod as gmailSyncPeriod, syncMissingForLabel } from "./sync";
+import { imapSyncPeriod, imapSyncFolderMissing } from "../imap/imapSync";
 
 const mockGetAccount = vi.mocked(getAccount);
 const mockGetGmailClient = vi.mocked(getGmailClient);
@@ -65,30 +74,41 @@ const mockDeltaSync = vi.mocked(deltaSync);
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-function makeGmailAccount(id: string, historyId: string | null = null) {
+function makeGmailAccount(id: string, historyId: string | null = null): DbAccount {
+  const now = Math.floor(Date.now() / 1000);
   return {
     id,
     email: `${id}@gmail.com`,
     display_name: id,
     avatar_url: null,
     is_active: 1,
-    provider: "gmail_api" as const,
+    provider: "gmail_api",
     history_id: historyId,
     refresh_token: "tok",
     access_token: "tok",
-    token_expiry: Date.now() + 60_000,
-    client_id: "cid",
-    client_secret: null,
-    created_at: new Date().toISOString(),
+    token_expires_at: now + 3600,
+    last_sync_at: null,
+    created_at: now,
+    updated_at: now,
     imap_host: null,
     imap_port: null,
     imap_security: null,
     smtp_host: null,
     smtp_port: null,
     smtp_security: null,
-    auth_method: null,
+    auth_method: "oauth2",
     imap_password: null,
+    oauth_provider: "google",
+    oauth_client_id: "cid",
+    oauth_client_secret: null,
     imap_username: null,
+    caldav_url: null,
+    caldav_username: null,
+    caldav_password: null,
+    caldav_principal_url: null,
+    caldav_home_url: null,
+    calendar_provider: null,
+    accept_invalid_certs: 0,
   };
 }
 
@@ -98,8 +118,8 @@ describe("syncManager", () => {
     stopBackgroundSync();
     mockGetGmailClient.mockResolvedValue(
       {} as ReturnType<typeof getGmailClient> extends Promise<infer T>
-        ? T
-        : never,
+      ? T
+      : never,
     );
     mockInitialSync.mockResolvedValue();
     mockDeltaSync.mockResolvedValue();
@@ -296,6 +316,120 @@ describe("syncManager", () => {
 
       expect(errors).toHaveLength(1);
       expect(errors[0]).toBe("Unknown error");
+    });
+  });
+
+  describe("sync_period_days parsing", () => {
+    it("passes 0 (All time) rather than falling back to 365 when sync_period_days is '0'", async () => {
+      const account = makeGmailAccount("a1", null);
+      mockGetAccount.mockResolvedValue(account);
+      vi.mocked(getSetting).mockResolvedValueOnce("0");
+      mockInitialSync.mockResolvedValue(undefined);
+
+      await syncAccount("a1");
+
+      expect(mockInitialSync).toHaveBeenCalledWith(
+        expect.anything(),
+        "a1",
+        0,
+        expect.any(Function),
+      );
+    });
+  });
+
+  describe("resolveSyncPeriodRange & syncAccountPeriod", () => {
+    it("returns null when neither year nor month is set", () => {
+      expect(resolveSyncPeriodRange(null, null)).toBeNull();
+    });
+
+    it("computes exact month bounds when year and month are set", () => {
+      const range = resolveSyncPeriodRange(2025, 3)!;
+      expect(range.label).toBe("2025-03");
+      expect(range.startDate.getFullYear()).toBe(2025);
+      expect(range.startDate.getMonth()).toBe(2);
+      expect(range.startDate.getDate()).toBe(1);
+      expect(range.endExclusiveDate.getFullYear()).toBe(2025);
+      expect(range.endExclusiveDate.getMonth()).toBe(3);
+      expect(range.endExclusiveDate.getDate()).toBe(1);
+    });
+
+    it("computes full year bounds when only year is set", () => {
+      const range = resolveSyncPeriodRange(2024, null)!;
+      expect(range.label).toBe("2024");
+      expect(range.startDate.getFullYear()).toBe(2024);
+      expect(range.startDate.getMonth()).toBe(0);
+      expect(range.endExclusiveDate.getFullYear()).toBe(2025);
+      expect(range.endExclusiveDate.getMonth()).toBe(0);
+    });
+
+    it("uses fallback year when only month is set", () => {
+      const range = resolveSyncPeriodRange(null, 7, new Date(2026, 11, 9))!;
+      expect(range.label).toBe("2026-07");
+      expect(range.startDate.getFullYear()).toBe(2026);
+      expect(range.startDate.getMonth()).toBe(6);
+      expect(range.endExclusiveDate.getMonth()).toBe(7);
+    });
+
+    it("routes syncAccountPeriod to imapSyncPeriod for IMAP accounts", async () => {
+      mockGetAccount.mockResolvedValue({
+        ...makeGmailAccount("imap-1"),
+        provider: "imap",
+        auth_method: "password",
+      });
+      vi.mocked(imapSyncPeriod).mockResolvedValue({ messages: [] });
+      const range = resolveSyncPeriodRange(2025, 5)!;
+
+      await syncAccountPeriod("imap-1", range);
+
+      expect(imapSyncPeriod).toHaveBeenCalledWith(
+        "imap-1",
+        range.startDate,
+        range.endExclusiveDate,
+        expect.any(Function),
+      );
+      expect(gmailSyncPeriod).not.toHaveBeenCalled();
+    });
+
+    it("routes syncAccountPeriod to gmailSyncPeriod for Gmail accounts", async () => {
+      mockGetAccount.mockResolvedValue(makeGmailAccount("g-1", "900"));
+      vi.mocked(gmailSyncPeriod).mockResolvedValue(undefined);
+      const range = resolveSyncPeriodRange(2025, 5)!;
+
+      await syncAccountPeriod("g-1", range);
+
+      expect(gmailSyncPeriod).toHaveBeenCalledWith(
+        expect.anything(),
+        "g-1",
+        range.startDate,
+        range.endExclusiveDate,
+        "900",
+        expect.any(Function),
+      );
+      expect(imapSyncPeriod).not.toHaveBeenCalled();
+    });
+
+    it("routes syncMissingForFolder to IMAP or Gmail missing-sync handlers", async () => {
+      mockGetAccount.mockResolvedValue({
+        ...makeGmailAccount("imap-1"),
+        provider: "imap",
+        auth_method: "password",
+      });
+      vi.mocked(imapSyncFolderMissing).mockResolvedValue({ fetched: 5 });
+
+      await syncMissingForFolder("imap-1", "INBOX");
+      expect(imapSyncFolderMissing).toHaveBeenCalledWith("imap-1", "INBOX", expect.any(Function));
+
+      mockGetAccount.mockResolvedValue(makeGmailAccount("g-1", "900"));
+      vi.mocked(syncMissingForLabel).mockResolvedValue({ fetched: 3 });
+
+      await syncMissingForFolder("g-1", "SENT");
+      expect(syncMissingForLabel).toHaveBeenCalledWith(
+        expect.anything(),
+        "g-1",
+        "SENT",
+        "900",
+        expect.any(Function),
+      );
     });
   });
 });

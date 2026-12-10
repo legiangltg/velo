@@ -172,3 +172,112 @@ export async function getRecentSentMessages(
     [accountId, accountEmail, limit],
   );
 }
+
+/**
+ * Delete local placeholder rows (imap_uid IS NULL, e.g. optimistically moved/sent
+ * messages) once the real server copy with the same RFC Message-ID has synced.
+ */
+export async function deleteMovedPlaceholdersByMessageId(
+  accountId: string,
+  messageIdHeader: string,
+): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    `DELETE FROM messages
+     WHERE account_id = $1 AND imap_uid IS NULL AND message_id_header = $2`,
+    [accountId, messageIdHeader],
+  );
+}
+
+/**
+ * Return distinct IMAP UIDs already stored locally for a folder so resumed
+ * syncs never re-download messages that are already in SQLite.
+ */
+export async function getSyncedImapUidsForFolder(
+  accountId: string,
+  folderPath: string,
+): Promise<number[]> {
+  const db = await getDb();
+  const rows = await db.select<{ imap_uid: number }[]>(
+    `SELECT DISTINCT imap_uid FROM messages
+     WHERE account_id = $1 AND imap_folder = $2 AND imap_uid IS NOT NULL`,
+    [accountId, folderPath],
+  );
+  return rows.map((r) => r.imap_uid);
+}
+
+/**
+ * Remove locally cached messages in `folderPath` whose IMAP UIDs no longer exist
+ * on the server (expunged or moved elsewhere), updating thread labels & counts.
+ */
+export async function pruneVanishedFolderMessages(
+  accountId: string,
+  folderPath: string,
+  folderLabelId: string,
+  serverUids: number[],
+  maxUidToCheck: number,
+  minDateMs: number,
+): Promise<number> {
+  if (maxUidToCheck <= 0) return 0;
+
+  const db = await getDb();
+  const localRows = await db.select<
+    { id: string; thread_id: string; imap_uid: number }[]
+  >(
+    `SELECT id, thread_id, imap_uid FROM messages
+     WHERE account_id = $1 AND imap_folder = $2
+       AND imap_uid IS NOT NULL AND imap_uid <= $3 AND date >= $4`,
+    [accountId, folderPath, maxUidToCheck, minDateMs],
+  );
+
+  if (localRows.length === 0) return 0;
+
+  const serverUidSet = new Set(serverUids);
+  const vanished = localRows.filter((r) => !serverUidSet.has(r.imap_uid));
+  if (vanished.length === 0) return 0;
+
+  const affectedThreadIds = new Set<string>();
+  for (let i = 0; i < vanished.length; i += 500) {
+    const chunk = vanished.slice(i, i + 500);
+    const placeholders = chunk.map((_, idx) => `$${idx + 2}`).join(", ");
+    for (const row of chunk) {
+      affectedThreadIds.add(row.thread_id);
+    }
+    await db.execute(
+      `DELETE FROM messages WHERE account_id = $1 AND id IN (${placeholders})`,
+      [accountId, ...chunk.map((r) => r.id)],
+    );
+  }
+
+  // Import lazily to avoid circular module init if any
+  const { recomputeThreadStats, deleteThreadIfEmpty } = await import("./threads");
+
+  for (const tid of affectedThreadIds) {
+    const remaining = await db.select<{ count: number }[]>(
+      "SELECT COUNT(*) as count FROM messages WHERE account_id = $1 AND thread_id = $2",
+      [accountId, tid],
+    );
+    const totalLeft = remaining[0]?.count ?? 0;
+    if (totalLeft === 0) {
+      await deleteThreadIfEmpty(accountId, tid);
+      continue;
+    }
+
+    // Remove the folder label if no remaining message in the thread is in a folder mapped to it
+    const sameLabelMsgs = await db.select<{ count: number }[]>(
+      `SELECT COUNT(*) as count FROM messages m
+       INNER JOIN labels l ON l.account_id = m.account_id AND l.imap_folder_path = m.imap_folder
+       WHERE m.account_id = $1 AND m.thread_id = $2 AND l.id = $3`,
+      [accountId, tid, folderLabelId],
+    );
+    if ((sameLabelMsgs[0]?.count ?? 0) === 0) {
+      await db.execute(
+        "DELETE FROM thread_labels WHERE account_id = $1 AND thread_id = $2 AND label_id = $3",
+        [accountId, tid, folderLabelId],
+      );
+    }
+    await recomputeThreadStats(accountId, tid);
+  }
+
+  return vanished.length;
+}

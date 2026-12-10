@@ -1,4 +1,4 @@
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   ArrowLeft,
@@ -11,27 +11,104 @@ import {
   Send,
   ShieldCheck,
   KeyRound,
+  ChevronDown,
 } from "lucide-react";
 import { Modal } from "@/components/ui/Modal";
 import { insertImapAccount, insertOAuthImapAccount } from "@/services/db/accounts";
+import { getSetting, getSecureSetting } from "@/services/db/settings";
 import { useAccountStore } from "@/stores/accountStore";
 import {
   discoverSettings,
   getDefaultImapPort,
   getDefaultSmtpPort,
+  getExchangeOnlineSettings,
   type SecurityType,
 } from "@/services/imap/autoDiscovery";
 import { getOAuthProvider } from "@/services/oauth/providers";
 import { startProviderOAuthFlow } from "@/services/oauth/oauthFlow";
+import { startMicrosoftOAuthSignIn } from "@/services/oauth/oauthTokenManager";
+
+export type ImapPresetId = "gmail" | "outlook" | "yahoo" | "icloud" | "custom";
 
 interface AddImapAccountProps {
   onClose: () => void;
   onSuccess: () => void;
   onBack: () => void;
+  initialPreset?: ImapPresetId;
 }
 
 type Step = "basic" | "imap" | "smtp" | "test";
 type AuthMode = "password" | "oauth2";
+
+interface ImapPresetConfig {
+  id: ImapPresetId;
+  label: string;
+  imapHost?: string;
+  imapPort?: number;
+  imapSecurity?: SecurityType;
+  smtpHost?: string;
+  smtpPort?: number;
+  smtpSecurity?: SecurityType;
+  authMode?: AuthMode;
+  authMethods?: AuthMode[];
+  oauthProvider?: string | null;
+}
+
+const IMAP_PRESETS: ImapPresetConfig[] = [
+  {
+    id: "gmail",
+    label: "Gmail",
+    imapHost: "imap.gmail.com",
+    imapPort: 993,
+    imapSecurity: "ssl",
+    smtpHost: "smtp.gmail.com",
+    smtpPort: 465,
+    smtpSecurity: "ssl",
+    authMode: "password",
+    authMethods: ["password", "oauth2"],
+    oauthProvider: "google",
+  },
+  {
+    id: "outlook",
+    label: "Outlook / 365",
+    imapHost: "outlook.office365.com",
+    imapPort: 993,
+    imapSecurity: "ssl",
+    smtpHost: "smtp.office365.com",
+    smtpPort: 587,
+    smtpSecurity: "starttls",
+    authMode: "oauth2",
+    authMethods: ["oauth2", "password"],
+    oauthProvider: "microsoft",
+  },
+  {
+    id: "yahoo",
+    label: "Yahoo",
+    imapHost: "imap.mail.yahoo.com",
+    imapPort: 993,
+    imapSecurity: "ssl",
+    smtpHost: "smtp.mail.yahoo.com",
+    smtpPort: 465,
+    smtpSecurity: "ssl",
+    authMode: "password",
+    authMethods: ["password", "oauth2"],
+    oauthProvider: "yahoo",
+  },
+  {
+    id: "icloud",
+    label: "iCloud",
+    imapHost: "imap.mail.me.com",
+    imapPort: 993,
+    imapSecurity: "ssl",
+    smtpHost: "smtp.mail.me.com",
+    smtpPort: 587,
+    smtpSecurity: "starttls",
+    authMode: "password",
+    authMethods: ["password"],
+    oauthProvider: null,
+  },
+  { id: "custom", label: "Custom", authMethods: ["password", "oauth2"] },
+];
 
 interface FormState {
   email: string;
@@ -52,6 +129,8 @@ interface FormState {
   oauthProvider: string | null;
   oauthClientId: string;
   oauthClientSecret: string;
+  oauthTenantId: string;
+  useCustomAzureApp: boolean;
   oauthAccessToken: string | null;
   oauthRefreshToken: string | null;
   oauthExpiresAt: number | null;
@@ -76,6 +155,8 @@ const initialFormState: FormState = {
   oauthProvider: null,
   oauthClientId: "",
   oauthClientSecret: "",
+  oauthTenantId: "",
+  useCustomAzureApp: false,
   oauthAccessToken: null,
   oauthRefreshToken: null,
   oauthExpiresAt: null,
@@ -109,28 +190,119 @@ const labelClass = "block text-xs font-medium text-text-secondary mb-1";
 const selectClass =
   "w-full px-3 py-2 bg-bg-secondary border border-border-primary rounded-lg text-sm text-text-primary outline-none focus:border-accent transition-colors appearance-none";
 
+/**
+ * Normalize passwords for Gmail IMAP/SMTP when users paste a grouped
+ * 16-letter Google App Password (e.g. "abcd efgh ijkl mnop").
+ */
+function normalizePasswordForHost(password: string, host: string): string {
+  const isGmailHost = /(^|\.)(gmail|googlemail)\.com$/i.test(host.trim());
+  if (isGmailHost) {
+    const collapsed = password.replace(/\s+/g, "");
+    if (/^[a-z]{16}$/.test(collapsed)) {
+      return collapsed;
+    }
+  }
+  return password;
+}
 /** Map UI security value ("ssl") to Rust config value ("tls") */
 function mapSecurity(security: string): string {
   if (security === "ssl") return "tls";
   return security;
 }
 
+function getInitialFormState(presetId?: ImapPresetId): FormState {
+  const preset = IMAP_PRESETS.find((p) => p.id === presetId);
+  if (!preset || preset.id === "custom") {
+    return initialFormState;
+  }
+  return {
+    ...initialFormState,
+    imapHost: preset.imapHost ?? initialFormState.imapHost,
+    imapPort: preset.imapPort ?? initialFormState.imapPort,
+    imapSecurity: preset.imapSecurity ?? initialFormState.imapSecurity,
+    smtpHost: preset.smtpHost ?? initialFormState.smtpHost,
+    smtpPort: preset.smtpPort ?? initialFormState.smtpPort,
+    smtpSecurity: preset.smtpSecurity ?? initialFormState.smtpSecurity,
+    authMode: preset.authMode ?? initialFormState.authMode,
+    oauthProvider: preset.oauthProvider ?? initialFormState.oauthProvider,
+  };
+}
+
+const PRESET_IMAP_HOSTS = new Set(
+  IMAP_PRESETS.map((p) => p.imapHost).filter((h): h is string => Boolean(h)),
+);
+
+function getHostDefaultsForOAuthProvider(providerId: string) {
+  if (providerId === "microsoft") {
+    return getExchangeOnlineSettings();
+  }
+  const preset = IMAP_PRESETS.find((p) => p.oauthProvider === providerId);
+  if (
+    preset?.imapHost &&
+    preset.imapPort &&
+    preset.imapSecurity &&
+    preset.smtpHost &&
+    preset.smtpPort &&
+    preset.smtpSecurity
+  ) {
+    return {
+      imapHost: preset.imapHost,
+      imapPort: preset.imapPort,
+      imapSecurity: preset.imapSecurity,
+      smtpHost: preset.smtpHost,
+      smtpPort: preset.smtpPort,
+      smtpSecurity: preset.smtpSecurity,
+    };
+  }
+  return {};
+}
+
 export function AddImapAccount({
   onClose,
   onSuccess,
   onBack,
+  initialPreset = "custom",
 }: AddImapAccountProps) {
+  const initialPresetConfig = IMAP_PRESETS.find((p) => p.id === initialPreset);
   const [currentStep, setCurrentStep] = useState<Step>("basic");
-  const [form, setForm] = useState<FormState>(initialFormState);
+  const [selectedPreset, setSelectedPreset] = useState<ImapPresetId>(initialPreset);
+  const [form, setForm] = useState<FormState>(() => getInitialFormState(initialPreset));
   const [imapTest, setImapTest] = useState<TestStatus>({ state: "idle" });
   const [smtpTest, setSmtpTest] = useState<TestStatus>({ state: "idle" });
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [discoveryApplied, setDiscoveryApplied] = useState(false);
+  const [lastDiscoveredEmail, setLastDiscoveredEmail] = useState("");
   const [oauthConnecting, setOauthConnecting] = useState(false);
   const [oauthError, setOauthError] = useState<string | null>(null);
-  const [detectedAuthMethods, setDetectedAuthMethods] = useState<AuthMode[]>(["password"]);
-  const [detectedOAuthProviderId, setDetectedOAuthProviderId] = useState<string | null>(null);
+  const [detectedAuthMethods, setDetectedAuthMethods] = useState<AuthMode[]>(
+    () => initialPresetConfig?.authMethods ?? ["password", "oauth2"],
+  );
+  const [detectedOAuthProviderId, setDetectedOAuthProviderId] = useState<string | null>(
+    () => initialPresetConfig?.oauthProvider ?? null,
+  );
+
+  // Pre-fill Google Client ID / Secret from Settings if already configured
+  useEffect(() => {
+    const activeProvider = form.oauthProvider ?? detectedOAuthProviderId;
+    if (form.authMode !== "oauth2" || activeProvider !== "google" || form.oauthClientId.trim()) {
+      return;
+    }
+    let cancelled = false;
+    Promise.all([
+      getSetting("google_client_id").catch(() => null),
+      getSecureSetting("google_client_secret").catch(() => null),
+    ]).then(([savedId, savedSecret]) => {
+      if (cancelled || !savedId?.trim()) return;
+      setForm((prev) => ({
+        ...prev,
+        oauthClientId: prev.oauthClientId || savedId.trim(),
+        oauthClientSecret: prev.oauthClientSecret || (savedSecret?.trim() ?? ""),
+      }));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [form.authMode, form.oauthProvider, form.oauthClientId, detectedOAuthProviderId]);
 
   const addAccount = useAccountStore((s) => s.addAccount);
 
@@ -143,28 +315,108 @@ export function AddImapAccount({
     [],
   );
 
-  const handleEmailBlur = useCallback(() => {
-    if (discoveryApplied) return;
-    const result = discoverSettings(form.email);
-    if (result && !form.imapHost && !form.smtpHost) {
+  const applyPreset = useCallback((presetId: ImapPresetId) => {
+    setSelectedPreset(presetId);
+    setOauthError(null);
+    const preset = IMAP_PRESETS.find((p) => p.id === presetId);
+    if (!preset || preset.id === "custom") {
       setForm((prev) => ({
         ...prev,
-        imapHost: result.settings.imapHost,
-        imapPort: result.settings.imapPort,
-        imapSecurity: result.settings.imapSecurity,
-        smtpHost: result.settings.smtpHost,
-        smtpPort: result.settings.smtpPort,
-        smtpSecurity: result.settings.smtpSecurity,
-        acceptInvalidCerts: result.acceptInvalidCerts ?? false,
-        // Auto-select OAuth2 if it's the only option (e.g. Outlook)
-        authMode: result.authMethods[0] === "oauth2" ? "oauth2" : prev.authMode,
-        oauthProvider: result.oauthProviderId ?? null,
+        oauthProvider: null,
       }));
-      setDetectedAuthMethods(result.authMethods);
-      setDetectedOAuthProviderId(result.oauthProviderId ?? null);
-      setDiscoveryApplied(true);
+      setDetectedAuthMethods(["password", "oauth2"]);
+      setDetectedOAuthProviderId(null);
+      return;
     }
-  }, [form.email, form.imapHost, form.smtpHost, discoveryApplied]);
+
+    setForm((prev) => {
+      const nextProvider = preset.oauthProvider ?? null;
+      const providerChanged = nextProvider !== prev.oauthProvider;
+      return {
+        ...prev,
+        imapHost: preset.imapHost ?? prev.imapHost,
+        imapPort: preset.imapPort ?? prev.imapPort,
+        imapSecurity: preset.imapSecurity ?? prev.imapSecurity,
+        smtpHost: preset.smtpHost ?? prev.smtpHost,
+        smtpPort: preset.smtpPort ?? prev.smtpPort,
+        smtpSecurity: preset.smtpSecurity ?? prev.smtpSecurity,
+        authMode: preset.authMode ?? "password",
+        oauthProvider: nextProvider,
+        acceptInvalidCerts: false,
+        ...(providerChanged
+          ? {
+              oauthAccessToken: null,
+              oauthRefreshToken: null,
+              oauthExpiresAt: null,
+              oauthEmail: null,
+            }
+          : {}),
+      };
+    });
+
+    setDetectedAuthMethods(
+      preset.authMethods ?? (preset.oauthProvider ? ["oauth2", "password"] : ["password"]),
+    );
+    setDetectedOAuthProviderId(preset.oauthProvider ?? null);
+  }, []);
+
+  const applyDiscoveryForEmail = useCallback((rawEmail: string) => {
+    const trimmed = rawEmail.trim();
+    if (!trimmed || trimmed === lastDiscoveredEmail) return;
+    if (selectedPreset !== "custom") return;
+
+    const result = discoverSettings(trimmed);
+    if (!result) return;
+
+    const prevDiscovered = lastDiscoveredEmail ? discoverSettings(lastDiscoveredEmail) : null;
+    const hostsWereAutoFilled =
+      (!form.imapHost && !form.smtpHost) ||
+      (prevDiscovered &&
+        form.imapHost === prevDiscovered.settings.imapHost &&
+        form.smtpHost === prevDiscovered.settings.smtpHost);
+
+    const domain = trimmed.split("@")[1]?.toLowerCase() ?? "";
+    if (domain === "gmail.com" || domain === "googlemail.com") {
+      setSelectedPreset("gmail");
+    } else if (result.oauthProviderId === "microsoft") {
+      setSelectedPreset("outlook");
+    } else if (result.oauthProviderId === "yahoo") {
+      setSelectedPreset("yahoo");
+    } else if (domain === "icloud.com" || domain === "me.com" || domain === "mac.com") {
+      setSelectedPreset("icloud");
+    }
+
+    setForm((prev) => ({
+      ...prev,
+      ...(hostsWereAutoFilled
+        ? {
+            imapHost: result.settings.imapHost,
+            imapPort: result.settings.imapPort,
+            imapSecurity: result.settings.imapSecurity,
+            smtpHost: result.settings.smtpHost,
+            smtpPort: result.settings.smtpPort,
+            smtpSecurity: result.settings.smtpSecurity,
+            acceptInvalidCerts: result.acceptInvalidCerts ?? false,
+          }
+        : {}),
+      authMode: result.authMethods[0] === "oauth2" ? "oauth2" : prev.authMode,
+      oauthProvider:
+        result.oauthProviderId ?? (prev.authMode === "oauth2" ? (prev.oauthProvider ?? "microsoft") : null),
+    }));
+    setDetectedAuthMethods(
+      domain === "icloud.com" || domain === "me.com" || domain === "mac.com"
+        ? ["password"]
+        : result.oauthProviderId
+          ? result.authMethods
+          : ["password", "oauth2"],
+    );
+    setDetectedOAuthProviderId(result.oauthProviderId ?? null);
+    setLastDiscoveredEmail(trimmed);
+  }, [form.imapHost, form.smtpHost, lastDiscoveredEmail, selectedPreset]);
+
+  const handleEmailBlur = useCallback(() => {
+    applyDiscoveryForEmail(form.email);
+  }, [applyDiscoveryForEmail, form.email]);
 
   const handleImapSecurityChange = useCallback(
     (security: SecurityType) => {
@@ -199,11 +451,14 @@ export function AddImapAccount({
   const bothTestsPassed = imapTest.state === "success" && smtpTest.state === "success";
 
   const goNext = useCallback(() => {
+    if (currentStep === "basic") {
+      applyDiscoveryForEmail(form.email);
+    }
     const idx = steps.indexOf(currentStep);
     if (idx < steps.length - 1) {
       setCurrentStep(steps[idx + 1]!);
     }
-  }, [currentStep]);
+  }, [currentStep, applyDiscoveryForEmail, form.email]);
 
   const goPrev = useCallback(() => {
     const idx = steps.indexOf(currentStep);
@@ -240,25 +495,75 @@ export function AddImapAccount({
   );
 
   const handleOAuthConnect = async (providerId: string) => {
-    const provider = getOAuthProvider(providerId);
-    if (!provider) {
-      setOauthError(`Unknown provider: ${providerId}`);
-      return;
-    }
-
-    if (!form.oauthClientId.trim()) {
-      setOauthError("Please enter a Client ID first.");
-      return;
-    }
-
     setOauthConnecting(true);
     setOauthError(null);
 
     try {
+      if (providerId === "microsoft") {
+        const result = await startMicrosoftOAuthSignIn({
+          emailHint: form.email.trim() || undefined,
+          customClientId: form.useCustomAzureApp ? form.oauthClientId.trim() : undefined,
+          customClientSecret: form.useCustomAzureApp ? form.oauthClientSecret.trim() : undefined,
+          tenantId: form.useCustomAzureApp ? form.oauthTenantId.trim() : undefined,
+        });
+
+        const expiresAt = Math.floor(Date.now() / 1000) + result.tokens.expires_in;
+        const resolvedEmail = result.userInfo.email || form.email.trim();
+        const exchangeDefaults = getExchangeOnlineSettings();
+        const discovered = resolvedEmail ? discoverSettings(resolvedEmail) : null;
+        const targetSettings =
+          discovered?.oauthProviderId === "microsoft"
+            ? discovered.settings
+            : exchangeDefaults;
+
+        setForm((prev) => {
+          const shouldApplyExchangeHosts =
+            !prev.imapHost ||
+            !prev.smtpHost ||
+            (resolvedEmail.includes("@") &&
+              prev.imapHost === `imap.${resolvedEmail.split("@")[1]}`);
+          return {
+            ...prev,
+            oauthAccessToken: result.tokens.access_token,
+            oauthRefreshToken: result.tokens.refresh_token ?? null,
+            oauthExpiresAt: expiresAt,
+            oauthEmail: resolvedEmail,
+            email: resolvedEmail || prev.email,
+            displayName: result.userInfo.name || prev.displayName,
+            oauthProvider: result.oauthProviderId,
+            oauthClientId: result.clientId,
+            oauthClientSecret: result.clientSecret ?? "",
+            ...(shouldApplyExchangeHosts
+              ? {
+                  imapHost: targetSettings.imapHost,
+                  imapPort: targetSettings.imapPort,
+                  imapSecurity: targetSettings.imapSecurity,
+                  smtpHost: targetSettings.smtpHost,
+                  smtpPort: targetSettings.smtpPort,
+                  smtpSecurity: targetSettings.smtpSecurity,
+                }
+              : {}),
+          };
+        });
+        return;
+      }
+
+      const provider = getOAuthProvider(providerId);
+      if (!provider) {
+        setOauthError(`Unknown provider: ${providerId}`);
+        return;
+      }
+
+      if (!form.oauthClientId.trim()) {
+        setOauthError("Please enter a Client ID first.");
+        return;
+      }
+
       const { tokens, userInfo } = await startProviderOAuthFlow(
         provider,
         form.oauthClientId.trim(),
         form.oauthClientSecret.trim() || undefined,
+        { loginHint: form.email.trim() || undefined },
       );
 
       const expiresAt = Math.floor(Date.now() / 1000) + tokens.expires_in;
@@ -284,15 +589,23 @@ export function AddImapAccount({
   const testImapConnection = async () => {
     setImapTest({ state: "testing" });
     try {
+      const host = form.imapHost.trim();
+      const username = (
+        form.imapUsername.trim() ||
+        (isOAuth ? (form.oauthEmail ?? form.email) : form.email)
+      ).trim();
+      const password = isOAuth
+        ? (form.oauthAccessToken ?? "")
+        : normalizePasswordForHost(form.password, host);
       const result = await invoke<string>(
         "imap_test_connection",
         {
           config: {
-            host: form.imapHost,
+            host,
             port: form.imapPort,
             security: mapSecurity(form.imapSecurity),
-            username: form.imapUsername || (isOAuth ? (form.oauthEmail ?? form.email) : form.email),
-            password: isOAuth ? (form.oauthAccessToken ?? "") : form.password,
+            username,
+            password,
             auth_method: isOAuth ? "oauth2" : "password",
             accept_invalid_certs: form.acceptInvalidCerts,
           },
@@ -308,19 +621,23 @@ export function AddImapAccount({
   const testSmtpConnection = async () => {
     setSmtpTest({ state: "testing" });
     try {
+      const host = form.smtpHost.trim();
+      const username = (
+        form.imapUsername.trim() ||
+        (isOAuth ? (form.oauthEmail ?? form.email) : form.email)
+      ).trim();
+      const rawSmtpPassword = form.samePassword ? form.password : form.smtpPassword;
       const smtpPassword = isOAuth
         ? (form.oauthAccessToken ?? "")
-        : form.samePassword
-          ? form.password
-          : form.smtpPassword;
+        : normalizePasswordForHost(rawSmtpPassword, host);
       const result = await invoke<{ success: boolean; message: string }>(
         "smtp_test_connection",
         {
           config: {
-            host: form.smtpHost,
+            host,
             port: form.smtpPort,
             security: mapSecurity(form.smtpSecurity),
-            username: form.imapUsername || (isOAuth ? (form.oauthEmail ?? form.email) : form.email),
+            username,
             password: smtpPassword,
             auth_method: isOAuth ? "oauth2" : "password",
             accept_invalid_certs: form.acceptInvalidCerts,
@@ -384,7 +701,7 @@ export function AddImapAccount({
           smtpPort: form.smtpPort,
           smtpSecurity: form.smtpSecurity,
           authMethod: "password",
-          password: form.samePassword ? form.password : form.password,
+          password: normalizePasswordForHost(form.password, form.imapHost.trim()),
           imapUsername,
           acceptInvalidCerts: form.acceptInvalidCerts,
         });
@@ -396,6 +713,7 @@ export function AddImapAccount({
         displayName: form.displayName.trim() || null,
         avatarUrl: null,
         isActive: true,
+        provider: "imap",
       });
 
       onSuccess();
@@ -436,15 +754,32 @@ export function AddImapAccount({
     </div>
   );
 
+  const selectOAuthMode = () => {
+    const targetProvider = form.oauthProvider ?? detectedOAuthProviderId ?? "microsoft";
+    const domain = form.email.trim().split("@")[1]?.toLowerCase() ?? "";
+    const isAutoOrPresetHost =
+      !form.imapHost ||
+      PRESET_IMAP_HOSTS.has(form.imapHost) ||
+      (domain && form.imapHost === `imap.${domain}`);
+
+    setForm((prev) => ({
+      ...prev,
+      authMode: "oauth2",
+      oauthProvider: targetProvider,
+      ...(isAutoOrPresetHost ? getHostDefaultsForOAuthProvider(targetProvider) : {}),
+    }));
+  };
+
   const renderAuthModeSelector = () => {
-    const showOAuth = detectedAuthMethods.includes("oauth2") || form.authMode === "oauth2";
-    if (!showOAuth) return null;
+    const allowPassword =
+      detectedAuthMethods.includes("password") || !detectedOAuthProviderId;
+    const allowOAuth = detectedAuthMethods.includes("oauth2");
 
     return (
       <div className="mb-4">
         <label className={labelClass}>Authentication Method</label>
         <div className="flex gap-2">
-          {detectedAuthMethods.includes("password") && (
+          {allowPassword && (
             <button
               type="button"
               onClick={() => updateForm("authMode", "password")}
@@ -458,62 +793,144 @@ export function AddImapAccount({
               Password
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => {
-              updateForm("authMode", "oauth2");
-              if (detectedOAuthProviderId) {
-                updateForm("oauthProvider", detectedOAuthProviderId);
-              }
-            }}
-            className={`flex-1 flex items-center justify-center gap-2 px-3 py-2 text-sm rounded-lg border transition-colors ${
-              form.authMode === "oauth2"
-                ? "border-accent bg-accent/10 text-accent"
-                : "border-border-primary bg-bg-secondary text-text-secondary hover:bg-bg-hover"
-            }`}
-          >
-            <ShieldCheck className="w-4 h-4" />
-            OAuth2
-          </button>
+          {allowOAuth && (
+            <button
+              type="button"
+              onClick={selectOAuthMode}
+              className={`flex-1 flex items-center justify-center gap-2 px-3 py-2 text-sm rounded-lg border transition-colors ${
+                form.authMode === "oauth2"
+                  ? "border-accent bg-accent/10 text-accent"
+                  : "border-border-primary bg-bg-secondary text-text-secondary hover:bg-bg-hover"
+              }`}
+            >
+              <ShieldCheck className="w-4 h-4" />
+              OAuth2 (XOAUTH2)
+            </button>
+          )}
         </div>
       </div>
     );
   };
 
   const renderOAuthSection = () => {
-    const providerId = form.oauthProvider ?? detectedOAuthProviderId;
-    const providerName = providerId === "microsoft" ? "Microsoft" : providerId === "yahoo" ? "Yahoo" : "Provider";
+    const rawProviderId = form.oauthProvider ?? detectedOAuthProviderId ?? "microsoft";
+    const providerId = rawProviderId.startsWith("microsoft:") ? "microsoft" : rawProviderId;
+    const providerName =
+      providerId === "microsoft"
+        ? "Microsoft"
+        : providerId === "google"
+          ? "Google"
+          : providerId === "yahoo"
+            ? "Yahoo"
+            : "Provider";
+    const needsManualClientId =
+      providerId !== "microsoft" || form.useCustomAzureApp;
+    const canConnect =
+      !oauthConnecting &&
+      (!needsManualClientId || form.oauthClientId.trim().length > 0);
 
     return (
       <div className="space-y-3">
-        <div>
-          <label htmlFor="oauth-client-id" className={labelClass}>
-            Client ID
-          </label>
-          <input
-            id="oauth-client-id"
-            type="text"
-            value={form.oauthClientId}
-            onChange={(e) => updateForm("oauthClientId", e.target.value)}
-            placeholder={`${providerName} app Client ID`}
-            className={inputClass}
-            disabled={hasOAuthTokens}
-          />
-        </div>
-        <div>
-          <label htmlFor="oauth-client-secret" className={labelClass}>
-            Client Secret (optional)
-          </label>
-          <input
-            id="oauth-client-secret"
-            type="password"
-            value={form.oauthClientSecret}
-            onChange={(e) => updateForm("oauthClientSecret", e.target.value)}
-            placeholder="Leave blank for public clients"
-            className={inputClass}
-            disabled={hasOAuthTokens}
-          />
-        </div>
+        {!detectedOAuthProviderId && !hasOAuthTokens && (
+          <div>
+            <label htmlFor="oauth-provider-select" className={labelClass}>
+              OAuth Identity Provider
+            </label>
+            <div className="relative">
+              <select
+                id="oauth-provider-select"
+                value={providerId}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  const domain = form.email.trim().split("@")[1]?.toLowerCase() ?? "";
+                  const isAutoOrPresetHost =
+                    !form.imapHost ||
+                    PRESET_IMAP_HOSTS.has(form.imapHost) ||
+                    (domain && form.imapHost === `imap.${domain}`);
+                  setOauthError(null);
+                  setForm((prev) => ({
+                    ...prev,
+                    oauthProvider: next,
+                    ...(isAutoOrPresetHost ? getHostDefaultsForOAuthProvider(next) : {}),
+                  }));
+                }}
+                className={`${selectClass} pr-8`}
+              >
+                <option value="google">Google (Gmail IMAP/SMTP)</option>
+                <option value="microsoft">Microsoft 365 / Exchange Online</option>
+                <option value="yahoo">Yahoo</option>
+              </select>
+              <ChevronDown className="w-4 h-4 text-text-tertiary pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2" />
+            </div>
+          </div>
+        )}
+
+        {providerId === "microsoft" && !hasOAuthTokens && (
+          <div className="flex items-center gap-2">
+            <input
+              id="use-custom-azure-app"
+              type="checkbox"
+              checked={form.useCustomAzureApp}
+              onChange={(e) => updateForm("useCustomAzureApp", e.target.checked)}
+              className="rounded border-border-primary text-accent focus:ring-accent"
+            />
+            <label
+              htmlFor="use-custom-azure-app"
+              className="text-xs text-text-secondary"
+            >
+              Use custom Azure App (Client ID / Tenant ID)
+            </label>
+          </div>
+        )}
+
+        {needsManualClientId && (
+          <>
+            {providerId === "microsoft" && (
+              <div>
+                <label htmlFor="oauth-tenant-id" className={labelClass}>
+                  Tenant ID (optional)
+                </label>
+                <input
+                  id="oauth-tenant-id"
+                  type="text"
+                  value={form.oauthTenantId}
+                  onChange={(e) => updateForm("oauthTenantId", e.target.value)}
+                  placeholder="common (default), organizations, or Tenant GUID"
+                  className={inputClass}
+                  disabled={hasOAuthTokens}
+                />
+              </div>
+            )}
+            <div>
+              <label htmlFor="oauth-client-id" className={labelClass}>
+                Client ID
+              </label>
+              <input
+                id="oauth-client-id"
+                type="text"
+                value={form.oauthClientId}
+                onChange={(e) => updateForm("oauthClientId", e.target.value)}
+                placeholder={`${providerName} app Client ID`}
+                className={inputClass}
+                disabled={hasOAuthTokens}
+              />
+            </div>
+            <div>
+              <label htmlFor="oauth-client-secret" className={labelClass}>
+                Client Secret (optional)
+              </label>
+              <input
+                id="oauth-client-secret"
+                type="password"
+                value={form.oauthClientSecret}
+                onChange={(e) => updateForm("oauthClientSecret", e.target.value)}
+                placeholder="Leave blank for public clients"
+                className={inputClass}
+                disabled={hasOAuthTokens}
+              />
+            </div>
+          </>
+        )}
 
         {hasOAuthTokens ? (
           <div className="flex items-center gap-2 p-3 rounded-lg bg-success/10 border border-success/20">
@@ -524,8 +941,8 @@ export function AddImapAccount({
           </div>
         ) : (
           <button
-            onClick={() => providerId && handleOAuthConnect(providerId)}
-            disabled={oauthConnecting || !form.oauthClientId.trim()}
+            onClick={() => handleOAuthConnect(providerId)}
+            disabled={!canConnect}
             className="w-full flex items-center justify-center gap-2 px-4 py-2.5 text-sm bg-accent text-white rounded-lg hover:bg-accent-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {oauthConnecting ? (
@@ -549,11 +966,13 @@ export function AddImapAccount({
         )}
 
         <p className="text-xs text-text-tertiary">
-          You need to register an app with {providerName} to get a Client ID.{" "}
-          {providerId === "microsoft" && (
+          {providerId === "microsoft" && !form.useCustomAzureApp ? (
+            <>Uses Thunderbird-compatible Microsoft OAuth2 PKCE sign-in for Exchange Online &amp; Outlook.</>
+          ) : providerId === "microsoft" ? (
             <>Register at the Azure Portal (App Registrations) with redirect URI <code className="text-accent">http://127.0.0.1:17248</code>.</>
-          )}
-          {providerId === "yahoo" && (
+          ) : providerId === "google" ? (
+            <>Register in Google Cloud Console (or configure in Settings &rarr; Google API) with redirect URI <code className="text-accent">http://127.0.0.1:17248</code> and IMAP scope <code className="text-accent">https://mail.google.com/</code>.</>
+          ) : (
             <>Register at the Yahoo Developer Network with redirect URI <code className="text-accent">http://127.0.0.1:17248</code>.</>
           )}
         </p>
@@ -564,6 +983,31 @@ export function AddImapAccount({
   const renderBasicStep = () => (
     <div className="space-y-4">
       <div>
+        <label className={labelClass}>Provider Preset</label>
+        <div className="flex flex-wrap gap-1.5">
+          {IMAP_PRESETS.map((preset) => (
+            <button
+              key={preset.id}
+              type="button"
+              onClick={() => applyPreset(preset.id)}
+              className={`px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
+                selectedPreset === preset.id
+                  ? "border-accent bg-accent/10 text-accent"
+                  : "border-border-primary bg-bg-secondary text-text-secondary hover:bg-bg-hover"
+              }`}
+            >
+              {preset.label}
+            </button>
+          ))}
+        </div>
+        {selectedPreset === "gmail" && (
+          <p className="text-xs text-accent mt-1.5">
+            Gmail IMAP preset selected (imap.gmail.com:993 &middot; smtp.gmail.com:465)
+          </p>
+        )}
+      </div>
+
+      <div>
         <label htmlFor="imap-email" className={labelClass}>
           Email Address
         </label>
@@ -573,7 +1017,7 @@ export function AddImapAccount({
           value={form.email}
           onChange={(e) => updateForm("email", e.target.value)}
           onBlur={handleEmailBlur}
-          placeholder="you@example.com"
+          placeholder={selectedPreset === "gmail" ? "you@gmail.com" : "you@example.com"}
           className={inputClass}
           autoFocus
           disabled={isOAuth && hasOAuthTokens}
@@ -628,7 +1072,13 @@ export function AddImapAccount({
               className={inputClass}
             />
             <p className="text-xs text-text-tertiary mt-1">
-              If your provider requires it, use an app-specific password.
+              {selectedPreset === "gmail"
+                ? "For Gmail, use a 16-character Google App Password (myaccount.google.com/apppasswords), or switch to OAuth2 (XOAUTH2) above."
+                : selectedPreset === "yahoo"
+                  ? "For Yahoo, generate an app password in Account Security, or switch to OAuth2 (XOAUTH2) above."
+                  : selectedPreset === "icloud"
+                    ? "For iCloud Mail, generate an app-specific password at account.apple.com (Apple does not support OAuth2/XOAUTH2 for third-party IMAP/SMTP)."
+                    : "If your provider requires it, use an app-specific password."}
             </p>
           </div>
         </>
@@ -853,16 +1303,37 @@ export function AddImapAccount({
     );
   };
 
-  const renderTestStep = () => (
-    <div className="space-y-4">
-      <div className="text-sm text-text-secondary mb-2">
-        Test your connection settings before adding the account.
-      </div>
+  const renderTestStep = () => {
+    const combinedError = `${imapTest.message ?? ""} ${smtpTest.message ?? ""}`;
+    const isGmailAuthError =
+      (imapTest.state === "error" || smtpTest.state === "error") &&
+      /(gmail|googlemail)\.com/i.test(`${form.imapHost} ${form.smtpHost} ${form.email}`) &&
+      /AUTHENTICATIONFAILED|535|5\.7\.8|BadCredentials|Invalid credentials/i.test(combinedError);
 
-      <div className="space-y-3">
-        {renderTestResult("IMAP Connection", imapTest)}
-        {renderTestResult("SMTP Connection", smtpTest)}
-      </div>
+    return (
+      <div className="space-y-4">
+        <div className="text-sm text-text-secondary mb-2">
+          Test your connection settings before adding the account.
+        </div>
+
+        <div className="space-y-3">
+          {renderTestResult("IMAP Connection", imapTest)}
+          {renderTestResult("SMTP Connection", smtpTest)}
+        </div>
+
+        {isGmailAuthError && (
+          <div className="bg-amber-500/10 border border-amber-500/30 rounded-lg p-3 text-xs text-text-secondary space-y-1">
+            <div className="font-medium text-text-primary">
+              Google rejected the password (App Password required)
+            </div>
+            <p>
+              Gmail does not allow your regular Google account password for IMAP/SMTP. Turn on{" "}
+              <span className="font-medium text-text-primary">2-Step Verification</span> and generate a{" "}
+              <span className="font-medium text-text-primary">16-character App Password</span> at{" "}
+              <code className="text-accent">myaccount.google.com/apppasswords</code>, then paste it into the Password field.
+            </p>
+          </div>
+        )}
 
       <button
         onClick={testBothConnections}
@@ -881,8 +1352,9 @@ export function AddImapAccount({
           {saveError}
         </div>
       )}
-    </div>
-  );
+      </div>
+    );
+  };
 
   const renderStepContent = () => {
     switch (currentStep) {

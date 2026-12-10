@@ -9,10 +9,56 @@ interface BuiltQuery {
  * Build a parameterized SQL query from a parsed search query.
  * Returns { sql, params } for safe execution.
  */
+export interface SearchDateFilter {
+  year?: number | null;
+  month?: number | null;
+}
+
+const DATE_MS_EXPR = "(CASE WHEN m.date > 100000000000 THEN m.date ELSE m.date * 1000 END)";
+
+/**
+ * Append SQLite year/month filter clauses for `m.date` (supports seconds and milliseconds).
+ * Returns the next unused `$N` parameter index.
+ */
+export function appendMessageDateFilterClauses(
+  dateFilter: SearchDateFilter | undefined,
+  whereClauses: string[],
+  params: unknown[],
+  paramIdx: number,
+): number {
+  const year = dateFilter?.year ?? null;
+  const month = dateFilter?.month ?? null;
+  if (year === null && month === null) return paramIdx;
+
+  if (year !== null && month !== null) {
+    const startMs = new Date(year, month - 1, 1).getTime();
+    const endMs = new Date(year, month, 1).getTime();
+    whereClauses.push(`${DATE_MS_EXPR} >= $${paramIdx} AND ${DATE_MS_EXPR} < $${paramIdx + 1}`);
+    params.push(startMs, endMs);
+    return paramIdx + 2;
+  }
+
+  if (year !== null) {
+    const startMs = new Date(year, 0, 1).getTime();
+    const endMs = new Date(year + 1, 0, 1).getTime();
+    whereClauses.push(`${DATE_MS_EXPR} >= $${paramIdx} AND ${DATE_MS_EXPR} < $${paramIdx + 1}`);
+    params.push(startMs, endMs);
+    return paramIdx + 2;
+  }
+
+  whereClauses.push(
+    `CAST(strftime('%m', ${DATE_MS_EXPR} / 1000, 'unixepoch', 'localtime') AS INTEGER) = $${paramIdx}`,
+  );
+  params.push(month);
+  return paramIdx + 1;
+}
+
 export function buildSearchQuery(
   parsed: ParsedSearchQuery,
   accountId?: string,
   limit = 50,
+  dateFilter?: SearchDateFilter,
+  offset = 0,
 ): BuiltQuery {
   const params: unknown[] = [];
   let paramIdx = 1;
@@ -53,6 +99,20 @@ export function buildSearchQuery(
     paramIdx++;
   }
 
+  // cc: operator
+  if (parsed.cc) {
+    whereClauses.push(`m.cc_addresses LIKE '%' || $${paramIdx} || '%'`);
+    params.push(parsed.cc);
+    paramIdx++;
+  }
+
+  // bcc: operator
+  if (parsed.bcc) {
+    whereClauses.push(`m.bcc_addresses LIKE '%' || $${paramIdx} || '%'`);
+    params.push(parsed.bcc);
+    paramIdx++;
+  }
+
   // subject: operator
   if (parsed.subject) {
     whereClauses.push(`m.subject LIKE '%' || $${paramIdx} || '%'`);
@@ -82,19 +142,24 @@ export function buildSearchQuery(
     whereClauses.push(`m.is_starred = 1`);
   }
 
+  const dateSecExpr = "(CASE WHEN m.date > 100000000000 THEN m.date / 1000 ELSE m.date END)";
+
   // before: date
   if (parsed.before !== undefined) {
-    whereClauses.push(`m.date < $${paramIdx}`);
+    whereClauses.push(`${dateSecExpr} < $${paramIdx}`);
     params.push(parsed.before);
     paramIdx++;
   }
 
   // after: date
   if (parsed.after !== undefined) {
-    whereClauses.push(`m.date > $${paramIdx}`);
+    whereClauses.push(`${dateSecExpr} > $${paramIdx}`);
     params.push(parsed.after);
     paramIdx++;
   }
+
+  // Optional year / month filter (ms timestamps)
+  paramIdx = appendMessageDateFilterClauses(dateFilter, whereClauses, params, paramIdx);
 
   // label: operator
   if (parsed.label) {
@@ -109,6 +174,13 @@ export function buildSearchQuery(
   const orderBy = needsFts ? "ORDER BY rank" : "ORDER BY m.date DESC";
 
   params.push(limit);
+  const limitParamIdx = paramIdx;
+  let offsetClause = "";
+  if (offset > 0) {
+    paramIdx++;
+    params.push(offset);
+    offsetClause = `\n  OFFSET $${paramIdx}`;
+  }
 
   const sql = `SELECT DISTINCT
     m.id as message_id,
@@ -123,7 +195,7 @@ export function buildSearchQuery(
   ${fromClause}
   ${whereStr}
   ${orderBy}
-  LIMIT $${paramIdx}`;
+  LIMIT $${limitParamIdx}${offsetClause}`;
 
   return { sql, params };
 }

@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CSSTransition } from "react-transition-group";
 import { useEditor, EditorContent } from "@tiptap/react";
-import StarterKit from "@tiptap/starter-kit";
-import Placeholder from "@tiptap/extension-placeholder";
-import Image from "@tiptap/extension-image";
-import { Clock, Maximize2, Minimize2, ExternalLink } from "lucide-react";
+import { Clock, Maximize2, Minimize2, ExternalLink, Trash2 } from "lucide-react";
 
 import { Button } from "@/components/ui/Button";
 import { AddressInput } from "./AddressInput";
 import { EditorToolbar } from "./EditorToolbar";
+import {
+  PROSE_EDITOR_CLASS,
+  createComposerExtensions,
+  insertImageFilesIntoEditor,
+} from "./editorConfig";
 import { AiAssistPanel } from "./AiAssistPanel";
 import { AttachmentPicker } from "./AttachmentPicker";
 import { ScheduleSendDialog } from "./ScheduleSendDialog";
@@ -18,7 +20,7 @@ import { FromSelector } from "./FromSelector";
 import { useComposerStore } from "@/stores/composerStore";
 import { useAccountStore } from "@/stores/accountStore";
 import { useUIStore } from "@/stores/uiStore";
-import { sendEmail, archiveThread, deleteDraft as deleteDraftAction } from "@/services/emailActions";
+import { sendEmail, archiveThread, deleteDraft as deleteDraftAction, permanentDeleteThread } from "@/services/emailActions";
 import { buildRawEmail } from "@/utils/emailBuilder";
 import { upsertContact } from "@/services/db/contacts";
 import { getSetting } from "@/services/db/settings";
@@ -65,25 +67,23 @@ export function Composer() {
   const [showSchedule, setShowSchedule] = useState(false);
   const [showAiAssist, setShowAiAssist] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
+  const [isDeletingDraft, setIsDeletingDraft] = useState(false);
   const [aliases, setAliases] = useState<SendAsAlias[]>([]);
   const templateShortcutsRef = useRef<DbTemplate[]>([]);
   const dragCounterRef = useRef(0);
   const overlayRef = useRef<HTMLDivElement | null>(null);
 
+  const draftId = useComposerStore((s) => s.draftId);
+  const threadId = useComposerStore((s) => s.threadId);
+  const inReplyToMessageId = useComposerStore((s) => s.inReplyToMessageId);
+  const prevSessionKeyRef = useRef<string | null>(null);
+  const editorRef = useRef<ReturnType<typeof useEditor>>(null);
+
   const editor = useEditor({
-    extensions: [
-      StarterKit.configure({
-        heading: { levels: [1, 2, 3] },
-        link: { openOnClick: false },
-      }),
-      Placeholder.configure({
-        placeholder: "Write your message...",
-      }),
-      Image.configure({
-        inline: true,
-        allowBase64: true,
-      }),
-    ],
+    extensions: createComposerExtensions({
+      placeholder: "Write your message...",
+      allowImages: true,
+    }),
     content: useComposerStore.getState().bodyHtml,
     onUpdate: ({ editor: ed }) => {
       useComposerStore.getState().setBodyHtml(ed.getHTML());
@@ -125,8 +125,23 @@ export function Composer() {
     },
     editorProps: {
       attributes: {
-        class:
-          "prose prose-sm max-w-none px-4 py-3 min-h-[200px] focus:outline-none text-text-primary",
+        class: `${PROSE_EDITOR_CLASS} px-5 py-3.5 min-h-[240px]`,
+      },
+      handlePaste: (_view, event) => {
+        const items = event.clipboardData?.items;
+        if (!items) return false;
+        const imageFiles: File[] = [];
+        for (const item of Array.from(items)) {
+          if (item.type.startsWith("image/")) {
+            const file = item.getAsFile();
+            if (file) imageFiles.push(file);
+          }
+        }
+        if (imageFiles.length > 0 && insertImageFilesIntoEditor(editorRef.current, imageFiles)) {
+          event.preventDefault();
+          return true;
+        }
+        return false;
       },
       handleDrop: (_view, event) => {
         // Prevent TipTap from handling file drops as inline content.
@@ -139,6 +154,32 @@ export function Composer() {
       },
     },
   });
+  editorRef.current = editor;
+
+  // Sync store bodyHtml into the persistent TipTap instance whenever Composer opens or switches session
+  useEffect(() => {
+    if (!editor) return;
+    if (!isOpen) {
+      if (prevSessionKeyRef.current !== null) {
+        prevSessionKeyRef.current = null;
+        editor.commands.setContent("", { emitUpdate: false });
+        setShowSchedule(false);
+        setShowAiAssist(false);
+      }
+      return;
+    }
+
+    const sessionKey = `${mode}:${draftId ?? ""}:${inReplyToMessageId ?? ""}:${threadId ?? ""}`;
+    if (prevSessionKeyRef.current !== sessionKey) {
+      prevSessionKeyRef.current = sessionKey;
+      const initialBody = useComposerStore.getState().bodyHtml ?? "";
+      editor.commands.setContent(initialBody, { emitUpdate: false });
+      const timer = setTimeout(() => {
+        editor.commands.focus("start");
+      }, 40);
+      return () => clearTimeout(timer);
+    }
+  }, [editor, isOpen, mode, draftId, inReplyToMessageId, threadId]);
 
   // Load signature, aliases, and templates in parallel when composer opens
   useEffect(() => {
@@ -275,7 +316,7 @@ export function Composer() {
 
         // Delete draft if it was saved
         if (currentDraftId) {
-          try { await deleteDraftAction(activeAccountId, currentDraftId); } catch { /* ignore */ }
+          try { await deleteDraftAction(activeAccountId, currentDraftId, state.threadId ?? undefined); } catch { /* ignore */ }
         }
 
         // Send & archive: remove from inbox if replying to a thread
@@ -298,6 +339,19 @@ export function Composer() {
     state.setUndoSendTimer(timer);
     closeComposer();
   }, [activeAccountId, activeAccount, closeComposer, getFullHtml]);
+
+  // Ctrl+Enter / Cmd+Enter to send when composer is open
+  useEffect(() => {
+    if (!isOpen || showSchedule) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        handleSend();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isOpen, showSchedule, handleSend]);
 
   const handleSchedule = useCallback(async (scheduledAt: number) => {
     if (!activeAccountId || !activeAccount) return;
@@ -350,7 +404,7 @@ export function Composer() {
     // Delete the draft if exists
     if (state.draftId) {
       try {
-        await deleteDraftAction(activeAccountId, state.draftId);
+        await deleteDraftAction(activeAccountId, state.draftId, state.threadId ?? undefined);
       } catch { /* ignore */ }
     }
 
@@ -361,14 +415,35 @@ export function Composer() {
   const handleDiscard = useCallback(async () => {
     stopAutoSave();
     // Delete the draft if it was saved
-    const currentDraftId = useComposerStore.getState().draftId;
-    if (currentDraftId && activeAccountId) {
+    const state = useComposerStore.getState();
+    if (state.draftId && activeAccountId) {
       try {
-        await deleteDraftAction(activeAccountId, currentDraftId);
+        await deleteDraftAction(activeAccountId, state.draftId, state.threadId ?? undefined);
       } catch { /* ignore */ }
     }
     closeComposer();
   }, [activeAccountId, closeComposer]);
+
+  const handleDeleteDraft = useCallback(async () => {
+    if (isDeletingDraft) return;
+    setIsDeletingDraft(true);
+    stopAutoSave();
+    const state = useComposerStore.getState();
+    try {
+      if (state.draftId && activeAccountId && !state.draftId.startsWith("imap-draft-")) {
+        await deleteDraftAction(activeAccountId, state.draftId, state.threadId ?? undefined);
+      } else if (state.mode === "new" && state.threadId && activeAccountId) {
+        await permanentDeleteThread(activeAccountId, state.threadId, []);
+      } else if (state.draftId && activeAccountId) {
+        await deleteDraftAction(activeAccountId, state.draftId, state.threadId ?? undefined);
+      }
+    } catch {
+      /* ignore */
+    } finally {
+      setIsDeletingDraft(false);
+    }
+    closeComposer();
+  }, [activeAccountId, closeComposer, isDeletingDraft]);
 
   const handlePopOutComposer = useCallback(async () => {
     try {
@@ -440,7 +515,7 @@ export function Composer() {
       {/* Composer window */}
       <div
         className={`relative bg-bg-primary border rounded-lg glass-modal pointer-events-auto flex flex-col slide-up-panel ${
-          isFullpage ? "w-full h-full max-w-5xl" : "w-full max-w-2xl max-h-[80vh]"
+          isFullpage ? "w-full h-full max-w-5xl" : "w-full max-w-3xl h-[min(78vh,680px)]"
         } ${isDragging ? "border-accent border-2" : "border-border-primary"}`}
         onDragEnter={handleDragEnter}
         onDragLeave={handleDragLeave}
@@ -483,30 +558,36 @@ export function Composer() {
         </div>
 
         {/* Address fields */}
-        <div className="px-3 py-2 space-y-1.5 border-b border-border-secondary">
+        <div className="px-4 py-2 space-y-1.5 border-b border-border-secondary">
           <FromSelector
             aliases={aliases}
             selectedEmail={fromEmail ?? activeAccount?.email ?? ""}
             onChange={(alias) => setFromEmail(alias.email)}
           />
-          <AddressInput label="To" addresses={to} onChange={setTo} />
-          {showCcBcc ? (
+          <div className="flex items-start gap-2">
+            <div className="flex-1 min-w-0">
+              <AddressInput label="To" addresses={to} onChange={setTo} />
+            </div>
+            {!showCcBcc && (
+              <button
+                type="button"
+                onClick={() => setShowCcBcc(true)}
+                className="text-xs text-text-tertiary hover:text-accent pt-1.5 shrink-0 transition-colors"
+              >
+                Cc / Bcc
+              </button>
+            )}
+          </div>
+          {showCcBcc && (
             <>
               <AddressInput label="Cc" addresses={cc} onChange={setCc} />
               <AddressInput label="Bcc" addresses={bcc} onChange={setBcc} />
             </>
-          ) : (
-            <button
-              onClick={() => setShowCcBcc(true)}
-              className="text-xs text-accent hover:text-accent-hover ml-10"
-            >
-              Cc / Bcc
-            </button>
           )}
         </div>
 
         {/* Subject */}
-        <div className="px-3 py-1.5 border-b border-border-secondary">
+        <div className="px-4 py-2 border-b border-border-secondary">
           <div className="flex items-center gap-2">
             <span className="text-xs text-text-tertiary w-8 shrink-0">
               Sub
@@ -516,7 +597,7 @@ export function Composer() {
               value={subject}
               onChange={(e) => setSubject(e.target.value)}
               placeholder="Subject"
-              className="flex-1 bg-transparent text-sm text-text-primary outline-none placeholder:text-text-tertiary"
+              className="flex-1 bg-transparent text-sm font-medium text-text-primary outline-none placeholder:text-text-tertiary"
             />
           </div>
         </div>
@@ -537,11 +618,16 @@ export function Composer() {
         )}
 
         {/* Editor */}
-        <div className="flex-1 overflow-y-auto">
+        <div
+          className="flex-1 min-h-0 overflow-y-auto cursor-text"
+          onClick={() => {
+            if (editor && !editor.isFocused) editor.commands.focus();
+          }}
+        >
           <EditorContent editor={editor} />
           {signatureHtml && (
             <div
-              className="px-4 py-2 border-t border-border-secondary text-xs text-text-tertiary"
+              className="prose prose-sm max-w-none px-5 py-2.5 border-t border-border-secondary text-xs text-text-primary overflow-x-auto"
               dangerouslySetInnerHTML={{ __html: sanitizeHtml(signatureHtml) }}
             />
           )}
@@ -567,6 +653,18 @@ export function Composer() {
             <TemplatePicker editor={editor} />
           </div>
           <div className="flex items-center gap-2">
+            {(Boolean(draftId) || (mode === "new" && Boolean(threadId))) && (
+              <Button
+                variant="secondary"
+                icon={<Trash2 size={13} />}
+                onClick={handleDeleteDraft}
+                disabled={isDeletingDraft}
+                className="text-danger hover:text-danger hover:bg-danger/10"
+                title="Delete draft permanently (skip Trash)"
+              >
+                Delete draft permanently
+              </Button>
+            )}
             <Button
               variant="secondary"
               onClick={handleDiscard}

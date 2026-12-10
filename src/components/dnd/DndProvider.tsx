@@ -10,7 +10,15 @@ import {
 } from "@dnd-kit/core";
 import { useThreadStore } from "@/stores/threadStore";
 import { useAccountStore } from "@/stores/accountStore";
-import { addThreadLabel, removeThreadLabel } from "@/services/emailActions";
+import {
+  addThreadLabel,
+  removeThreadLabel,
+  trashThread,
+  spamThread,
+  archiveThread,
+  moveThread,
+  starThread,
+} from "@/services/emailActions";
 
 // Map sidebar IDs to Gmail label IDs (same as EmailList)
 const LABEL_MAP: Record<string, string> = {
@@ -93,12 +101,31 @@ export function DndProvider({ children }: DndProviderProps) {
     if (!change) return;
 
     try {
+      const account = useAccountStore.getState().accounts.find((a) => a.id === activeAccountId);
+      const isImap = account?.provider === "imap";
+
       for (const threadId of dragData.threadIds) {
-        for (const labelId of change.addLabelIds) {
-          await addThreadLabel(activeAccountId, threadId, labelId);
-        }
-        for (const labelId of change.removeLabelIds) {
-          await removeThreadLabel(activeAccountId, threadId, labelId);
+        if (isImap) {
+          if (targetLabel === "trash") {
+            await trashThread(activeAccountId, threadId, []);
+          } else if (targetLabel === "spam") {
+            await spamThread(activeAccountId, threadId, [], true);
+          } else if (targetLabel === "archive") {
+            await archiveThread(activeAccountId, threadId, []);
+          } else if (targetLabel === "starred") {
+            await starThread(activeAccountId, threadId, [], true);
+          } else if (targetLabel === "inbox") {
+            await moveThread(activeAccountId, threadId, [], "INBOX");
+          } else {
+            await moveThread(activeAccountId, threadId, [], targetLabel);
+          }
+        } else {
+          for (const labelId of change.addLabelIds) {
+            await addThreadLabel(activeAccountId, threadId, labelId);
+          }
+          for (const labelId of change.removeLabelIds) {
+            await removeThreadLabel(activeAccountId, threadId, labelId);
+          }
         }
       }
       // Remove from current view

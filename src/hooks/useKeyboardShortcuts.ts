@@ -322,12 +322,17 @@ async function executeAction(actionId: string): Promise<void> {
             await permanentDeleteThread(activeAccountId, id, []);
             await deleteThreadFromDb(activeAccountId, id);
           } else if (isDraftsView) {
-            try {
-              const client = await getGmailClient(activeAccountId);
-              await deleteDraftsForThread(client, activeAccountId, id);
-              useThreadStore.getState().removeThread(id);
-            } catch (err) {
-              console.error("Draft delete failed:", err);
+            const account = useAccountStore.getState().accounts.find((a) => a.id === activeAccountId);
+            if (account?.provider === "imap") {
+              await permanentDeleteThread(activeAccountId, id, []);
+            } else {
+              try {
+                const client = await getGmailClient(activeAccountId);
+                await deleteDraftsForThread(client, activeAccountId, id);
+                useThreadStore.getState().removeThread(id);
+              } catch (err) {
+                console.error("Draft delete failed:", err);
+              }
             }
           } else {
             await trashThread(activeAccountId, id, []);
@@ -338,12 +343,17 @@ async function executeAction(actionId: string): Promise<void> {
           await permanentDeleteThread(activeAccountId, selectedId, []);
           await deleteThreadFromDb(activeAccountId, selectedId);
         } else if (isDraftsView) {
-          try {
-            const client = await getGmailClient(activeAccountId);
-            await deleteDraftsForThread(client, activeAccountId, selectedId);
-            useThreadStore.getState().removeThread(selectedId);
-          } catch (err) {
-            console.error("Draft delete failed:", err);
+          const account = useAccountStore.getState().accounts.find((a) => a.id === activeAccountId);
+          if (account?.provider === "imap") {
+            await permanentDeleteThread(activeAccountId, selectedId, []);
+          } else {
+            try {
+              const client = await getGmailClient(activeAccountId);
+              await deleteDraftsForThread(client, activeAccountId, selectedId);
+              useThreadStore.getState().removeThread(selectedId);
+            } catch (err) {
+              console.error("Draft delete failed:", err);
+            }
           }
         } else {
           await trashThread(activeAccountId, selectedId, []);

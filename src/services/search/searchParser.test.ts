@@ -77,11 +77,20 @@ describe("parseSearchQuery", () => {
   });
 
   it("handles multiple operators together", () => {
-    const result = parseSearchQuery("from:alice to:bob has:attachment is:starred");
+    const result = parseSearchQuery("from:alice to:bob cc:carol bcc:dave has:attachment is:starred");
     expect(result.from).toBe("alice");
     expect(result.to).toBe("bob");
+    expect(result.cc).toBe("carol");
+    expect(result.bcc).toBe("dave");
     expect(result.hasAttachment).toBe(true);
     expect(result.isStarred).toBe(true);
+    expect(result.freeText).toBe("");
+  });
+
+  it("parses cc: and bcc: operators including quoted names", () => {
+    const result = parseSearchQuery('cc:"Alice Smith" bcc:audit@example.com');
+    expect(result.cc).toBe("Alice Smith");
+    expect(result.bcc).toBe("audit@example.com");
     expect(result.freeText).toBe("");
   });
 
@@ -118,6 +127,8 @@ describe("parseSearchQuery", () => {
 describe("hasSearchOperators", () => {
   it("returns true for queries with operators", () => {
     expect(hasSearchOperators("from:test")).toBe(true);
+    expect(hasSearchOperators("cc:alice@example.com")).toBe(true);
+    expect(hasSearchOperators("bcc:bob@example.com")).toBe(true);
     expect(hasSearchOperators("is:unread hello")).toBe(true);
     expect(hasSearchOperators("has:attachment")).toBe(true);
   });

@@ -15,6 +15,7 @@ export interface Thread {
   labelIds: string[];
   fromName: string | null;
   fromAddress: string | null;
+  pickedMessageId?: string | null;
 }
 
 interface ThreadState {
@@ -25,8 +26,11 @@ interface ThreadState {
   isLoading: boolean;
   searchQuery: string;
   searchThreadIds: Set<string> | null; // null = no active search
+  searchMessageIds: Map<string, string> | null;
+  targetMessage: { threadId: string; messageId: string } | null;
   setThreads: (threads: Thread[]) => void;
   selectThread: (id: string | null) => void;
+  setTargetMessage: (threadId: string, messageId: string | null) => void;
   toggleThreadSelection: (id: string) => void;
   selectThreadRange: (id: string) => void;
   clearMultiSelect: () => void;
@@ -36,7 +40,7 @@ interface ThreadState {
   updateThread: (id: string, updates: Partial<Thread>) => void;
   removeThread: (id: string) => void;
   removeThreads: (ids: string[]) => void;
-  setSearch: (query: string, threadIds: Set<string> | null) => void;
+  setSearch: (query: string, threadIds: Set<string> | null, messageIds?: Map<string, string> | null) => void;
   clearSearch: () => void;
 }
 
@@ -48,9 +52,13 @@ export const useThreadStore = create<ThreadState>((set, get) => ({
   isLoading: false,
   searchQuery: "",
   searchThreadIds: null,
+  searchMessageIds: null,
+  targetMessage: null,
 
   setThreads: (threads) => set({ threads, threadMap: new Map(threads.map((t) => [t.id, t])) }),
   selectThread: (selectedThreadId) => set({ selectedThreadId, selectedThreadIds: new Set() }),
+  setTargetMessage: (threadId, messageId) =>
+    set({ targetMessage: messageId ? { threadId, messageId } : null }),
   toggleThreadSelection: (id) =>
     set((state) => {
       const next = new Set(state.selectedThreadIds);
@@ -132,6 +140,7 @@ export const useThreadStore = create<ThreadState>((set, get) => ({
         selectedThreadIds: next,
       };
     }),
-  setSearch: (query, threadIds) => set({ searchQuery: query, searchThreadIds: threadIds }),
-  clearSearch: () => set({ searchQuery: "", searchThreadIds: null }),
+  setSearch: (query, threadIds, messageIds = null) =>
+    set({ searchQuery: query, searchThreadIds: threadIds, searchMessageIds: messageIds }),
+  clearSearch: () => set({ searchQuery: "", searchThreadIds: null, searchMessageIds: null }),
 }));

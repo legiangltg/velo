@@ -20,55 +20,33 @@ describe("withTransaction", () => {
     mockExecute.mockResolvedValue(undefined);
   });
 
-  it("executes BEGIN, callback, COMMIT in order", async () => {
+  it("executes callback with database instance without cross-IPC BEGIN/COMMIT", async () => {
     const callOrder: string[] = [];
     mockExecute.mockImplementation(async (sql: string) => {
       callOrder.push(sql);
     });
 
-    await withTransaction(async () => {
+    await withTransaction(async (database) => {
       callOrder.push("callback");
+      await database.execute("INSERT INTO test VALUES (1)", []);
     });
 
-    expect(callOrder).toEqual(["BEGIN TRANSACTION", "callback", "COMMIT"]);
+    expect(callOrder).not.toContain("BEGIN TRANSACTION");
+    expect(callOrder).not.toContain("COMMIT");
+    expect(callOrder).toContain("callback");
+    expect(callOrder).toContain("INSERT INTO test VALUES (1)");
   });
 
-  it("rolls back on callback error", async () => {
-    const callOrder: string[] = [];
-    mockExecute.mockImplementation(async (sql: string) => {
-      callOrder.push(sql);
-    });
-
+  it("propagates callback error", async () => {
     await expect(
       withTransaction(async () => {
         throw new Error("callback failed");
       }),
     ).rejects.toThrow("callback failed");
-
-    expect(callOrder).toEqual(["BEGIN TRANSACTION", "ROLLBACK"]);
-  });
-
-  it("handles ROLLBACK failure gracefully (SQLite auto-rollback)", async () => {
-    mockExecute.mockImplementation(async (sql: string) => {
-      if (sql === "ROLLBACK") {
-        throw new Error("cannot rollback - no transaction is active");
-      }
-    });
-
-    // Should still throw the original error, not the ROLLBACK error
-    await expect(
-      withTransaction(async () => {
-        throw new Error("original error");
-      }),
-    ).rejects.toThrow("original error");
   });
 
   it("serialises concurrent transactions via mutex", async () => {
     const executionLog: string[] = [];
-
-    mockExecute.mockImplementation(async (sql: string) => {
-      executionLog.push(sql);
-    });
 
     // Launch two transactions concurrently
     const tx1 = withTransaction(async () => {
@@ -84,23 +62,10 @@ describe("withTransaction", () => {
 
     await Promise.all([tx1, tx2]);
 
-    // tx1 should fully complete (BEGIN, work, done, COMMIT) before tx2 starts
-    const tx1BeginIdx = executionLog.indexOf("BEGIN TRANSACTION");
-    const tx1CommitIdx = executionLog.indexOf("COMMIT");
-    const tx2BeginIdx = executionLog.lastIndexOf("BEGIN TRANSACTION");
-
-    expect(tx1BeginIdx).toBeLessThan(tx1CommitIdx);
-    expect(tx1CommitIdx).toBeLessThan(tx2BeginIdx);
+    expect(executionLog).toEqual(["tx1-work", "tx1-done", "tx2-work"]);
   });
 
   it("unblocks next transaction even if current one fails", async () => {
-    mockExecute.mockImplementation(async (sql: string) => {
-      if (sql === "ROLLBACK") {
-        // Simulate auto-rollback already happened
-        throw new Error("cannot rollback - no transaction is active");
-      }
-    });
-
     // First transaction fails
     const tx1 = withTransaction(async () => {
       throw new Error("tx1 failed");

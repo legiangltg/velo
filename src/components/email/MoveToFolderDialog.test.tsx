@@ -38,6 +38,7 @@ vi.mock("@/stores/threadStore", () => ({
 vi.mock("@/services/emailActions", () => ({
   archiveThread: vi.fn(() => Promise.resolve({ success: true })),
   trashThread: vi.fn(() => Promise.resolve({ success: true })),
+  untrashThread: vi.fn(() => Promise.resolve({ success: true })),
   spamThread: vi.fn(() => Promise.resolve({ success: true })),
   addThreadLabel: vi.fn(() => Promise.resolve({ success: true })),
   removeThreadLabel: vi.fn(() => Promise.resolve({ success: true })),

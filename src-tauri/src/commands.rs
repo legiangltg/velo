@@ -221,16 +221,16 @@ pub async fn imap_append_message(
     folder: String,
     flags: Option<String>,
     raw_message: String,
-) -> Result<(), String> {
+) -> Result<Option<u32>, String> {
     let mut session = imap_client::connect(&config).await?;
 
     // raw_message is base64url-encoded; decode it
     let raw_bytes = base64url_decode(&raw_message)?;
 
     let flags_ref = flags.as_deref();
-    imap_client::append_message(&mut session, &folder, flags_ref, &raw_bytes).await?;
+    let uid = imap_client::append_message(&mut session, &folder, flags_ref, &raw_bytes).await?;
     let _ = session.logout().await;
-    Ok(())
+    Ok(uid)
 }
 
 fn base64url_decode(input: &str) -> Result<Vec<u8>, String> {
@@ -246,9 +246,10 @@ pub async fn imap_search_folder(
     config: ImapConfig,
     folder: String,
     since_date: Option<String>,
+    before_date: Option<String>,
 ) -> Result<ImapFolderSearchResult, String> {
     let mut session = imap_client::connect(&config).await?;
-    let result = imap_client::search_folder(&mut session, &folder, since_date).await;
+    let result = imap_client::search_folder(&mut session, &folder, since_date, before_date).await;
     let _ = session.logout().await;
     result
 }

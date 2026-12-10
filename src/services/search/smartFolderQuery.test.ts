@@ -93,6 +93,18 @@ describe("getSmartFolderSearchQuery", () => {
     const { params } = getSmartFolderSearchQuery("is:unread", "acc-1");
     expect(params[params.length - 1]).toBe(50);
   });
+
+  it("passes dateFilter and offset into the generated query", () => {
+    const { sql, params } = getSmartFolderSearchQuery("has:attachment", "acc-1", 50, { year: 2025, month: 6 }, 50);
+    expect(sql).toContain("OFFSET $5");
+    expect(params).toEqual([
+      "acc-1",
+      new Date(2025, 5, 1).getTime(),
+      new Date(2025, 6, 1).getTime(),
+      50,
+      50,
+    ]);
+  });
 });
 
 describe("getSmartFolderUnreadCount", () => {

@@ -11,7 +11,12 @@ vi.mock("@tauri-apps/plugin-opener", () => ({
 }));
 
 import { invoke } from "@tauri-apps/api/core";
-import { refreshProviderToken } from "./oauthFlow";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import {
+  refreshProviderToken,
+  startProviderOAuthFlow,
+  parseIdToken,
+} from "./oauthFlow";
 
 const microsoftProvider: OAuthProviderConfig = {
   id: "microsoft",
@@ -161,5 +166,153 @@ describe("parseIdToken (via module internals)", () => {
     expect(parts[1]).not.toContain("+");
     expect(parts[1]).not.toContain("/");
     expect(parts[1]).not.toContain("=");
+  });
+
+  it("decodes UTF-8 characters properly via parseIdToken", () => {
+    const payload = {
+      email: "user@contoso.com",
+      name: "Nguyễn Văn A",
+    };
+    const jsonBytes = new TextEncoder().encode(JSON.stringify(payload));
+    let binary = "";
+    for (const b of jsonBytes) binary += String.fromCharCode(b);
+    const body = btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    const token = `hdr.${body}.sig`;
+    const decoded = parseIdToken(token);
+    expect(decoded.name).toBe("Nguyễn Văn A");
+    expect(decoded.email).toBe("user@contoso.com");
+  });
+});
+
+describe("startProviderOAuthFlow", () => {
+  const encodeIdToken = (payload: Record<string, unknown>) => {
+    const header = btoa(JSON.stringify({ alg: "RS256" }));
+    const body = btoa(JSON.stringify(payload))
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/, "");
+    return `${header}.${body}.sig`;
+  };
+
+  it("uses Thunderbird-style WebView flow with https://localhost for default Microsoft client", async () => {
+    const tbProvider: OAuthProviderConfig = {
+      ...microsoftProvider,
+      defaultClientId: "tb-client-id",
+      webviewRedirectUri: "https://localhost",
+    };
+
+    vi.mocked(invoke).mockImplementation(async (cmd, args: any) => {
+      if (cmd === "start_oauth_webview") {
+        expect(args.redirectPrefix).toBe("https://localhost");
+        expect(args.authUrl).toContain("code_challenge=");
+        expect(args.authUrl).toContain("code_challenge_method=S256");
+        expect(args.authUrl).toContain("login_hint=alice%40contoso.com");
+        return { code: "auth-code", state: args.state };
+      }
+      if (cmd === "oauth_exchange_token") {
+        expect(args.redirectUri).toBe("https://localhost");
+        expect(args.clientId).toBe("tb-client-id");
+        expect(args.codeVerifier).toBeTruthy();
+        return {
+          access_token: "ms-access",
+          refresh_token: "ms-refresh",
+          expires_in: 3600,
+          token_type: "Bearer",
+          id_token: encodeIdToken({
+            preferred_username: "alice@contoso.com",
+            name: "Alice",
+          }),
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const res = await startProviderOAuthFlow(tbProvider, "tb-client-id", undefined, {
+      loginHint: "alice@contoso.com",
+    });
+
+    expect(openUrl).not.toHaveBeenCalled();
+    expect(res.tokens.access_token).toBe("ms-access");
+    expect(res.userInfo.email).toBe("alice@contoso.com");
+    expect(res.userInfo.name).toBe("Alice");
+  });
+
+  it("uses 127.0.0.1 loopback PKCE server for custom client ID", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd, args: any) => {
+      if (cmd === "start_oauth_server") {
+        expect(args.port).toBe(17248);
+        return { code: "loopback-code", state: args.state };
+      }
+      if (cmd === "oauth_exchange_token") {
+        expect(args.redirectUri).toBe("http://127.0.0.1:17248");
+        expect(args.clientId).toBe("custom-azure-client");
+        return {
+          access_token: "custom-access",
+          refresh_token: "custom-refresh",
+          expires_in: 3600,
+          token_type: "Bearer",
+          id_token: encodeIdToken({ email: "bob@contoso.com", name: "Bob" }),
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const res = await startProviderOAuthFlow(
+      microsoftProvider,
+      "custom-azure-client",
+    );
+
+    expect(openUrl).toHaveBeenCalledWith(
+      expect.stringContaining("redirect_uri=http%3A%2F%2F127.0.0.1%3A17248"),
+    );
+    expect(res.tokens.access_token).toBe("custom-access");
+    expect(res.userInfo.email).toBe("bob@contoso.com");
+  });
+
+  it("passes access_type=offline and prompt=consent for Google IMAP OAuth2", async () => {
+    const googleProvider: OAuthProviderConfig = {
+      id: "google",
+      name: "Google",
+      authUrl: "https://accounts.google.com/o/oauth2/v2/auth",
+      tokenUrl: "https://oauth2.googleapis.com/token",
+      scopes: ["https://mail.google.com/", "openid", "email", "profile"],
+      userInfoUrl: "https://www.googleapis.com/oauth2/v3/userinfo",
+      usePkce: true,
+    };
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ email: "alice@gmail.com", name: "Alice" }),
+    } as Response);
+
+    vi.mocked(invoke).mockImplementation(async (cmd, args: any) => {
+      if (cmd === "start_oauth_server") {
+        return { code: "g-code", state: args.state };
+      }
+      if (cmd === "oauth_exchange_token") {
+        return {
+          access_token: "g-access",
+          refresh_token: "g-refresh",
+          expires_in: 3600,
+          token_type: "Bearer",
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const res = await startProviderOAuthFlow(
+      googleProvider,
+      "google-client-id",
+      "google-client-secret",
+    );
+
+    expect(openUrl).toHaveBeenCalledWith(
+      expect.stringContaining("access_type=offline"),
+    );
+    expect(openUrl).toHaveBeenCalledWith(
+      expect.stringContaining("prompt=consent"),
+    );
+    expect(res.userInfo.email).toBe("alice@gmail.com");
+    fetchSpy.mockRestore();
   });
 });

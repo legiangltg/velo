@@ -1,5 +1,12 @@
 import { getDb } from "@/services/db/connection";
 import { getSetting } from "@/services/db/settings";
+import {
+  getPortableConfig,
+  portableCacheClear,
+  portableCacheRead,
+  portableCacheRemove,
+  portableCacheWrite,
+} from "@/utils/portable";
 
 const CACHE_DIR = "attachment_cache";
 
@@ -22,21 +29,30 @@ export async function cacheAttachment(
   data: Uint8Array,
 ): Promise<string> {
   try {
-    const { mkdir, writeFile: fsWriteFile, BaseDirectory } = await import("@tauri-apps/plugin-fs");
-    const baseDir = BaseDirectory.AppData;
+    const portable = await getPortableConfig();
+    const fileName = hashFileName(attachmentId);
+    let relPath: string;
 
-    // Ensure cache directory exists
-    try {
-      await mkdir(CACHE_DIR, { baseDir, recursive: true });
-    } catch {
-      // directory may already exist
+    if (portable.is_portable) {
+      relPath = `${CACHE_DIR}/${fileName}`;
+      await portableCacheWrite(relPath, data);
+    } else {
+      const { mkdir, writeFile: fsWriteFile, BaseDirectory } = await import("@tauri-apps/plugin-fs");
+      const baseDir = BaseDirectory.AppData;
+
+      // Ensure cache directory exists
+      try {
+        await mkdir(CACHE_DIR, { baseDir, recursive: true });
+      } catch {
+        // directory may already exist
+      }
+
+      const { join } = await import("@tauri-apps/api/path");
+      relPath = await join(CACHE_DIR, fileName);
+      await fsWriteFile(relPath, data, { baseDir });
     }
 
-    const { join } = await import("@tauri-apps/api/path");
-    const relPath = await join(CACHE_DIR, hashFileName(attachmentId));
-    await fsWriteFile(relPath, data, { baseDir });
-
-    // Update DB — store relative path under AppData
+    // Update DB — store relative path under AppData / portable data dir
     const db = await getDb();
     await db.execute(
       "UPDATE attachments SET local_path = $1, cached_at = unixepoch(), cache_size = $2 WHERE id = $3",
@@ -54,6 +70,10 @@ export async function loadCachedAttachment(
   localPath: string,
 ): Promise<Uint8Array | null> {
   try {
+    const portable = await getPortableConfig();
+    if (portable.is_portable) {
+      return await portableCacheRead(localPath);
+    }
     const { readFile, BaseDirectory } = await import("@tauri-apps/plugin-fs");
     return await readFile(localPath, { baseDir: BaseDirectory.AppData });
   } catch {
@@ -89,8 +109,13 @@ export async function evictOldestCached(): Promise<void> {
     if (freed >= excess) break;
 
     try {
-      const { remove, BaseDirectory } = await import("@tauri-apps/plugin-fs");
-      await remove(row.local_path, { baseDir: BaseDirectory.AppData });
+      const portable = await getPortableConfig();
+      if (portable.is_portable) {
+        await portableCacheRemove(row.local_path);
+      } else {
+        const { remove, BaseDirectory } = await import("@tauri-apps/plugin-fs");
+        await remove(row.local_path, { baseDir: BaseDirectory.AppData });
+      }
     } catch {
       // file may not exist
     }
@@ -106,11 +131,16 @@ export async function evictOldestCached(): Promise<void> {
 
 export async function clearAllCache(): Promise<void> {
   try {
-    const { remove, BaseDirectory } = await import("@tauri-apps/plugin-fs");
-    try {
-      await remove(CACHE_DIR, { baseDir: BaseDirectory.AppData, recursive: true });
-    } catch {
-      // directory may not exist
+    const portable = await getPortableConfig();
+    if (portable.is_portable) {
+      await portableCacheClear();
+    } else {
+      const { remove, BaseDirectory } = await import("@tauri-apps/plugin-fs");
+      try {
+        await remove(CACHE_DIR, { baseDir: BaseDirectory.AppData, recursive: true });
+      } catch {
+        // directory may not exist
+      }
     }
   } catch {
     // ignore

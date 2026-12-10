@@ -5,6 +5,11 @@
  */
 
 import { exists, readTextFile, writeTextFile, mkdir, BaseDirectory } from "@tauri-apps/plugin-fs";
+import {
+  getPortableConfig,
+  portableReadKey,
+  portableWriteKey,
+} from "./portable";
 
 const KEY_FILE_NAME = "velo.key";
 const ALGORITHM = "AES-GCM";
@@ -49,8 +54,20 @@ function asBufferSource(arr: Uint8Array): BufferSource {
 async function getOrCreateKey(): Promise<CryptoKey> {
   if (cachedKey) return cachedKey;
 
+  const portable = await getPortableConfig();
   let rawKeyB64: string;
-  if (await exists(KEY_FILE_NAME, FS_OPTIONS)) {
+
+  if (portable.is_portable) {
+    const existing = await portableReadKey();
+    if (existing && existing.trim()) {
+      rawKeyB64 = existing.trim();
+    } else {
+      const rawKey = new Uint8Array(KEY_LENGTH / 8);
+      crypto.getRandomValues(rawKey);
+      rawKeyB64 = base64Encode(rawKey);
+      await portableWriteKey(rawKeyB64);
+    }
+  } else if (await exists(KEY_FILE_NAME, FS_OPTIONS)) {
     rawKeyB64 = (await readTextFile(KEY_FILE_NAME, FS_OPTIONS)).trim();
   } else {
     // Generate a new random key

@@ -1,6 +1,10 @@
 import { getDb } from "./connection";
 import { parseSearchQuery, hasSearchOperators } from "../search/searchParser";
-import { buildSearchQuery } from "../search/searchQueryBuilder";
+import {
+  buildSearchQuery,
+  appendMessageDateFilterClauses,
+  type SearchDateFilter,
+} from "../search/searchQueryBuilder";
 
 export interface SearchResult {
   message_id: string;
@@ -16,12 +20,13 @@ export interface SearchResult {
 
 /**
  * Full-text search across messages using FTS5.
- * Supports search operators: from:, to:, subject:, has:attachment, is:unread, etc.
+ * Supports search operators: from:, to:, cc:, bcc:, subject:, has:attachment, is:unread, etc.
  */
 export async function searchMessages(
   query: string,
   accountId?: string,
   limit = 50,
+  dateFilter?: SearchDateFilter,
 ): Promise<SearchResult[]> {
   const db = await getDb();
 
@@ -32,36 +37,28 @@ export async function searchMessages(
   if (hasSearchOperators(ftsQuery)) {
     const parsed = parseSearchQuery(ftsQuery);
     // If we have no free text and no operators matched usefully, fall through
-    if (parsed.freeText || parsed.from || parsed.to || parsed.subject ||
-        parsed.hasAttachment || parsed.isUnread || parsed.isRead ||
+    if (parsed.freeText || parsed.from || parsed.to || parsed.cc || parsed.bcc ||
+        parsed.subject || parsed.hasAttachment || parsed.isUnread || parsed.isRead ||
         parsed.isStarred || parsed.before !== undefined || parsed.after !== undefined ||
         parsed.label) {
-      const { sql, params } = buildSearchQuery(parsed, accountId, limit);
+      const { sql, params } = buildSearchQuery(parsed, accountId, limit, dateFilter);
       return db.select<SearchResult[]>(sql, params);
     }
   }
 
   // Fall through to standard FTS5 search
+  const whereClauses = ["messages_fts MATCH $1"];
+  const params: unknown[] = [ftsQuery];
+  let paramIdx = 2;
+
   if (accountId) {
-    return db.select<SearchResult[]>(
-      `SELECT
-        m.id as message_id,
-        m.account_id,
-        m.thread_id,
-        m.subject,
-        m.from_name,
-        m.from_address,
-        m.snippet,
-        m.date,
-        rank
-      FROM messages_fts
-      JOIN messages m ON m.rowid = messages_fts.rowid
-      WHERE messages_fts MATCH $1 AND m.account_id = $2
-      ORDER BY rank
-      LIMIT $3`,
-      [ftsQuery, accountId, limit],
-    );
+    whereClauses.push(`m.account_id = $${paramIdx}`);
+    params.push(accountId);
+    paramIdx++;
   }
+
+  paramIdx = appendMessageDateFilterClauses(dateFilter, whereClauses, params, paramIdx);
+  params.push(limit);
 
   return db.select<SearchResult[]>(
     `SELECT
@@ -76,9 +73,9 @@ export async function searchMessages(
       rank
     FROM messages_fts
     JOIN messages m ON m.rowid = messages_fts.rowid
-    WHERE messages_fts MATCH $1
+    WHERE ${whereClauses.join(" AND ")}
     ORDER BY rank
-    LIMIT $2`,
-    [ftsQuery, limit],
+    LIMIT $${paramIdx}`,
+    params,
   );
 }

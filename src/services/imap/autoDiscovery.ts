@@ -21,7 +21,39 @@ interface WellKnownProvider {
   acceptInvalidCerts?: boolean;
 }
 
+export const EXCHANGE_ONLINE_SETTINGS: ServerSettings = {
+  imapHost: "outlook.office365.com",
+  imapPort: 993,
+  imapSecurity: "ssl",
+  smtpHost: "smtp.office365.com",
+  smtpPort: 587,
+  smtpSecurity: "starttls",
+};
+
+export function getExchangeOnlineSettings(): ServerSettings {
+  return { ...EXCHANGE_ONLINE_SETTINGS };
+}
+
 const wellKnownProviders: WellKnownProvider[] = [
+  {
+    domains: ["gmail.com", "googlemail.com"],
+    settings: {
+      imapHost: "imap.gmail.com",
+      imapPort: 993,
+      imapSecurity: "ssl",
+      smtpHost: "smtp.gmail.com",
+      smtpPort: 465,
+      smtpSecurity: "ssl",
+    },
+    authMethods: ["password", "oauth2"],
+    oauthProviderId: "google",
+  },
+  {
+    domains: ["office365.com", "onmicrosoft.com"],
+    settings: EXCHANGE_ONLINE_SETTINGS,
+    authMethods: ["oauth2", "password"],
+    oauthProviderId: "microsoft",
+  },
   {
     domains: [
       "outlook.com",
@@ -39,7 +71,7 @@ const wellKnownProviders: WellKnownProvider[] = [
       smtpPort: 587,
       smtpSecurity: "starttls",
     },
-    authMethods: ["oauth2"],
+    authMethods: ["oauth2", "password"],
     oauthProviderId: "microsoft",
   },
   {
@@ -189,6 +221,13 @@ export function findWellKnownProvider(
         acceptInvalidCerts: provider.acceptInvalidCerts,
       };
     }
+  }
+  if (lower.endsWith(".onmicrosoft.com")) {
+    return {
+      settings: { ...EXCHANGE_ONLINE_SETTINGS },
+      authMethods: ["oauth2"],
+      oauthProviderId: "microsoft",
+    };
   }
   return null;
 }

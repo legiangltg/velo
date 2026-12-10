@@ -109,6 +109,14 @@ describe("getLabelsForMessage", () => {
     expect(labels).toEqual(["DRAFT", "DRAFT"]);
   });
 
+  it("does not add DRAFT label to TRASH, SPAM, or SENT messages even if \\Draft flag is set", () => {
+    for (const labelId of ["TRASH", "SPAM", "SENT"]) {
+      const mapping = { labelId, labelName: labelId, type: "system" };
+      const labels = getLabelsForMessage(mapping, true, false, true);
+      expect(labels).toEqual([labelId]);
+    }
+  });
+
   it("includes all applicable labels", () => {
     const mapping = { labelId: "INBOX", labelName: "Inbox", type: "system" };
     const labels = getLabelsForMessage(mapping, false, true, false);

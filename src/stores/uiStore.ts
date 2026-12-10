@@ -22,6 +22,8 @@ interface UIState {
   contactSidebarVisible: boolean;
   readingPanePosition: ReadingPanePosition;
   readFilter: ReadFilter;
+  yearFilter: number | null;
+  monthFilter: number | null;
   emailListWidth: number;
   emailDensity: EmailDensity;
   defaultReplyMode: DefaultReplyMode;
@@ -43,6 +45,8 @@ interface UIState {
   setContactSidebarVisible: (visible: boolean) => void;
   setReadingPanePosition: (position: ReadingPanePosition) => void;
   setReadFilter: (filter: ReadFilter) => void;
+  setYearFilter: (year: number | null) => void;
+  setMonthFilter: (month: number | null) => void;
   setEmailListWidth: (width: number) => void;
   setEmailDensity: (density: EmailDensity) => void;
   setDefaultReplyMode: (mode: DefaultReplyMode) => void;
@@ -67,6 +71,8 @@ export const useUIStore = create<UIState>((set) => ({
   contactSidebarVisible: true,
   readingPanePosition: "right",
   readFilter: "all",
+  yearFilter: null,
+  monthFilter: null,
   emailListWidth: 320,
   emailDensity: "default",
   defaultReplyMode: "reply",
@@ -105,6 +111,8 @@ export const useUIStore = create<UIState>((set) => ({
     setSetting("read_filter", readFilter).catch(() => {});
     set({ readFilter });
   },
+  setYearFilter: (yearFilter) => set({ yearFilter }),
+  setMonthFilter: (monthFilter) => set({ monthFilter }),
   setEmailListWidth: (emailListWidth) => {
     setSetting("email_list_width", String(emailListWidth)).catch(() => {});
     set({ emailListWidth });

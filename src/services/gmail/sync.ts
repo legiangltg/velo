@@ -1,14 +1,13 @@
 import { GmailClient } from "./client";
 import { parseGmailMessage, type ParsedMessage } from "./messageParser";
 import { upsertLabel } from "../db/labels";
-import { upsertThread, setThreadLabels } from "../db/threads";
+import { upsertThread, setThreadLabels, getMutedThreadIds, getExistingThreadIds } from "../db/threads";
 import { upsertMessage } from "../db/messages";
 import { upsertAttachment } from "../db/attachments";
 import { updateAccountSyncState } from "../db/accounts";
 import { shouldNotifyForMessage, queueNewEmailNotification } from "../notifications/notificationManager";
 import { applyFiltersToMessages } from "../filters/filterEngine";
 import { getSetting } from "../db/settings";
-import { getMutedThreadIds } from "../db/threads";
 import { getThreadCategory } from "../db/threadCategories";
 import { getVipSenders } from "../db/notificationVips";
 import { getPendingOpsForResource } from "../db/pendingOperations";
@@ -185,10 +184,14 @@ export async function initialSync(
   await syncLabels(client, accountId);
   onProgress?.({ phase: "labels", current: 1, total: 1 });
 
-  // Phase 2: Fetch thread list
-  const afterDate = new Date();
-  afterDate.setDate(afterDate.getDate() - daysBack);
-  const afterStr = `${afterDate.getFullYear()}/${afterDate.getMonth() + 1}/${afterDate.getDate()}`;
+  // Phase 2: Fetch thread list (daysBack <= 0 means All time)
+  let queryFilter: string | undefined;
+  if (daysBack > 0) {
+    const afterDate = new Date();
+    afterDate.setDate(afterDate.getDate() - daysBack);
+    const afterStr = `${afterDate.getFullYear()}/${afterDate.getMonth() + 1}/${afterDate.getDate()}`;
+    queryFilter = `after:${afterStr}`;
+  }
 
   const threadStubs: { id: string }[] = [];
   let pageToken: string | undefined;
@@ -199,7 +202,7 @@ export async function initialSync(
     const response = await client.listThreads({
       maxResults: 100,
       pageToken,
-      q: `after:${afterStr}`,
+      q: queryFilter,
     });
 
     if (response.threads) {
@@ -215,18 +218,47 @@ export async function initialSync(
   } while (pageToken);
 
   // Phase 3: Fetch and store each thread's details
-  let historyId = "0";
+  const historyId = await fetchAndStoreThreadStubs(
+    client,
+    accountId,
+    threadStubs,
+    "0",
+    threadStubs.length,
+    0,
+    onProgress,
+  );
 
-  // Load auto-archive categories once for the whole sync
+  // Store the latest history ID for delta sync
+  await updateAccountSyncState(accountId, historyId);
+
+  onProgress?.({
+    phase: "done",
+    current: threadStubs.length,
+    total: threadStubs.length,
+  });
+}
+
+async function fetchAndStoreThreadStubs(
+  client: GmailClient,
+  accountId: string,
+  stubs: readonly { id: string }[],
+  initialHistoryId: string,
+  overallTotal: number,
+  progressOffset: number,
+  onProgress?: SyncProgressCallback,
+): Promise<string> {
+  if (stubs.length === 0) return initialHistoryId;
+
+  let historyId = initialHistoryId;
   const autoArchiveCategories = await loadAutoArchiveCategories();
+  let progress = progressOffset;
 
-  let progress = 0;
   await parallelLimit(
-    threadStubs.map((stub) => async () => {
+    stubs.map((stub) => async () => {
       onProgress?.({
         phase: "messages",
         current: ++progress,
-        total: threadStubs.length,
+        total: overallTotal,
       });
 
       try {
@@ -247,14 +279,174 @@ export async function initialSync(
     10,
   );
 
-  // Store the latest history ID for delta sync
-  await updateAccountSyncState(accountId, historyId);
+  return historyId;
+}
+
+/**
+ * Targeted sync for `[startDate, endExclusiveDate)` on a Gmail API account.
+ * Prioritizes threads missing locally FIRST, then refreshes existing threads.
+ */
+export async function syncPeriod(
+  client: GmailClient,
+  accountId: string,
+  startDate: Date,
+  endExclusiveDate: Date,
+  existingHistoryId?: string | null,
+  onProgress?: SyncProgressCallback,
+): Promise<void> {
+  onProgress?.({ phase: "labels", current: 0, total: 1 });
+  await syncLabels(client, accountId);
+  onProgress?.({ phase: "labels", current: 1, total: 1 });
+
+  const startSec = Math.floor(startDate.getTime() / 1000);
+  const endExclusiveSec = Math.floor(endExclusiveDate.getTime() / 1000);
+  const queryFilter = `after:${startSec} before:${endExclusiveSec}`;
+
+  const threadStubs: { id: string }[] = [];
+  let pageToken: string | undefined;
+
+  onProgress?.({ phase: "threads", current: 0, total: 0 });
+
+  do {
+    const response = await client.listThreads({
+      maxResults: 100,
+      pageToken,
+      q: queryFilter,
+    });
+
+    if (response.threads) {
+      threadStubs.push(...response.threads.map((t) => ({ id: t.id })));
+    }
+
+    pageToken = response.nextPageToken;
+    onProgress?.({
+      phase: "threads",
+      current: threadStubs.length,
+      total: threadStubs.length + (pageToken ? 100 : 0),
+    });
+  } while (pageToken);
+
+  const existingIds =
+    typeof getExistingThreadIds === "function"
+      ? await getExistingThreadIds(
+          accountId,
+          threadStubs.map((t) => t.id),
+        )
+      : new Set<string>();
+
+  const missingStubs = threadStubs.filter((s) => !existingIds.has(s.id));
+  const existingStubs = threadStubs.filter((s) => existingIds.has(s.id));
+  const overallTotal = threadStubs.length;
+
+  let maxHistoryId = existingHistoryId ?? "0";
+
+  // Pass 1: Prioritize missing threads first
+  maxHistoryId = await fetchAndStoreThreadStubs(
+    client,
+    accountId,
+    missingStubs,
+    maxHistoryId,
+    overallTotal,
+    0,
+    onProgress,
+  );
+
+  if (missingStubs.length > 0 && typeof window !== "undefined") {
+    window.dispatchEvent(new Event("velo-sync-done"));
+    window.dispatchEvent(new Event("velo-counts-changed"));
+  }
+
+  // Pass 2: Sync already-existing threads for this period after missing ones finish
+  maxHistoryId = await fetchAndStoreThreadStubs(
+    client,
+    accountId,
+    existingStubs,
+    maxHistoryId,
+    overallTotal,
+    missingStubs.length,
+    onProgress,
+  );
+
+  if (BigInt(maxHistoryId) > BigInt(existingHistoryId ?? "0")) {
+    await updateAccountSyncState(accountId, maxHistoryId);
+  }
 
   onProgress?.({
     phase: "done",
-    current: threadStubs.length,
-    total: threadStubs.length,
+    current: overallTotal,
+    total: overallTotal,
   });
+}
+
+/**
+ * Sync only missing threads for a Gmail label (or all mail when labelId is omitted).
+ */
+export async function syncMissingForLabel(
+  client: GmailClient,
+  accountId: string,
+  labelId?: string,
+  existingHistoryId?: string | null,
+  onProgress?: SyncProgressCallback,
+): Promise<{ fetched: number }> {
+  onProgress?.({ phase: "labels", current: 0, total: 1 });
+  await syncLabels(client, accountId);
+  onProgress?.({ phase: "labels", current: 1, total: 1 });
+
+  const threadStubs: { id: string }[] = [];
+  let pageToken: string | undefined;
+
+  onProgress?.({ phase: "threads", current: 0, total: 0 });
+  do {
+    const response = await client.listThreads({
+      labelIds: labelId && labelId !== "ALL" ? [labelId] : undefined,
+      maxResults: 100,
+      pageToken,
+    });
+    if (response.threads) {
+      threadStubs.push(...response.threads.map((t) => ({ id: t.id })));
+    }
+    pageToken = response.nextPageToken;
+    onProgress?.({
+      phase: "threads",
+      current: threadStubs.length,
+      total: threadStubs.length + (pageToken ? 100 : 0),
+    });
+  } while (pageToken);
+
+  const existingIds =
+    typeof getExistingThreadIds === "function"
+      ? await getExistingThreadIds(
+          accountId,
+          threadStubs.map((t) => t.id),
+        )
+      : new Set<string>();
+
+  const missingStubs = threadStubs.filter((s) => !existingIds.has(s.id));
+  if (missingStubs.length === 0) {
+    onProgress?.({ phase: "done", current: 0, total: 0 });
+    return { fetched: 0 };
+  }
+
+  const maxHistoryId = await fetchAndStoreThreadStubs(
+    client,
+    accountId,
+    missingStubs,
+    existingHistoryId ?? "0",
+    missingStubs.length,
+    0,
+    onProgress,
+  );
+
+  if (BigInt(maxHistoryId) > BigInt(existingHistoryId ?? "0")) {
+    await updateAccountSyncState(accountId, maxHistoryId);
+  }
+
+  onProgress?.({
+    phase: "done",
+    current: missingStubs.length,
+    total: missingStubs.length,
+  });
+  return { fetched: missingStubs.length };
 }
 
 /**

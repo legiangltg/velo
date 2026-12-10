@@ -113,7 +113,13 @@ export function getLabelsForMessage(
     labels.push("STARRED");
   }
 
-  if (isDraft) {
+  // Only apply DRAFT label from \Draft flag when the message is not inside Trash/Spam/Sent
+  if (
+    isDraft &&
+    folderMapping.labelId !== "TRASH" &&
+    folderMapping.labelId !== "SPAM" &&
+    folderMapping.labelId !== "SENT"
+  ) {
     labels.push("DRAFT");
   }
 

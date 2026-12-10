@@ -6,6 +6,7 @@ import { useThreadStore } from "@/stores/threadStore";
 import {
   archiveThread,
   trashThread,
+  untrashThread,
   spamThread,
   addThreadLabel,
   removeThreadLabel,
@@ -94,7 +95,12 @@ export function MoveToFolderDialog({
         } else if (dest.id === "SPAM") {
           await spamThread(activeAccountId, threadId, [], true);
         } else if (dest.id === "INBOX") {
-          if (isImap) {
+          const thread = useThreadStore
+            .getState()
+            .threads.find((t) => t.id === threadId);
+          if (thread?.labelIds.includes("TRASH")) {
+            await untrashThread(activeAccountId, threadId, []);
+          } else if (isImap) {
             await moveThread(activeAccountId, threadId, [], "INBOX");
           } else {
             // Gmail: add INBOX label (un-archive)
@@ -105,14 +111,16 @@ export function MoveToFolderDialog({
             // IMAP: move to folder. The label's id is the folder path for IMAP accounts.
             await moveThread(activeAccountId, threadId, [], dest.id);
           } else {
-            // Gmail: add destination label + remove from current location (archive)
+            // Gmail: add destination label + remove from current location (archive / untrash)
             await addThreadLabel(activeAccountId, threadId, dest.id);
-            // Remove INBOX to complete the "move" semantics
             const thread = useThreadStore
               .getState()
               .threads.find((t) => t.id === threadId);
             if (thread?.labelIds.includes("INBOX")) {
               await removeThreadLabel(activeAccountId, threadId, "INBOX");
+            }
+            if (thread?.labelIds.includes("TRASH")) {
+              await removeThreadLabel(activeAccountId, threadId, "TRASH");
             }
           }
         }
@@ -225,11 +233,10 @@ export function MoveToFolderDialog({
                   key={dest.id}
                   role="option"
                   aria-selected={isSelected}
-                  className={`flex items-center gap-2.5 w-full px-3 py-1.5 text-sm text-left cursor-pointer transition-colors ${
-                    isSelected
-                      ? "bg-bg-selected text-text-primary"
-                      : "text-text-secondary hover:bg-bg-hover"
-                  }`}
+                  className={`flex items-center gap-2.5 w-full px-3 py-1.5 text-sm text-left cursor-pointer transition-colors ${isSelected
+                    ? "bg-bg-selected text-text-primary"
+                    : "text-text-secondary hover:bg-bg-hover"
+                    }`}
                   onClick={() => handleSelect(dest)}
                   onMouseEnter={() => setSelectedIdx(idx)}
                 >

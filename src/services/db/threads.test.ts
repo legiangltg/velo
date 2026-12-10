@@ -9,7 +9,17 @@ vi.mock("@/services/db/connection", async (importOriginal) => {
 });
 
 import { getDb } from "@/services/db/connection";
-import { muteThread, unmuteThread, getMutedThreadIds, deleteAllThreadsForAccount } from "./threads";
+import {
+  muteThread,
+  unmuteThread,
+  getMutedThreadIds,
+  deleteAllThreadsForAccount,
+  deleteThreadIfEmpty,
+  deleteEmptyThreadsForAccount,
+  getThreadsForAccount,
+  getAvailableThreadYears,
+  recomputeThreadStats,
+} from "./threads";
 import { createMockDb } from "@/test/mocks";
 
 const mockDb = createMockDb();
@@ -25,6 +35,24 @@ describe("threads service - deleteAllThreadsForAccount", () => {
 
     expect(mockDb.execute).toHaveBeenCalledWith(
       "DELETE FROM threads WHERE account_id = $1",
+      ["acc-1"],
+    );
+  });
+
+  it("deletes a thread only when it has zero messages", async () => {
+    await deleteThreadIfEmpty("acc-1", "thread-placeholder");
+
+    expect(mockDb.execute).toHaveBeenCalledWith(
+      expect.stringContaining("NOT EXISTS"),
+      ["acc-1", "thread-placeholder"],
+    );
+  });
+
+  it("cleans up all empty orphan threads for an account", async () => {
+    await deleteEmptyThreadsForAccount("acc-1");
+
+    expect(mockDb.execute).toHaveBeenCalledWith(
+      expect.stringContaining("NOT EXISTS"),
       ["acc-1"],
     );
   });
@@ -84,5 +112,153 @@ describe("threads service - mute", () => {
 
       expect(result.size).toBe(0);
     });
+  });
+});
+
+describe("threads service - folder-aware queries and recompute", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(getDb).mockResolvedValue(mockDb as unknown as Awaited<ReturnType<typeof getDb>>);
+  });
+
+  it("prefers non-self incoming INBOX messages when querying INBOX", async () => {
+    mockDb.select.mockResolvedValueOnce([]);
+    await getThreadsForAccount("acc-1", "INBOX", 25, 0);
+
+    const [sql, params] = mockDb.select.mock.calls[0]!;
+    expect(sql).toContain("m2.imap_folder = 'INBOX'");
+    expect(sql).toContain("lower(coalesce(m2.from_address, '')) != lower(coalesce((SELECT a.email FROM accounts a WHERE a.id = m2.account_id LIMIT 1), ''))");
+    expect(params).toEqual(["acc-1", "INBOX", 25, 0]);
+  });
+
+  it("prefers SENT-folder or owner-sent messages when querying SENT", async () => {
+    mockDb.select.mockResolvedValueOnce([]);
+    await getThreadsForAccount("acc-1", "SENT", 25, 0);
+
+    const [sql, params] = mockDb.select.mock.calls[0]!;
+    expect(sql).toContain("l.id = 'SENT'");
+    expect(sql).toContain("lower(coalesce(m2.from_address, '')) = lower(coalesce((SELECT a.email FROM accounts a WHERE a.id = m2.account_id LIMIT 1), ''))");
+    expect(params).toEqual(["acc-1", "SENT", 25, 0]);
+  });
+
+  it("excludes TRASH and SPAM threads in All Mail query", async () => {
+    mockDb.select.mockResolvedValueOnce([]);
+    await getThreadsForAccount("acc-1", undefined, 50, 0);
+
+    const [sql, params] = mockDb.select.mock.calls[0]!;
+    expect(sql).toContain("tl.label_id IN ('TRASH', 'SPAM')");
+    expect(params).toEqual(["acc-1", 50, 0]);
+  });
+
+  it("recomputeThreadStats aggregates counts and read/starred status across thread messages", async () => {
+    mockDb.select.mockResolvedValueOnce([
+      { subject: "Orig", snippet: "s1", date: 100, is_read: 1, is_starred: 0 },
+      { subject: "Re: Orig", snippet: "s2", date: 200, is_read: 0, is_starred: 1 },
+    ]);
+
+    const res = await recomputeThreadStats("acc-1", "t-1");
+
+    expect(res).toEqual({ isRead: false, isStarred: true, messageCount: 2 });
+    expect(mockDb.execute).toHaveBeenCalledWith(
+      expect.stringContaining("message_count = $4"),
+      ["Orig", "s2", 200, 2, 0, 1, "acc-1", "t-1"],
+    );
+  });
+
+  it("filters by year and month range in SQL when dateFilter is provided", async () => {
+    mockDb.select.mockResolvedValueOnce([]);
+    await getThreadsForAccount("acc-1", "INBOX", 50, 0, { year: 2026, month: 6 });
+
+    const [sql, params] = mockDb.select.mock.calls[0]!;
+    expect(sql).toContain("t.last_message_at >= $5 AND t.last_message_at < $6");
+    expect(params).toEqual([
+      "acc-1",
+      "INBOX",
+      50,
+      0,
+      new Date(2026, 5, 1).getTime(),
+      new Date(2026, 6, 1).getTime(),
+    ]);
+  });
+
+  it("filters by month only across years when year is null", async () => {
+    mockDb.select.mockResolvedValueOnce([]);
+    await getThreadsForAccount("acc-1", "INBOX", 50, 0, { year: null, month: 12 });
+
+    const [sql, params] = mockDb.select.mock.calls[0]!;
+    expect(sql).toContain("strftime('%m'");
+    expect(params).toEqual(["acc-1", "INBOX", 50, 0, 12]);
+  });
+
+  it("returns distinct descending years from getAvailableThreadYears", async () => {
+    mockDb.select.mockResolvedValueOnce([{ year: 2026 }, { year: 2025 }]);
+    const years = await getAvailableThreadYears("acc-1");
+    expect(years).toEqual([2026, 2025]);
+  });
+
+  it("aggregates navCounts, labelCounts, and categoryCounts in getSidebarFolderCounts", async () => {
+    mockDb.select
+      .mockResolvedValueOnce([
+        { label_id: "INBOX", count: 42 },
+        { label_id: "SENT", count: 15 },
+        { label_id: "DRAFT", count: 3 },
+        { label_id: "TRASH", count: 7 },
+        { label_id: "folder-UPS", count: 9 },
+      ])
+      .mockResolvedValueOnce([{ count: 60 }])
+      .mockResolvedValueOnce([
+        { category: "Primary", count: 30 },
+        { category: "Updates", count: 12 },
+      ]);
+
+    const { getSidebarFolderCounts } = await import("./threads");
+    const counts = await getSidebarFolderCounts("acc-1");
+
+    expect(counts).toEqual({
+      navCounts: {
+        all: 60,
+        inbox: 42,
+        sent: 15,
+        drafts: 3,
+        trash: 7,
+      },
+      labelCounts: {
+        "folder-UPS": 9,
+      },
+      categoryCounts: {
+        Primary: 30,
+        Updates: 12,
+      },
+    });
+    for (const call of mockDb.select.mock.calls) {
+      expect(call[0]).toContain("EXISTS (SELECT 1 FROM messages m_has");
+    }
+  });
+
+  it("filters out empty threads with zero messages in getThreadsForAccount", async () => {
+    mockDb.select.mockResolvedValueOnce([]);
+    await getThreadsForAccount("acc-1", "INBOX", 25, 0);
+    expect(mockDb.select.mock.calls[0]![0]).toContain("EXISTS (SELECT 1 FROM messages m_has");
+
+    mockDb.select.mockResolvedValueOnce([]);
+    await getThreadsForAccount("acc-1", undefined, 25, 0);
+    expect(mockDb.select.mock.calls[1]![0]).toContain("EXISTS (SELECT 1 FROM messages m_has");
+  });
+
+  it("matches message dates as well as last_message_at for custom labels/folders", async () => {
+    mockDb.select.mockResolvedValueOnce([]);
+    await getThreadsForAccount("acc-1", "Label_Work", 50, 0, { year: 2025, month: 3 });
+
+    const [sql, params] = mockDb.select.mock.calls[0]!;
+    expect(sql).toContain("t.last_message_at >= $5 AND t.last_message_at < $6");
+    expect(sql).toContain("EXISTS (SELECT 1 FROM messages m_df");
+    expect(params).toEqual([
+      "acc-1",
+      "Label_Work",
+      50,
+      0,
+      new Date(2025, 2, 1).getTime(),
+      new Date(2025, 3, 1).getTime(),
+    ]);
   });
 });

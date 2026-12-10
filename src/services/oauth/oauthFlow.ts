@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type { OAuthProviderConfig } from "./providers";
 
-const OAUTH_CALLBACK_PORT = 17248;
+export const OAUTH_CALLBACK_PORT = 17248;
 
 interface OAuthServerResult {
   code: string;
@@ -22,6 +22,13 @@ export interface ProviderUserInfo {
   email: string;
   name: string;
   picture?: string;
+}
+
+export interface OAuthFlowOptions {
+  /** Pre-fill the email/username on the provider login screen */
+  loginHint?: string;
+  /** Transport mode: "webview" (Thunderbird-style in-app window) or "loopback" (system browser + 127.0.0.1 server) */
+  mode?: "webview" | "loopback";
 }
 
 function generateCodeVerifier(): string {
@@ -50,16 +57,18 @@ function base64UrlEncode(bytes: Uint8Array): string {
 
 /**
  * Start the OAuth2 + PKCE flow for a non-Gmail provider.
- * 1. Start localhost callback server (Rust)
- * 2. Open browser to provider consent screen
- * 3. Capture redirect with auth code
- * 4. Exchange code for tokens
- * 5. Fetch user profile info
+ *
+ * Supports two transport modes:
+ * - `"webview"` (Thunderbird-style): opens an in-app WebView window and intercepts
+ *   the redirect to `provider.webviewRedirectUri` (e.g. `https://localhost`).
+ * - `"loopback"`: starts the local HTTP callback server on `127.0.0.1:17248` and
+ *   opens the system browser.
  */
 export async function startProviderOAuthFlow(
   provider: OAuthProviderConfig,
   clientId: string,
   clientSecret?: string,
+  options?: OAuthFlowOptions,
 ): Promise<{ tokens: TokenResponse; userInfo: ProviderUserInfo }> {
   const codeVerifier = generateCodeVerifier();
   const codeChallenge = await generateCodeChallenge(codeVerifier);
@@ -68,7 +77,16 @@ export async function startProviderOAuthFlow(
   crypto.getRandomValues(stateArray);
   const oauthState = base64UrlEncode(stateArray);
 
-  const redirectUri = `http://localhost:${OAUTH_CALLBACK_PORT}`;
+  const useWebview =
+    options?.mode === "webview" ||
+    (options?.mode !== "loopback" &&
+      Boolean(provider.webviewRedirectUri) &&
+      clientId === provider.defaultClientId);
+
+  const redirectUri =
+    useWebview && provider.webviewRedirectUri
+      ? provider.webviewRedirectUri
+      : `http://127.0.0.1:${OAUTH_CALLBACK_PORT}`;
 
   const params: Record<string, string> = {
     client_id: clientId,
@@ -85,21 +103,37 @@ export async function startProviderOAuthFlow(
 
   // Provider-specific auth params
   if (provider.id === "microsoft") {
-    params.prompt = "consent";
+    params.prompt = "select_account";
     params.response_mode = "query";
+  } else if (provider.id === "google") {
+    params.access_type = "offline";
+    params.prompt = "consent";
+  }
+
+  if (options?.loginHint?.trim()) {
+    params.login_hint = options.loginHint.trim();
   }
 
   const authUrl = `${provider.authUrl}?${new URLSearchParams(params).toString()}`;
 
-  const serverPromise = invoke<OAuthServerResult>("start_oauth_server", {
-    port: OAUTH_CALLBACK_PORT,
-    state: oauthState,
-  });
+  let result: OAuthServerResult;
+  if (useWebview) {
+    result = await invoke<OAuthServerResult>("start_oauth_webview", {
+      authUrl,
+      redirectPrefix: redirectUri,
+      state: oauthState,
+    });
+  } else {
+    const serverPromise = invoke<OAuthServerResult>("start_oauth_server", {
+      port: OAUTH_CALLBACK_PORT,
+      state: oauthState,
+    });
 
-  await new Promise((r) => setTimeout(r, 100));
-  await openUrl(authUrl);
+    await new Promise((r) => setTimeout(r, 100));
+    await openUrl(authUrl);
 
-  const result = await serverPromise;
+    result = await serverPromise;
+  }
 
   if (result.state !== oauthState) {
     throw new Error("OAuth state mismatch — possible CSRF attack. Please try again.");
@@ -158,10 +192,16 @@ export async function refreshProviderToken(
   });
 }
 
-function parseIdToken(idToken: string): Record<string, unknown> {
+export function parseIdToken(idToken: string): Record<string, unknown> {
   const payload = idToken.split(".")[1];
   if (!payload) throw new Error("Invalid ID token format");
-  const decoded = atob(payload.replace(/-/g, "+").replace(/_/g, "/"));
+  let base64 = payload.replace(/-/g, "+").replace(/_/g, "/");
+  while (base64.length % 4 !== 0) {
+    base64 += "=";
+  }
+  const binary = atob(base64);
+  const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+  const decoded = new TextDecoder().decode(bytes);
   return JSON.parse(decoded);
 }
 
@@ -174,7 +214,11 @@ async function fetchUserInfo(
     if (tokens.id_token) {
       const claims = parseIdToken(tokens.id_token);
       return {
-        email: (claims.email as string) || (claims.preferred_username as string) || "",
+        email:
+          (claims.email as string) ||
+          (claims.preferred_username as string) ||
+          (claims.upn as string) ||
+          "",
         name: (claims.name as string) || "",
         picture: undefined,
       };

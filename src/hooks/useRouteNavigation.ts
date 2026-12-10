@@ -23,10 +23,20 @@ export function useActiveLabel(): string {
       return (match.params as { label: string }).label;
     }
     if (match.routeId === "/label/$labelId" || match.routeId === "/label/$labelId/thread/$threadId") {
-      return (match.params as { labelId: string }).labelId;
+      const raw = (match.params as { labelId: string }).labelId;
+      try {
+        return decodeURIComponent(raw);
+      } catch {
+        return raw;
+      }
     }
     if (match.routeId === "/smart-folder/$folderId" || match.routeId === "/smart-folder/$folderId/thread/$threadId") {
-      return `smart-folder:${(match.params as { folderId: string }).folderId}`;
+      const raw = (match.params as { folderId: string }).folderId;
+      try {
+        return `smart-folder:${decodeURIComponent(raw)}`;
+      } catch {
+        return `smart-folder:${raw}`;
+      }
     }
     if (match.routeId === "/settings/$tab" || match.routeId === "/settings") {
       return "settings";

@@ -383,17 +383,24 @@ export default function App() {
   // Listen for sync status updates
   const backfillDoneRef = useRef(false);
   useEffect(() => {
+    let lastLiveRefreshAt = 0;
     const unsub = onSyncStatus((accountId, status, progress, error) => {
       if (status === "syncing") {
         if (progress) {
           if (progress.phase === "messages") {
             setSyncStatus(
-              `Syncing: ${progress.current}/${progress.total} messages`,
+              `Syncing ${progress.current}/${progress.total}`,
             );
+            // Stream newly stored messages into the UI periodically during long syncs
+            const now = Date.now();
+            if (now - lastLiveRefreshAt >= 2500) {
+              lastLiveRefreshAt = now;
+              window.dispatchEvent(new Event("velo-sync-done"));
+            }
           } else if (progress.phase === "labels") {
             setSyncStatus("Syncing labels...");
           } else if (progress.phase === "threads") {
-            setSyncStatus(`Building threads... (${progress.current}/${progress.total})`);
+            setSyncStatus(`Threading ${progress.current}/${progress.total}`);
           }
         } else {
           setSyncStatus("Syncing...");
@@ -550,7 +557,7 @@ export default function App() {
         <div className="blob" />
         <div className="blob" />
       </div>
-      <TitleBar />
+      <TitleBar syncStatus={syncStatus} onDismissSyncStatus={() => setSyncStatus(null)} />
       <div className="flex flex-1 min-w-0 overflow-hidden">
         <DndProvider>
           <ErrorBoundary name="Sidebar">
@@ -562,17 +569,6 @@ export default function App() {
           <Outlet />
         </DndProvider>
       </div>
-
-      {/* Sync status bar */}
-      {syncStatus && (
-        <div
-          className={`fixed bottom-0 left-0 right-0 glass-panel text-white text-xs px-4 py-1.5 text-center z-40 animate-[slideUp_200ms_ease-out,fadeIn_200ms_ease-out] ${
-            syncStatus.startsWith("Sync failed") ? "bg-danger/90" : "bg-accent/90"
-          }`}
-        >
-          {syncStatus}
-        </div>
-      )}
 
       {showAddAccount && (
         <AddAccount

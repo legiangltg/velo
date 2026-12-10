@@ -154,6 +154,12 @@ export class GmailClient {
     return this.request("/labels");
   }
 
+  async getLabel(
+    labelId: string,
+  ): Promise<GmailLabel & { messagesTotal?: number; threadsTotal?: number }> {
+    return this.request(`/labels/${encodeURIComponent(labelId)}`);
+  }
+
   async listThreads(params: {
     labelIds?: string[];
     maxResults?: number;

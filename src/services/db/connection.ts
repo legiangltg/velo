@@ -1,12 +1,23 @@
 import Database from "@tauri-apps/plugin-sql";
+import { getPortableConfig } from "@/utils/portable";
 
 let db: Database | null = null;
+let dbPromise: Promise<Database> | null = null;
 
 export async function getDb(): Promise<Database> {
-  if (!db) {
-    db = await Database.load("sqlite:velo.db");
+  if (db) return db;
+  if (!dbPromise) {
+    dbPromise = (async () => {
+      const config = await getPortableConfig();
+      const loaded = await Database.load(config.db_url);
+      // Enable WAL journal mode so concurrent UI reads never block background sync writes.
+      await loaded.execute("PRAGMA journal_mode = WAL", []).catch(() => {});
+      await loaded.execute("PRAGMA synchronous = NORMAL", []).catch(() => {});
+      db = loaded;
+      return loaded;
+    })();
   }
-  return db;
+  return dbPromise;
 }
 
 /**
@@ -38,16 +49,18 @@ export function buildDynamicUpdate(
 }
 
 /**
- * Simple async mutex to prevent concurrent SQLite transactions.
- * SQLite only supports one writer at a time; overlapping BEGIN/COMMIT/ROLLBACK
- * on the same connection causes "cannot start a transaction within a transaction"
- * or "database is locked" errors.
+ * Simple async mutex to serialize multi-step SQLite write blocks.
+ *
+ * NOTE: tauri-plugin-sql executes each query on a multi-connection `sqlx::Pool<Sqlite>`
+ * without pinning a connection across JS IPC calls. Issuing `BEGIN TRANSACTION` / `COMMIT`
+ * across separate `execute()` calls can hit different pool connections and self-deadlock
+ * with `SQLITE_BUSY` ("database is locked"), so we serialize logical write blocks via
+ * `txQueue` and rely on SQLite WAL mode + auto-commit statements instead.
  */
 let txQueue: Promise<void> = Promise.resolve();
 
 export async function withTransaction(fn: (db: Database) => Promise<void>): Promise<void> {
-  // Queue this transaction behind any currently-running one.
-  // This serialises all transactions without blocking non-transactional reads.
+  // Queue this write block behind any currently-running one.
   const prev = txQueue;
   let resolve!: () => void;
   txQueue = new Promise<void>((r) => {
@@ -55,29 +68,16 @@ export async function withTransaction(fn: (db: Database) => Promise<void>): Prom
   });
 
   try {
-    await prev; // wait for previous transaction to finish
+    await prev; // wait for previous block to finish
   } catch {
-    // previous transaction errored — that's fine, we can still proceed
+    // previous block errored — that's fine, we can still proceed
   }
 
   const database = await getDb();
   try {
-    await database.execute("BEGIN TRANSACTION", []);
-    try {
-      await fn(database);
-      await database.execute("COMMIT", []);
-    } catch (err) {
-      // SQLite may auto-rollback on certain errors — guard against
-      // "cannot rollback - no transaction is active"
-      try {
-        await database.execute("ROLLBACK", []);
-      } catch {
-        // ROLLBACK failed (already rolled back) — safe to ignore
-      }
-      throw err;
-    }
+    await fn(database);
   } finally {
-    resolve(); // always unblock the next queued transaction
+    resolve(); // always unblock the next queued block
   }
 }
 

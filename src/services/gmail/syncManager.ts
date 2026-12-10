@@ -1,10 +1,10 @@
 import { getGmailClient } from "./tokenManager";
-import { initialSync, deltaSync, type SyncProgress } from "./sync";
+import { initialSync, deltaSync, syncPeriod as gmailSyncPeriod, syncMissingForLabel, type SyncProgress } from "./sync";
 import { getAccount, clearAccountHistoryId } from "../db/accounts";
 import { getSetting } from "../db/settings";
 import { getThreadCountForAccount, deleteAllThreadsForAccount } from "../db/threads";
 import { deleteAllMessagesForAccount } from "../db/messages";
-import { imapInitialSync, imapDeltaSync } from "../imap/imapSync";
+import { imapInitialSync, imapDeltaSync, imapSyncPeriod, imapSyncFolderMissing } from "../imap/imapSync";
 import { clearAllFolderSyncStates } from "../db/folderSyncState";
 import { ensureFreshToken } from "../oauth/oauthTokenManager";
 import { hasCalendarSupport, getCalendarProvider } from "../calendar/providerFactory";
@@ -12,6 +12,13 @@ import { getVisibleCalendars, upsertCalendar, updateCalendarSyncToken } from "..
 import { upsertCalendarEvent, deleteEventByRemoteId } from "../db/calendarEvents";
 
 const SYNC_INTERVAL_MS = 60_000; // 60 seconds — delta syncs are lightweight (single API call when idle)
+
+function parseSyncPeriodDays(raw: string | null): number {
+  if (raw === null) return 365;
+  const parsed = parseInt(raw, 10);
+  // 0 represents "All time"; negative or invalid values fall back to 365 days
+  return Number.isNaN(parsed) || parsed < 0 ? 365 : parsed;
+}
 
 /** Map IMAP sync phases to the SyncProgress phases the UI understands. */
 function mapImapPhase(phase: string): "labels" | "threads" | "messages" | "done" {
@@ -54,7 +61,7 @@ async function syncGmailAccount(accountId: string): Promise<void> {
   }
 
   const syncPeriodStr = await getSetting("sync_period_days");
-  const syncDays = parseInt(syncPeriodStr ?? "365", 10) || 365;
+  const syncDays = parseSyncPeriodDays(syncPeriodStr);
 
   if (account.history_id) {
     // Delta sync
@@ -95,7 +102,7 @@ async function syncImapAccount(accountId: string): Promise<void> {
   }
 
   const syncPeriodStr = await getSetting("sync_period_days");
-  const syncDays = parseInt(syncPeriodStr ?? "365", 10) || 365;
+  const syncDays = parseSyncPeriodDays(syncPeriodStr);
 
   if (account.history_id) {
     // Delta sync — IMAP uses folder-level UID tracking
@@ -316,6 +323,154 @@ export function stopBackgroundSync(): void {
   }
 }
 
+export interface SyncPeriodRange {
+  startDate: Date;
+  endExclusiveDate: Date;
+  label: string;
+}
+
+/**
+ * Convert UI year/month filters into an exact `[startDate, endExclusiveDate)` range.
+ * Returns `null` if neither year nor month is selected.
+ */
+export function resolveSyncPeriodRange(
+  yearFilter: number | null,
+  monthFilter: number | null,
+  now = new Date(),
+): SyncPeriodRange | null {
+  if (yearFilter === null && monthFilter === null) return null;
+
+  const year = yearFilter ?? now.getFullYear();
+  if (monthFilter !== null) {
+    const startDate = new Date(year, monthFilter - 1, 1, 0, 0, 0, 0);
+    const endExclusiveDate = new Date(year, monthFilter, 1, 0, 0, 0, 0);
+    return {
+      startDate,
+      endExclusiveDate,
+      label: `${year}-${String(monthFilter).padStart(2, "0")}`,
+    };
+  }
+
+  return {
+    startDate: new Date(year, 0, 1, 0, 0, 0, 0),
+    endExclusiveDate: new Date(year + 1, 0, 1, 0, 0, 0, 0),
+    label: String(year),
+  };
+}
+
+async function runSerializedAccountTask(
+  accountId: string,
+  label: string,
+  task: (account: NonNullable<Awaited<ReturnType<typeof getAccount>>>) => Promise<void>,
+): Promise<void> {
+  while (syncPromise) {
+    await syncPromise.catch(() => { });
+  }
+
+  const run = (async () => {
+    try {
+      const account = await getAccount(accountId);
+      if (!account) {
+        throw new Error("Account not found");
+      }
+
+      statusCallback?.(accountId, "syncing");
+
+      if (account.provider === "caldav") {
+        await syncCalendarForAccount(accountId);
+        statusCallback?.(accountId, "done");
+        return;
+      }
+
+      await task(account);
+      statusCallback?.(accountId, "done");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err ?? "Unknown error");
+      console.error(`[syncManager] ${label} failed for ${accountId}:`, message);
+      statusCallback?.(accountId, "error", undefined, message);
+    }
+  })();
+
+  syncPromise = run;
+  try {
+    await run;
+  } finally {
+    if (syncPromise === run) {
+      syncPromise = null;
+    }
+  }
+}
+
+/**
+ * Run a targeted period sync for a single account, serialized cleanly behind
+ * any in-flight background or manual sync.
+ */
+export async function syncAccountPeriod(
+  accountId: string,
+  range: SyncPeriodRange,
+): Promise<void> {
+  return runSerializedAccountTask(accountId, `Period sync (${range.label})`, async (account) => {
+    if (account.provider === "imap") {
+      if (account.auth_method === "oauth2") {
+        await ensureFreshToken(account);
+      }
+      await imapSyncPeriod(accountId, range.startDate, range.endExclusiveDate, (progress) => {
+        statusCallback?.(accountId, "syncing", {
+          phase: mapImapPhase(progress.phase),
+          current: progress.current,
+          total: progress.total,
+        });
+      });
+    } else {
+      const client = await getGmailClient(accountId);
+      await gmailSyncPeriod(
+        client,
+        accountId,
+        range.startDate,
+        range.endExclusiveDate,
+        account.history_id,
+        (progress) => {
+          statusCallback?.(accountId, "syncing", progress);
+        },
+      );
+    }
+  });
+}
+
+/**
+ * Sync only missing emails/threads for a specific folder (IMAP) or label (Gmail).
+ */
+export async function syncMissingForFolder(
+  accountId: string,
+  folderKey: string,
+): Promise<void> {
+  return runSerializedAccountTask(accountId, `Sync missing (${folderKey})`, async (account) => {
+    if (account.provider === "imap") {
+      if (account.auth_method === "oauth2") {
+        await ensureFreshToken(account);
+      }
+      await imapSyncFolderMissing(accountId, folderKey, (progress) => {
+        statusCallback?.(accountId, "syncing", {
+          phase: mapImapPhase(progress.phase),
+          current: progress.current,
+          total: progress.total,
+        });
+      });
+    } else {
+      const client = await getGmailClient(accountId);
+      await syncMissingForLabel(
+        client,
+        accountId,
+        folderKey === "ALL" ? undefined : folderKey,
+        account.history_id,
+        (progress) => {
+          statusCallback?.(accountId, "syncing", progress);
+        },
+      );
+    }
+  });
+}
+
 /**
  * Trigger an immediate sync for all provided accounts.
  * Waits for completion even if a background sync is in progress.
@@ -331,6 +486,7 @@ export async function triggerSync(accountIds: string[]): Promise<void> {
 export async function forceFullSync(accountIds: string[]): Promise<void> {
   for (const id of accountIds) {
     await clearAccountHistoryId(id);
+    await clearAllFolderSyncStates(id);
   }
   await runSync(accountIds);
 }

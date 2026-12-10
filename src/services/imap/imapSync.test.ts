@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 // vi.mock() calls are hoisted — must use inline factories, not external references
 vi.mock("./tauriCommands", () => ({
@@ -40,11 +40,18 @@ vi.mock("./folderMapper", () => ({
 vi.mock("../db/messages", () => ({
   upsertMessage: vi.fn(),
   updateMessageThreadIds: vi.fn(),
+  deleteMovedPlaceholdersByMessageId: vi.fn(),
+  pruneVanishedFolderMessages: vi.fn(() => 0),
+  getSyncedImapUidsForFolder: vi.fn(() => []),
 }));
 vi.mock("../db/threads", () => ({
   upsertThread: vi.fn(),
   setThreadLabels: vi.fn(),
+  getThreadLabelIds: vi.fn(() => []),
+  recomputeThreadStats: vi.fn(() => null),
   deleteThread: vi.fn(),
+  deleteThreadIfEmpty: vi.fn(),
+  deleteEmptyThreadsForAccount: vi.fn(),
 }));
 vi.mock("../db/attachments", () => ({
   upsertAttachment: vi.fn(),
@@ -63,27 +70,51 @@ vi.mock("../db/folderSyncState", () => ({
 vi.mock("../db/pendingOperations", () => ({
   getPendingOpsForResource: vi.fn(() => []),
 }));
+vi.mock("../oauth/oauthTokenManager", () => ({
+  ensureFreshToken: vi.fn(),
+}));
 
-import { imapMessageToParsedMessage, imapInitialSync, formatImapDate, computeSinceDate, isConnectionError } from "./imapSync";
+import { imapMessageToParsedMessage, imapInitialSync, imapDeltaSync, imapSyncPeriod, imapSyncFolderMissing, formatImapDate, computeSinceDate, isConnectionError } from "./imapSync";
 import {
   createMockImapMessage,
   createMockImapAccount,
   createMockImapFolder,
   createMockImapFolderStatus,
   createMockImapFetchResult,
-} from "@/test/mocks";
-import { imapListFolders, imapSearchFolder, imapFetchMessages } from "./tauriCommands";
+} from "../../test/mocks";
+import {
+  imapListFolders,
+  imapGetFolderStatus,
+  imapFetchNewUids,
+  imapSearchFolder,
+  imapFetchMessages,
+  imapDeltaCheck,
+} from "./tauriCommands";
+import { buildImapConfig } from "./imapConfigBuilder";
+import { ensureFreshToken } from "../oauth/oauthTokenManager";
+import { getAllFolderSyncStates, upsertFolderSyncState } from "../db/folderSyncState";
 import { getAccount } from "../db/accounts";
 import { withTransaction } from "../db/connection";
-import { upsertMessage, updateMessageThreadIds } from "../db/messages";
-import { upsertThread, deleteThread } from "../db/threads";
+import {
+  upsertMessage,
+  updateMessageThreadIds,
+  pruneVanishedFolderMessages,
+  getSyncedImapUidsForFolder,
+} from "../db/messages";
+import {
+  upsertThread,
+  setThreadLabels,
+  getThreadLabelIds,
+  recomputeThreadStats,
+  deleteThreadIfEmpty,
+  deleteEmptyThreadsForAccount,
+} from "../db/threads";
 import { upsertAttachment } from "../db/attachments";
-import { getPendingOpsForResource } from "../db/pendingOperations";
 
 describe("imapMessageToParsedMessage", () => {
   it("converts basic IMAP message to ParsedMessage format", () => {
     const msg = createMockImapMessage();
-    const { parsed, threadable } = imapMessageToParsedMessage(msg, "acc-1", "INBOX");
+    const { parsed } = imapMessageToParsedMessage(msg, "acc-1", "INBOX");
 
     expect(parsed.id).toBe("imap-acc-1-INBOX-42");
     expect(parsed.fromAddress).toBe("sender@example.com");
@@ -471,7 +502,6 @@ describe("imapInitialSync", () => {
   });
 
   it("continues to next chunk on fetch error", async () => {
-    const msg1 = createMockImapMessage({ uid: 1, message_id: "<m1@test>", date: Math.floor(Date.now() / 1000) });
     const msg2 = createMockImapMessage({ uid: 201, message_id: "<m2@test>", date: Math.floor(Date.now() / 1000) });
 
     const mockFolder = createMockImapFolder({ path: "INBOX", raw_path: "INBOX", exists: 2 });
@@ -702,7 +732,8 @@ describe("imapInitialSync — placeholder cleanup", () => {
   const mockImapListFolders = vi.mocked(imapListFolders);
   const mockImapSearchFolder = vi.mocked(imapSearchFolder);
   const mockImapFetchMessages = vi.mocked(imapFetchMessages);
-  const mockDeleteThread = vi.mocked(deleteThread);
+  const mockDeleteThreadIfEmpty = vi.mocked(deleteThreadIfEmpty);
+  const mockDeleteEmptyThreadsForAccount = vi.mocked(deleteEmptyThreadsForAccount);
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -742,7 +773,619 @@ describe("imapInitialSync — placeholder cleanup", () => {
     await imapInitialSync("acc-1");
 
     // Threading should merge the two messages into one thread,
-    // so at least one placeholder thread (the one not chosen as thread ID) should be deleted
-    expect(mockDeleteThread).toHaveBeenCalled();
+    // so placeholder cleanup should safely remove only empty placeholders
+    // and ensure no orphan empty threads remain
+    expect(mockDeleteThreadIfEmpty).toHaveBeenCalled();
+    expect(mockDeleteEmptyThreadsForAccount).toHaveBeenCalledWith("acc-1");
+  });
+});
+
+describe("imapSync — OAuth2 XOAUTH2 token passing", () => {
+  it("passes fresh access token to buildImapConfig during imapInitialSync", async () => {
+    const oauthAccount = createMockImapAccount({
+      id: "acc-ms",
+      auth_method: "oauth2",
+      oauth_provider: "microsoft",
+      imap_password: null,
+      access_token: "stale",
+      refresh_token: "ref",
+    });
+    vi.mocked(getAccount).mockResolvedValue(oauthAccount);
+    vi.mocked(ensureFreshToken).mockResolvedValue("fresh-xoauth2-token");
+    vi.mocked(imapListFolders).mockResolvedValue([]);
+
+    await imapInitialSync("acc-ms");
+
+    expect(ensureFreshToken).toHaveBeenCalledWith(oauthAccount);
+    expect(buildImapConfig).toHaveBeenCalledWith(oauthAccount, "fresh-xoauth2-token");
+  });
+
+  it("passes fresh access token to buildImapConfig during imapDeltaSync", async () => {
+    const oauthAccount = createMockImapAccount({
+      id: "acc-ms",
+      auth_method: "oauth2",
+      oauth_provider: "microsoft",
+      imap_password: null,
+      access_token: "stale",
+      refresh_token: "ref",
+    });
+    vi.mocked(getAccount).mockResolvedValue(oauthAccount);
+    vi.mocked(ensureFreshToken).mockResolvedValue("fresh-delta-token");
+    vi.mocked(getAllFolderSyncStates).mockResolvedValue([]);
+    vi.mocked(imapListFolders).mockResolvedValue([]);
+
+    await imapDeltaSync("acc-ms");
+
+    expect(ensureFreshToken).toHaveBeenCalledWith(oauthAccount);
+    expect(buildImapConfig).toHaveBeenCalledWith(oauthAccount, "fresh-delta-token");
+  });
+});
+
+describe("imapInitialSync — folder priority, newest-first UIDs, and streaming labels", () => {
+  const mockGetAccount = vi.mocked(getAccount);
+  const mockImapListFolders = vi.mocked(imapListFolders);
+  const mockImapSearchFolder = vi.mocked(imapSearchFolder);
+  const mockImapFetchMessages = vi.mocked(imapFetchMessages);
+  const mockSetThreadLabels = vi.mocked(setThreadLabels);
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockGetAccount.mockResolvedValue(createMockImapAccount({ id: "acc-prio" }));
+  });
+
+  it("syncs INBOX before SENT and custom folders, fetches newest UIDs first, and streams setThreadLabels", async () => {
+    const customFolder = createMockImapFolder({
+      name: "AlphaCustom",
+      path: "AlphaCustom",
+      raw_path: "AlphaCustom",
+      special_use: null,
+      exists: 1,
+    });
+    const sentFolder = createMockImapFolder({
+      name: "Sent Items",
+      path: "SENT",
+      raw_path: "SENT",
+      special_use: "\\Sent",
+      exists: 1,
+    });
+    const inboxFolder = createMockImapFolder({
+      name: "Inbox",
+      path: "INBOX",
+      raw_path: "INBOX",
+      special_use: "\\Inbox",
+      exists: 60,
+    });
+
+    mockImapListFolders.mockResolvedValue([customFolder, sentFolder, inboxFolder]);
+
+    const searchedFolders: string[] = [];
+    const uids1To60 = Array.from({ length: 60 }, (_, idx) => idx + 1);
+    mockImapSearchFolder.mockImplementation(async (_cfg, folderPath) => {
+      searchedFolders.push(folderPath);
+      if (folderPath === "INBOX") {
+        return { uids: uids1To60, folder_status: createMockImapFolderStatus({ exists: 60 }) };
+      }
+      return { uids: [100], folder_status: createMockImapFolderStatus({ exists: 1 }) };
+    });
+
+    const fetchedBatches: Array<{ folder: string; uids: number[] }> = [];
+    mockImapFetchMessages.mockImplementation(async (_cfg, folderPath, uids) => {
+      fetchedBatches.push({ folder: folderPath, uids });
+      return createMockImapFetchResult(
+        uids.map((uid) =>
+          createMockImapMessage({
+            uid,
+            folder: folderPath,
+            message_id: `<${folderPath}-${uid}@test>`,
+            subject: `Subj ${folderPath} ${uid}`,
+            date: Math.floor(Date.now() / 1000) + uid,
+          }),
+        ),
+      );
+    });
+
+    await imapInitialSync("acc-prio");
+
+    expect(searchedFolders).toEqual(["INBOX", "SENT", "AlphaCustom"]);
+    expect(fetchedBatches[0]?.folder).toBe("INBOX");
+    expect(fetchedBatches[0]?.uids).toHaveLength(50);
+    expect(fetchedBatches[0]?.uids[0]).toBe(60);
+    expect(fetchedBatches[0]?.uids[49]).toBe(11);
+    expect(fetchedBatches[1]?.folder).toBe("INBOX");
+    expect(fetchedBatches[1]?.uids).toHaveLength(10);
+    expect(fetchedBatches[1]?.uids[0]).toBe(10);
+    expect(fetchedBatches[1]?.uids[9]).toBe(1);
+    expect(mockSetThreadLabels).toHaveBeenCalledWith("acc-prio", "imap-acc-prio-INBOX-60", ["INBOX", "UNREAD"]);
+    expect(mockSetThreadLabels).toHaveBeenCalledWith("acc-prio", "imap-acc-prio-SENT-100", ["SENT", "UNREAD"]);
+  });
+});
+
+describe("imapSync — TRASH and SPAM thread isolation", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(getAccount).mockResolvedValue(createMockImapAccount({ id: "acc-iso" }));
+  });
+
+  it("isolates TRASH and SPAM items from active INBOX/SENT threads during imapInitialSync", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const inboxFolder = createMockImapFolder({ name: "Inbox", path: "INBOX", raw_path: "INBOX", special_use: "\\Inbox", exists: 1 });
+    const sentFolder = createMockImapFolder({ name: "Sent", path: "SENT", raw_path: "SENT", special_use: "\\Sent", exists: 1 });
+    const trashFolder = createMockImapFolder({ name: "Trash", path: "TRASH", raw_path: "TRASH", special_use: "\\Trash", exists: 2 });
+    const spamFolder = createMockImapFolder({ name: "Spam", path: "SPAM", raw_path: "SPAM", special_use: "\\Junk", exists: 1 });
+
+    vi.mocked(imapListFolders).mockResolvedValue([inboxFolder, sentFolder, trashFolder, spamFolder]);
+    vi.mocked(imapSearchFolder).mockImplementation(async (_cfg, folderPath) => ({
+      uids: folderPath === "TRASH" ? [1, 2] : [1],
+      folder_status: createMockImapFolderStatus({ exists: folderPath === "TRASH" ? 2 : 1 }),
+    }));
+
+    vi.mocked(imapFetchMessages).mockImplementation(async (_cfg, folderPath) => {
+      if (folderPath === "INBOX") {
+        return createMockImapFetchResult([
+          createMockImapMessage({
+            uid: 1,
+            folder: "INBOX",
+            message_id: "root@example.com",
+            subject: "Active Topic",
+            date: nowSec - 300,
+          }),
+        ]);
+      }
+      if (folderPath === "SENT") {
+        return createMockImapFetchResult([
+          createMockImapMessage({
+            uid: 1,
+            folder: "SENT",
+            message_id: "reply@example.com",
+            in_reply_to: "<root@example.com>",
+            subject: "Re: Active Topic",
+            date: nowSec - 200,
+          }),
+        ]);
+      }
+      if (folderPath === "TRASH") {
+        return createMockImapFetchResult([
+          // Deleted item sharing conversation with INBOX/SENT
+          createMockImapMessage({
+            uid: 1,
+            folder: "TRASH",
+            message_id: "old-invite@example.com",
+            in_reply_to: "<root@example.com>",
+            subject: "Updated invitation: Active Topic",
+            date: nowSec - 250,
+          }),
+          // Duplicate copy of same RFC Message-ID also sitting in TRASH
+          createMockImapMessage({
+            uid: 2,
+            folder: "TRASH",
+            message_id: "root@example.com",
+            subject: "Active Topic",
+            date: nowSec - 300,
+          }),
+        ]);
+      }
+      return createMockImapFetchResult([
+        createMockImapMessage({
+          uid: 1,
+          folder: "SPAM",
+          message_id: "bounce@example.com",
+          in_reply_to: "<reply@example.com>",
+          subject: "Undeliverable: Active Topic",
+          date: nowSec - 100,
+        }),
+      ]);
+    });
+
+    await imapInitialSync("acc-iso");
+
+    const threadCalls = vi
+      .mocked(upsertThread)
+      .mock.calls.map((c) => c[0])
+      .filter((t) => t.id.startsWith("imap-thread-"));
+    const labelCalls = vi.mocked(setThreadLabels).mock.calls;
+
+    // Active thread contains only INBOX + SENT (2 msgs), NOT TRASH or SPAM
+    const activeThread = threadCalls.find((t) => !t.id.endsWith(":trash") && !t.id.endsWith(":spam"));
+    expect(activeThread).toBeDefined();
+    expect(activeThread!.messageCount).toBe(2);
+
+    const activeLabels = labelCalls.find(([, tid]) => tid === activeThread!.id)?.[2] ?? [];
+    expect(activeLabels).toContain("INBOX");
+    expect(activeLabels).toContain("SENT");
+    expect(activeLabels).not.toContain("TRASH");
+    expect(activeLabels).not.toContain("SPAM");
+
+    // Separate :trash and :spam threads receive only their own folder labels
+    const trashThread = threadCalls.find((t) => t.id.endsWith(":trash"));
+    expect(trashThread).toBeDefined();
+    expect(trashThread!.messageCount).toBe(2);
+    const trashLabels = labelCalls.find(([, tid]) => tid === trashThread!.id)?.[2] ?? [];
+    expect(trashLabels).toContain("TRASH");
+    expect(trashLabels).not.toContain("INBOX");
+
+    const spamThread = threadCalls.find((t) => t.id.endsWith(":spam"));
+    expect(spamThread).toBeDefined();
+    expect(spamThread!.messageCount).toBe(1);
+    const spamLabels = labelCalls.find(([, tid]) => tid === spamThread!.id)?.[2] ?? [];
+    expect(spamLabels).toContain("SPAM");
+    expect(spamLabels).not.toContain("SENT");
+  });
+
+  it("assigns :trash/:spam thread IDs in imapDeltaSync without overwriting active thread", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const trashFolder = createMockImapFolder({ name: "Trash", path: "TRASH", raw_path: "TRASH", special_use: "\\Trash", exists: 1 });
+    vi.mocked(imapListFolders).mockResolvedValue([trashFolder]);
+    vi.mocked(getAllFolderSyncStates).mockResolvedValue([
+      {
+        account_id: "acc-iso",
+        folder_path: "TRASH",
+        uidvalidity: 10,
+        last_uid: 50,
+        modseq: null,
+        last_sync_at: nowSec - 1000,
+      },
+    ]);
+    vi.mocked(imapDeltaCheck).mockResolvedValue([
+      { folder: "TRASH", uidvalidity: 10, new_uids: [51], uidvalidity_changed: false },
+    ]);
+    vi.mocked(imapFetchMessages).mockResolvedValue(
+      createMockImapFetchResult([
+        createMockImapMessage({
+          uid: 51,
+          folder: "TRASH",
+          message_id: "<deleted-reply@example.com>",
+          in_reply_to: "<existing-active-root@example.com>",
+          subject: "Re: Active Thread",
+          date: nowSec - 50,
+        }),
+      ]),
+    );
+
+    await imapDeltaSync("acc-iso");
+
+    const upsertedThread = vi.mocked(upsertThread).mock.calls[0]?.[0];
+    expect(upsertedThread?.id.endsWith(":trash")).toBe(true);
+    expect(vi.mocked(setThreadLabels)).toHaveBeenCalledWith(
+      "acc-iso",
+      upsertedThread!.id,
+      expect.arrayContaining(["TRASH"]),
+    );
+  });
+
+  it("isolates DRAFT items into :draft threads and preserves existing SENT/folder labels during imapDeltaSync", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const inboxFolder = createMockImapFolder({ name: "Inbox", path: "INBOX", raw_path: "INBOX", special_use: "\\Inbox", exists: 1 });
+    const draftFolder = createMockImapFolder({ name: "Drafts", path: "DRAFT", raw_path: "DRAFT", special_use: "\\Drafts", exists: 1 });
+    vi.mocked(imapListFolders).mockResolvedValue([inboxFolder, draftFolder]);
+    vi.mocked(getAllFolderSyncStates).mockResolvedValue([
+      {
+        account_id: "acc-iso",
+        folder_path: "INBOX",
+        uidvalidity: 10,
+        last_uid: 10,
+        modseq: null,
+        last_sync_at: nowSec - 1000,
+      },
+      {
+        account_id: "acc-iso",
+        folder_path: "DRAFT",
+        uidvalidity: 20,
+        last_uid: 5,
+        modseq: null,
+        last_sync_at: nowSec - 1000,
+      },
+    ]);
+    vi.mocked(imapDeltaCheck).mockResolvedValue([
+      { folder: "INBOX", uidvalidity: 10, new_uids: [11], uidvalidity_changed: false },
+      { folder: "DRAFT", uidvalidity: 20, new_uids: [6], uidvalidity_changed: false },
+    ]);
+    vi.mocked(imapFetchMessages).mockImplementation(async (_cfg, folderPath) => {
+      if (folderPath === "INBOX") {
+        return createMockImapFetchResult([
+          createMockImapMessage({
+            uid: 11,
+            folder: "INBOX",
+            message_id: "partner-reply@example.com",
+            in_reply_to: "<my-sent-root@example.com>",
+            subject: "Re: Proposal",
+            date: nowSec - 60,
+            is_read: false,
+          }),
+        ]);
+      }
+      return createMockImapFetchResult([
+        createMockImapMessage({
+          uid: 6,
+          folder: "DRAFT",
+          message_id: "my-draft@example.com",
+          in_reply_to: "<my-sent-root@example.com>",
+          subject: "Re: Proposal",
+          date: nowSec - 30,
+          is_read: true,
+          is_draft: true,
+        }),
+      ]);
+    });
+
+    vi.mocked(getThreadLabelIds).mockImplementation(async (_acc, tid) =>
+      tid.endsWith(":draft") ? [] : ["SENT", "folder-UPS"],
+    );
+    vi.mocked(recomputeThreadStats).mockImplementation(async (_acc, tid) =>
+      tid.endsWith(":draft")
+        ? { isRead: true, isStarred: false, messageCount: 1 }
+        : { isRead: false, isStarred: false, messageCount: 3 },
+    );
+
+    await imapDeltaSync("acc-iso");
+
+    const threadCalls = vi.mocked(upsertThread).mock.calls.map((c) => c[0]);
+    const activeThread = threadCalls.find((t) => !t.id.endsWith(":draft"));
+    const draftThread = threadCalls.find((t) => t.id.endsWith(":draft"));
+
+    expect(activeThread).toBeDefined();
+    expect(draftThread).toBeDefined();
+
+    // Active thread keeps existing SENT & folder-UPS labels alongside new INBOX & UNREAD
+    const activeLabels = vi.mocked(setThreadLabels).mock.calls.find(([, tid]) => tid === activeThread!.id)?.[2] ?? [];
+    expect(activeLabels).toContain("SENT");
+    expect(activeLabels).toContain("folder-UPS");
+    expect(activeLabels).toContain("INBOX");
+    expect(activeLabels).toContain("UNREAD");
+    expect(activeLabels).not.toContain("DRAFT");
+
+    // Draft thread stays isolated with only DRAFT
+    const draftLabels = vi.mocked(setThreadLabels).mock.calls.find(([, tid]) => tid === draftThread!.id)?.[2] ?? [];
+    expect(draftLabels).toContain("DRAFT");
+    expect(draftLabels).not.toContain("SENT");
+    expect(draftLabels).not.toContain("INBOX");
+  });
+
+  it("reconciles vanished UIDs on core special folders during imapDeltaSync", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const inboxFolder = createMockImapFolder({ name: "Inbox", path: "INBOX", raw_path: "INBOX", special_use: "\\Inbox", exists: 1 });
+    vi.mocked(imapListFolders).mockResolvedValue([inboxFolder]);
+    vi.mocked(getAllFolderSyncStates).mockResolvedValue([
+      {
+        account_id: "acc-iso",
+        folder_path: "INBOX",
+        uidvalidity: 10,
+        last_uid: 100,
+        modseq: null,
+        last_sync_at: nowSec - 1000,
+      },
+    ]);
+    vi.mocked(imapDeltaCheck).mockResolvedValue([
+      { folder: "INBOX", uidvalidity: 10, new_uids: [], uidvalidity_changed: false, exists: 1 },
+    ]);
+    vi.mocked(imapSearchFolder).mockResolvedValue({
+      uids: [99],
+      folder_status: createMockImapFolderStatus({ exists: 1 }),
+    });
+    vi.mocked(pruneVanishedFolderMessages).mockResolvedValueOnce(1);
+
+    await imapDeltaSync("acc-iso");
+
+    expect(pruneVanishedFolderMessages).toHaveBeenCalledWith(
+      "acc-iso",
+      "INBOX",
+      "INBOX",
+      [99],
+      100,
+      expect.any(Number),
+    );
+    expect(deleteEmptyThreadsForAccount).toHaveBeenCalledWith("acc-iso");
+  });
+
+  it("syncs all messages without date cutoff when daysBack is 0 (All time)", async () => {
+    const inboxFolder = createMockImapFolder({ name: "Inbox", path: "INBOX", raw_path: "INBOX", special_use: "\\Inbox", exists: 1 });
+    vi.mocked(imapListFolders).mockResolvedValue([inboxFolder]);
+    vi.mocked(imapSearchFolder).mockResolvedValue({
+      uids: [1],
+      folder_status: createMockImapFolderStatus({ exists: 1 }),
+    });
+    vi.mocked(imapFetchMessages).mockResolvedValue(
+      createMockImapFetchResult([
+        createMockImapMessage({
+          uid: 1,
+          folder: "INBOX",
+          message_id: "old-2015@example.com",
+          subject: "Old Archive Email",
+          // 2015-01-01 in unix seconds (much older than 365 days)
+          date: 1420070400,
+        }),
+      ]),
+    );
+
+    await imapInitialSync("acc-iso", 0);
+
+    expect(imapSearchFolder).toHaveBeenCalledWith(expect.anything(), "INBOX", null);
+    expect(upsertMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: "imap-acc-iso-INBOX-1",
+        subject: "Old Archive Email",
+      }),
+    );
+  });
+
+  it("skips UIDs already stored in SQLite when resuming an interrupted initial sync", async () => {
+    vi.mocked(getAllFolderSyncStates).mockResolvedValue([]);
+    vi.mocked(getSyncedImapUidsForFolder).mockResolvedValue([2, 3]);
+    const inboxFolder = createMockImapFolder({ name: "Inbox", path: "INBOX", raw_path: "INBOX", special_use: "\\Inbox", exists: 4 });
+    vi.mocked(imapListFolders).mockResolvedValue([inboxFolder]);
+    vi.mocked(imapSearchFolder).mockResolvedValue({
+      uids: [1, 2, 3, 4],
+      folder_status: createMockImapFolderStatus({ uidvalidity: 99, exists: 4 }),
+    });
+    vi.mocked(imapFetchMessages).mockResolvedValue(
+      createMockImapFetchResult([
+        createMockImapMessage({ uid: 4, folder: "INBOX", message_id: "m4@test", date: 1700000400 }),
+        createMockImapMessage({ uid: 1, folder: "INBOX", message_id: "m1@test", date: 1700000100 }),
+      ]),
+    );
+
+    const progressTotals: number[] = [];
+    await imapInitialSync("acc-iso", 0, (p) => {
+      if (p.phase === "messages") progressTotals.push(p.total);
+    });
+
+    // Only missing/new UIDs [4, 1] are fetched; [2, 3] are skipped
+    expect(imapFetchMessages).toHaveBeenCalledWith(expect.anything(), "INBOX", [4, 1]);
+    expect(progressTotals[0]).toBe(2);
+    expect(upsertFolderSyncState).toHaveBeenCalledWith(
+      expect.objectContaining({
+        account_id: "acc-iso",
+        folder_path: "INBOX",
+        uidvalidity: 99,
+        last_uid: 4,
+      }),
+    );
+  });
+
+  it("uses imapFetchNewUids for folders that already completed folder_sync_state during resumed initial sync", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const inboxFolder = createMockImapFolder({ name: "Inbox", path: "INBOX", raw_path: "INBOX", special_use: "\\Inbox", exists: 5000 });
+    vi.mocked(imapListFolders).mockResolvedValue([inboxFolder]);
+    vi.mocked(getAllFolderSyncStates).mockResolvedValue([
+      {
+        account_id: "acc-iso",
+        folder_path: "INBOX",
+        uidvalidity: 55,
+        last_uid: 5000,
+        modseq: null,
+        last_sync_at: nowSec - 120,
+      },
+    ]);
+    vi.mocked(imapGetFolderStatus).mockResolvedValue(
+      createMockImapFolderStatus({ uidvalidity: 55, exists: 5001, uidnext: 5002 }),
+    );
+    vi.mocked(imapFetchNewUids).mockResolvedValue([5001]);
+    vi.mocked(imapFetchMessages).mockResolvedValue(
+      createMockImapFetchResult([
+        createMockImapMessage({ uid: 5001, folder: "INBOX", message_id: "m5001@test", date: nowSec }),
+      ]),
+    );
+
+    await imapInitialSync("acc-iso", 0);
+
+    expect(imapSearchFolder).not.toHaveBeenCalled();
+    expect(imapFetchNewUids).toHaveBeenCalledWith(expect.anything(), "INBOX", 5000);
+    expect(imapFetchMessages).toHaveBeenCalledWith(expect.anything(), "INBOX", [5001]);
+    expect(upsertFolderSyncState).toHaveBeenCalledWith(
+      expect.objectContaining({
+        folder_path: "INBOX",
+        last_uid: 5001,
+      }),
+    );
+  });
+});
+
+describe("imapSyncPeriod", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(getAccount).mockResolvedValue(createMockImapAccount({ id: "acc-period" }) as never);
+    vi.mocked(getAllFolderSyncStates).mockResolvedValue([]);
+    vi.mocked(getSyncedImapUidsForFolder).mockResolvedValue([]);
+  });
+
+  it("prioritizes missing UIDs across folders before re-syncing existing UIDs and respects date bounds", async () => {
+    const startDate = new Date(2025, 2, 1, 0, 0, 0, 0); // 2025-03-01 local
+    const endExclusiveDate = new Date(2025, 3, 1, 0, 0, 0, 0); // 2025-04-01 local
+    const inPeriodSec = Math.floor(new Date(2025, 2, 15, 12, 0, 0).getTime() / 1000);
+    const outsidePeriodSec = Math.floor(new Date(2025, 1, 27, 12, 0, 0).getTime() / 1000);
+
+    const inboxFolder = createMockImapFolder({ name: "Inbox", path: "INBOX", raw_path: "INBOX", special_use: "\\Inbox", exists: 3 });
+    const sentFolder = createMockImapFolder({ name: "Sent", path: "Sent", raw_path: "Sent", special_use: "\\Sent", exists: 1 });
+    vi.mocked(imapListFolders).mockResolvedValue([inboxFolder, sentFolder]);
+
+    vi.mocked(imapSearchFolder)
+      .mockResolvedValueOnce({
+        uids: [10, 11, 12],
+        folder_status: createMockImapFolderStatus({ uidvalidity: 1, exists: 3 }),
+      })
+      .mockResolvedValueOnce({
+        uids: [20],
+        folder_status: createMockImapFolderStatus({ uidvalidity: 1, exists: 1 }),
+      });
+
+    // INBOX UID 10 already exists locally; UIDs 11, 12 and Sent UID 20 are missing
+    vi.mocked(getSyncedImapUidsForFolder)
+      .mockResolvedValueOnce([10])
+      .mockResolvedValueOnce([]);
+
+    vi.mocked(imapFetchMessages)
+      // Pass 1: INBOX missing [12, 11] (11 is outside date range -> excluded)
+      .mockResolvedValueOnce(
+        createMockImapFetchResult([
+          createMockImapMessage({ uid: 12, folder: "INBOX", message_id: "m12@test", date: inPeriodSec }),
+          createMockImapMessage({ uid: 11, folder: "INBOX", message_id: "m11@test", date: outsidePeriodSec }),
+        ]),
+      )
+      // Pass 1: Sent missing [20]
+      .mockResolvedValueOnce(
+        createMockImapFetchResult([
+          createMockImapMessage({ uid: 20, folder: "Sent", message_id: "m20@test", date: inPeriodSec }),
+        ]),
+      )
+      // Pass 2: INBOX existing [10]
+      .mockResolvedValueOnce(
+        createMockImapFetchResult([
+          createMockImapMessage({ uid: 10, folder: "INBOX", message_id: "m10@test", date: inPeriodSec, is_read: true }),
+        ]),
+      );
+
+    await imapSyncPeriod("acc-period", startDate, endExclusiveDate);
+
+    // Search uses both SINCE and BEFORE with 1-day margin
+    expect(imapSearchFolder).toHaveBeenCalledWith(
+      expect.anything(),
+      "INBOX",
+      expect.any(String),
+      expect.any(String),
+    );
+    expect(imapSearchFolder).toHaveBeenCalledWith(
+      expect.anything(),
+      "Sent",
+      expect.any(String),
+      expect.any(String),
+    );
+
+    // Order of imapFetchMessages calls: missing INBOX -> missing Sent -> existing INBOX
+    const fetchCalls = vi.mocked(imapFetchMessages).mock.calls.map((c) => [c[1], c[2]]);
+    expect(fetchCalls).toEqual([
+      ["INBOX", [12, 11]],
+      ["Sent", [20]],
+      ["INBOX", [10]],
+    ]);
+
+    // Missing & existing within range stored, out-of-range UID 11 excluded
+    expect(upsertMessage).toHaveBeenCalledWith(expect.objectContaining({ id: "imap-acc-period-INBOX-12" }));
+    expect(upsertMessage).toHaveBeenCalledWith(expect.objectContaining({ id: "imap-acc-period-Sent-20" }));
+    expect(upsertMessage).toHaveBeenCalledWith(expect.objectContaining({ id: "imap-acc-period-INBOX-10" }));
+    expect(upsertMessage).not.toHaveBeenCalledWith(expect.objectContaining({ id: "imap-acc-period-INBOX-11" }));
+
+    // Does not overwrite folder_sync_state backwards
+    expect(upsertFolderSyncState).not.toHaveBeenCalled();
+  });
+
+  it("imapSyncFolderMissing fetches only missing UIDs in the target folder", async () => {
+    const inboxFolder = createMockImapFolder({ name: "Inbox", path: "INBOX", raw_path: "INBOX", special_use: "\\Inbox", exists: 3 });
+    vi.mocked(imapListFolders).mockResolvedValue([inboxFolder]);
+    vi.mocked(imapSearchFolder).mockResolvedValue({
+      uids: [1, 2, 3],
+      folder_status: createMockImapFolderStatus({ uidvalidity: 77, exists: 3 }),
+    });
+    vi.mocked(getSyncedImapUidsForFolder).mockResolvedValue([2, 3]);
+    vi.mocked(imapFetchMessages).mockResolvedValue(
+      createMockImapFetchResult([
+        createMockImapMessage({ uid: 1, folder: "INBOX", message_id: "m1@test", date: 1700000000 }),
+      ]),
+    );
+
+    const res = await imapSyncFolderMissing("acc-period", "INBOX");
+
+    expect(imapSearchFolder).toHaveBeenCalledWith(expect.anything(), "INBOX", null);
+    expect(imapFetchMessages).toHaveBeenCalledWith(expect.anything(), "INBOX", [1]);
+    expect(res.fetched).toBe(1);
+    expect(upsertMessage).toHaveBeenCalledWith(expect.objectContaining({ id: "imap-acc-period-INBOX-1" }));
   });
 });

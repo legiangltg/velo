@@ -16,6 +16,34 @@ fn decode_base64url(input: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("Base64 decode error: {}", e))
 }
 
+/// Normalize all line breaks (`\r\n`, lone `\r`, bare `\n`) to RFC 5322 CRLF (`\r\n`).
+/// Strict SMTP servers (e.g. Microsoft Exchange / Office 365) reject bare LF characters.
+fn normalize_crlf(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + 64);
+    let mut i = 0;
+    while i < raw.len() {
+        match raw[i] {
+            b'\r' => {
+                out.extend_from_slice(b"\r\n");
+                if i + 1 < raw.len() && raw[i + 1] == b'\n' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            b'\n' => {
+                out.extend_from_slice(b"\r\n");
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 /// Build an async SMTP transport from the given config.
 fn build_transport(
     config: &SmtpConfig,
@@ -151,7 +179,7 @@ pub async fn send_raw_email(
     config: &SmtpConfig,
     raw_email_base64url: &str,
 ) -> Result<SmtpSendResult, String> {
-    let raw_bytes = decode_base64url(raw_email_base64url)?;
+    let raw_bytes = normalize_crlf(&decode_base64url(raw_email_base64url)?);
     let envelope = extract_envelope(&raw_bytes)?;
     let transport = build_transport(config)?;
 
@@ -232,5 +260,29 @@ mod tests {
         let raw = b"From: alice@example.com\r\nTo: bob@example.com\r\nBcc: secret@example.com\r\nSubject: Test\r\n\r\nBody";
         let envelope = extract_envelope(raw).unwrap();
         assert_eq!(envelope.to().len(), 2);
+    }
+
+    #[test]
+    fn test_build_transport_oauth2_starttls() {
+        let config = SmtpConfig {
+            host: "smtp.office365.com".to_string(),
+            port: 587,
+            security: "starttls".to_string(),
+            username: "user@contoso.com".to_string(),
+            password: "access-token-value".to_string(),
+            auth_method: "oauth2".to_string(),
+            accept_invalid_certs: false,
+        };
+        assert!(build_transport(&config).is_ok());
+    }
+
+    #[test]
+    fn test_normalize_crlf_eliminates_bare_lf_and_cr() {
+        let input = b"From: a@ex.com\nTo: b@ex.com\r\nSubject: Hi\r\n\r\nLine1\nLine2\rLine3\r\n";
+        let normalized = normalize_crlf(input);
+        assert_eq!(
+            normalized,
+            b"From: a@ex.com\r\nTo: b@ex.com\r\nSubject: Hi\r\n\r\nLine1\r\nLine2\r\nLine3\r\n"
+        );
     }
 }

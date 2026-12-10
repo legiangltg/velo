@@ -822,6 +822,196 @@ function splitStatements(sql: string): string[] {
   return statements;
 }
 
+async function repairScopedMessagesForAccount(
+  db: Awaited<ReturnType<typeof getDb>>,
+  accountId: string,
+  scopeLabel: "TRASH" | "SPAM" | "DRAFT",
+  suffix: ":trash" | ":spam" | ":draft",
+  folderPaths: string[],
+): Promise<void> {
+  if (folderPaths.length === 0) return;
+
+  const folderPlaceholders = folderPaths.map((_, i) => `$${i + 2}`).join(", ");
+  const candidateThreads = await db.select<{ thread_id: string }[]>(
+    `SELECT DISTINCT thread_id
+     FROM messages
+     WHERE account_id = $1
+       AND imap_folder IN (${folderPlaceholders})
+       AND thread_id NOT LIKE '%:trash'
+       AND thread_id NOT LIKE '%:spam'
+       AND thread_id NOT LIKE '%:draft'`,
+    [accountId, ...folderPaths],
+  );
+
+  const folderSet = new Set(folderPaths);
+
+  for (const { thread_id: oldThreadId } of candidateThreads) {
+    const msgs = await db.select<
+      {
+        id: string;
+        subject: string | null;
+        snippet: string | null;
+        date: number;
+        is_read: number;
+        is_starred: number;
+        imap_folder: string | null;
+      }[]
+    >(
+      `SELECT id, subject, snippet, date, is_read, is_starred, imap_folder
+       FROM messages
+       WHERE account_id = $1 AND thread_id = $2
+       ORDER BY date ASC`,
+      [accountId, oldThreadId],
+    );
+
+    if (msgs.length === 0) continue;
+
+    const scopedMsgs = msgs.filter((m) => m.imap_folder !== null && folderSet.has(m.imap_folder));
+    const remainingMsgs = msgs.filter((m) => m.imap_folder === null || !folderSet.has(m.imap_folder));
+    if (scopedMsgs.length === 0) continue;
+
+    const baseId = oldThreadId.replace(/:(trash|spam|draft)$/, "");
+    const scopedThreadId = `${baseId}${suffix}`;
+    const firstScoped = scopedMsgs[0]!;
+    const lastScoped = scopedMsgs[scopedMsgs.length - 1]!;
+    const scopedRead = scopedMsgs.every((m) => m.is_read === 1) ? 1 : 0;
+    const scopedStarred = scopedMsgs.some((m) => m.is_starred === 1) ? 1 : 0;
+
+    // 1. Ensure destination scoped thread exists BEFORE moving messages (FK constraint)
+    await db.execute(
+      `INSERT OR IGNORE INTO threads
+         (id, account_id, subject, snippet, last_message_at, message_count, is_read, is_starred, is_important, has_attachments)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, 0)`,
+      [
+        scopedThreadId,
+        accountId,
+        firstScoped.subject,
+        lastScoped.snippet,
+        lastScoped.date,
+        scopedMsgs.length,
+        scopedRead,
+        scopedStarred,
+      ],
+    );
+
+    // 2. Re-assign scoped messages to the scoped thread
+    const scopedMsgPlaceholders = scopedMsgs.map((_, i) => `$${i + 3}`).join(", ");
+    await db.execute(
+      `UPDATE messages
+       SET thread_id = $1
+       WHERE account_id = $2 AND id IN (${scopedMsgPlaceholders})`,
+      [scopedThreadId, accountId, ...scopedMsgs.map((m) => m.id)],
+    );
+
+    // 3. Recompute destination scoped thread aggregate stats (including previously moved msgs)
+    const destMsgs = await db.select<
+      { id: string; subject: string | null; snippet: string | null; date: number; is_read: number; is_starred: number }[]
+    >(
+      `SELECT id, subject, snippet, date, is_read, is_starred
+       FROM messages
+       WHERE account_id = $1 AND thread_id = $2
+       ORDER BY date ASC`,
+      [accountId, scopedThreadId],
+    );
+    if (destMsgs.length > 0) {
+      const destFirst = destMsgs[0]!;
+      const destLast = destMsgs[destMsgs.length - 1]!;
+      const destRead = destMsgs.every((m) => m.is_read === 1) ? 1 : 0;
+      const destStarred = destMsgs.some((m) => m.is_starred === 1) ? 1 : 0;
+
+      await db.execute(
+        `UPDATE threads
+         SET subject = $1, snippet = $2, last_message_at = $3, message_count = $4,
+             is_read = $5, is_starred = $6,
+             has_attachments = CASE WHEN EXISTS (
+               SELECT 1 FROM attachments a
+               INNER JOIN messages m ON m.account_id = a.account_id AND m.id = a.message_id
+               WHERE m.account_id = $7 AND m.thread_id = $8 AND a.is_inline = 0
+             ) THEN 1 ELSE 0 END
+         WHERE account_id = $7 AND id = $8`,
+        [
+          destFirst.subject,
+          destLast.snippet,
+          destLast.date,
+          destMsgs.length,
+          destRead,
+          destStarred,
+          accountId,
+          scopedThreadId,
+        ],
+      );
+
+      await db.execute(
+        "DELETE FROM thread_labels WHERE account_id = $1 AND thread_id = $2",
+        [accountId, scopedThreadId],
+      );
+      await db.execute(
+        "INSERT OR IGNORE INTO thread_labels (account_id, thread_id, label_id) VALUES ($1, $2, $3)",
+        [accountId, scopedThreadId, scopeLabel],
+      );
+      if (destRead === 0) {
+        await db.execute(
+          "INSERT OR IGNORE INTO thread_labels (account_id, thread_id, label_id) VALUES ($1, $2, 'UNREAD')",
+          [accountId, scopedThreadId],
+        );
+      }
+      if (destStarred === 1) {
+        await db.execute(
+          "INSERT OR IGNORE INTO thread_labels (account_id, thread_id, label_id) VALUES ($1, $2, 'STARRED')",
+          [accountId, scopedThreadId],
+        );
+      }
+    }
+
+    // 4. Clean up or recompute the original active thread
+    await db.execute(
+      "DELETE FROM thread_labels WHERE account_id = $1 AND thread_id = $2 AND label_id = $3",
+      [accountId, oldThreadId, scopeLabel],
+    );
+
+    if (remainingMsgs.length === 0) {
+      await db.execute(
+        "DELETE FROM threads WHERE account_id = $1 AND id = $2",
+        [accountId, oldThreadId],
+      );
+    } else {
+      const remFirst = remainingMsgs[0]!;
+      const remLast = remainingMsgs[remainingMsgs.length - 1]!;
+      const remRead = remainingMsgs.every((m) => m.is_read === 1) ? 1 : 0;
+      const remStarred = remainingMsgs.some((m) => m.is_starred === 1) ? 1 : 0;
+
+      await db.execute(
+        `UPDATE threads
+         SET subject = $1, snippet = $2, last_message_at = $3, message_count = $4,
+             is_read = $5, is_starred = $6,
+             has_attachments = CASE WHEN EXISTS (
+               SELECT 1 FROM attachments a
+               INNER JOIN messages m ON m.account_id = a.account_id AND m.id = a.message_id
+               WHERE m.account_id = $7 AND m.thread_id = $8 AND a.is_inline = 0
+             ) THEN 1 ELSE 0 END
+         WHERE account_id = $7 AND id = $8`,
+        [
+          remFirst.subject,
+          remLast.snippet,
+          remLast.date,
+          remainingMsgs.length,
+          remRead,
+          remStarred,
+          accountId,
+          oldThreadId,
+        ],
+      );
+
+      if (remRead === 1) {
+        await db.execute(
+          "DELETE FROM thread_labels WHERE account_id = $1 AND thread_id = $2 AND label_id = 'UNREAD'",
+          [accountId, oldThreadId],
+        );
+      }
+    }
+  }
+}
+
 export async function runMigrations(): Promise<void> {
   const db = await getDb();
 
@@ -864,33 +1054,26 @@ export async function runMigrations(): Promise<void> {
     // Split SQL into individual statements, respecting BEGIN...END blocks
     const statements = splitStatements(migration.sql);
 
-    // Use a transaction so migrations are all-or-nothing
-    await db.execute("BEGIN");
-    try {
-      for (const statement of statements) {
-        try {
-          await db.execute(statement);
-        } catch (err) {
-          // Tolerate "duplicate column" errors from ALTER TABLE ADD COLUMN
-          // in case a migration was partially applied previously
-          const msg = err instanceof Error ? err.message : String(err);
-          if (msg.includes("duplicate column")) {
-            console.warn(`Skipping duplicate column in v${migration.version}: ${msg}`);
-          } else {
-            throw err;
-          }
+    // Execute statements sequentially (no cross-IPC BEGIN/COMMIT across tauri-plugin-sql pool)
+    for (const statement of statements) {
+      try {
+        await db.execute(statement);
+      } catch (err) {
+        // Tolerate "duplicate column" errors from ALTER TABLE ADD COLUMN
+        // in case a migration was partially applied previously
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("duplicate column")) {
+          console.warn(`Skipping duplicate column in v${migration.version}: ${msg}`);
+        } else {
+          throw err;
         }
       }
-
-      await db.execute(
-        "INSERT OR IGNORE INTO _migrations (version, description) VALUES ($1, $2)",
-        [migration.version, migration.description],
-      );
-      await db.execute("COMMIT");
-    } catch (err) {
-      await db.execute("ROLLBACK").catch(() => {});
-      throw err;
     }
+
+    await db.execute(
+      "INSERT OR IGNORE INTO _migrations (version, description) VALUES ($1, $2)",
+      [migration.version, migration.description],
+    );
   }
 
   console.log("All migrations applied.");
@@ -921,4 +1104,177 @@ export async function runMigrations(): Promise<void> {
       "INSERT OR REPLACE INTO settings (key, value) VALUES ('imap_attachment_repair_v1', '1')",
     );
   }
+
+  // One-time repair: remove orphan IMAP threads (0 messages, rendered as "Unknown")
+  // and trigger a clean resync for affected accounts so missing recent messages are fetched.
+  const orphanRepairFlag = await db.select<{ value: string }[]>(
+    "SELECT value FROM settings WHERE key = 'imap_orphan_thread_repair_v1'",
+  );
+  if (orphanRepairFlag.length === 0) {
+    const affectedAccounts = await db.select<{ account_id: string }[]>(
+      `SELECT DISTINCT t.account_id
+       FROM threads t
+       INNER JOIN accounts a ON a.id = t.account_id
+       WHERE a.provider = 'imap'
+         AND NOT EXISTS (
+           SELECT 1 FROM messages m
+           WHERE m.account_id = t.account_id AND m.thread_id = t.id
+         )`,
+    );
+    if (affectedAccounts.length > 0) {
+      console.log(`[repair] Cleaning orphan threads and forcing resync for ${affectedAccounts.length} IMAP account(s)...`);
+      for (const { account_id } of affectedAccounts) {
+        await db.execute(
+          `DELETE FROM threads
+           WHERE account_id = $1
+             AND NOT EXISTS (
+               SELECT 1 FROM messages m
+               WHERE m.account_id = $1 AND m.thread_id = threads.id
+             )`,
+          [account_id],
+        );
+        await db.execute(
+          "DELETE FROM folder_sync_state WHERE account_id = $1",
+          [account_id],
+        );
+        await db.execute(
+          "UPDATE accounts SET history_id = NULL WHERE id = $1",
+          [account_id],
+        );
+      }
+    }
+    await db.execute(
+      "INSERT OR REPLACE INTO settings (key, value) VALUES ('imap_orphan_thread_repair_v1', '1')",
+    );
+  }
+
+  // One-time repair: isolate TRASH (Deleted Items) and SPAM (Junk Email) messages
+  // from active Inbox/Sent/folder threads so deleted or bounced items do not pull
+  // entire active conversations into Trash/Spam.
+  const trashSpamRepairFlag = await db.select<{ value: string }[]>(
+    "SELECT value FROM settings WHERE key = 'imap_trash_spam_thread_repair_v1'",
+  );
+  if (trashSpamRepairFlag.length === 0) {
+    const imapAccounts = await db.select<{ id: string }[]>(
+      "SELECT id FROM accounts WHERE provider = 'imap'",
+    );
+    for (const { id: accountId } of imapAccounts) {
+      const trashRows = await db.select<{ imap_folder_path: string }[]>(
+        `SELECT DISTINCT imap_folder_path FROM labels
+         WHERE account_id = $1 AND imap_folder_path IS NOT NULL
+           AND (id = 'TRASH' OR imap_special_use = '\\Trash')`,
+        [accountId],
+      );
+      const spamRows = await db.select<{ imap_folder_path: string }[]>(
+        `SELECT DISTINCT imap_folder_path FROM labels
+         WHERE account_id = $1 AND imap_folder_path IS NOT NULL
+           AND (id = 'SPAM' OR imap_special_use = '\\Junk')`,
+        [accountId],
+      );
+
+      const trashFolders = trashRows.map((r) => r.imap_folder_path);
+      const spamFolders = spamRows.map((r) => r.imap_folder_path);
+
+      if (trashFolders.length > 0 || spamFolders.length > 0) {
+        console.log(`[repair] Isolating TRASH/SPAM threads for IMAP account ${accountId}...`);
+        await repairScopedMessagesForAccount(db, accountId, "TRASH", ":trash", trashFolders);
+        await repairScopedMessagesForAccount(db, accountId, "SPAM", ":spam", spamFolders);
+
+        // Strip stray TRASH/SPAM labels on active threads whose messages are not in those folders
+        await db.execute(
+          `DELETE FROM thread_labels
+           WHERE account_id = $1
+             AND label_id IN ('TRASH', 'SPAM')
+             AND thread_id NOT LIKE '%:trash'
+             AND thread_id NOT LIKE '%:spam'`,
+          [accountId],
+        );
+      }
+    }
+    await db.execute(
+      "INSERT OR REPLACE INTO settings (key, value) VALUES ('imap_trash_spam_thread_repair_v1', '1')",
+    );
+  }
+
+  // One-time repair: isolate DRAFT messages into :draft threads, restore missing SENT /
+  // folder-* labels wiped by prior delta syncs, and fix stale message_count values.
+  const draftSentRepairFlag = await db.select<{ value: string }[]>(
+    "SELECT value FROM settings WHERE key = 'imap_draft_and_sent_repair_v1'",
+  );
+  if (draftSentRepairFlag.length === 0) {
+    const imapAccounts = await db.select<{ id: string }[]>(
+      "SELECT id FROM accounts WHERE provider = 'imap'",
+    );
+    for (const { id: accountId } of imapAccounts) {
+      const draftRows = await db.select<{ imap_folder_path: string }[]>(
+        `SELECT DISTINCT imap_folder_path FROM labels
+         WHERE account_id = $1 AND imap_folder_path IS NOT NULL
+           AND (id = 'DRAFT' OR imap_special_use = '\\Drafts')`,
+        [accountId],
+      );
+      const draftFolders = draftRows.map((r) => r.imap_folder_path);
+
+      console.log(`[repair] Isolating DRAFT threads & restoring SENT labels for IMAP account ${accountId}...`);
+      await repairScopedMessagesForAccount(db, accountId, "DRAFT", ":draft", draftFolders);
+
+      // Strip stray DRAFT labels on non-draft threads (e.g. deleted drafts)
+      await db.execute(
+        `DELETE FROM thread_labels
+         WHERE account_id = $1
+           AND label_id = 'DRAFT'
+           AND thread_id NOT LIKE '%:draft'`,
+        [accountId],
+      );
+
+      // Restore missing SENT / INBOX / user folder labels from stored messages
+      await db.execute(
+        `INSERT OR IGNORE INTO thread_labels (account_id, thread_id, label_id)
+         SELECT DISTINCT m.account_id, m.thread_id, l.id
+         FROM messages m
+         INNER JOIN labels l ON l.account_id = m.account_id AND l.imap_folder_path = m.imap_folder
+         WHERE m.account_id = $1
+           AND m.thread_id NOT LIKE '%:trash'
+           AND m.thread_id NOT LIKE '%:spam'
+           AND m.thread_id NOT LIKE '%:draft'
+           AND l.id NOT IN ('TRASH', 'SPAM', 'DRAFT')`,
+        [accountId],
+      );
+
+      // Recompute stale message_count / snippet / last_message_at caused by prior delta syncs
+      const mismatchedThreads = await db.select<{ id: string }[]>(
+        `SELECT t.id FROM threads t
+         WHERE t.account_id = $1
+           AND t.message_count != (
+             SELECT COUNT(*) FROM messages m
+             WHERE m.account_id = t.account_id AND m.thread_id = t.id
+           )`,
+        [accountId],
+      );
+      for (const { id: tid } of mismatchedThreads) {
+        await db.execute(
+          `UPDATE threads
+           SET message_count = (SELECT COUNT(*) FROM messages m WHERE m.account_id = $1 AND m.thread_id = $2),
+               last_message_at = COALESCE((SELECT MAX(m.date) FROM messages m WHERE m.account_id = $1 AND m.thread_id = $2), last_message_at),
+               snippet = COALESCE((SELECT m.snippet FROM messages m WHERE m.account_id = $1 AND m.thread_id = $2 ORDER BY m.date DESC LIMIT 1), snippet),
+               is_read = CASE WHEN EXISTS (SELECT 1 FROM messages m WHERE m.account_id = $1 AND m.thread_id = $2 AND m.is_read = 0) THEN 0 ELSE 1 END,
+               is_starred = CASE WHEN EXISTS (SELECT 1 FROM messages m WHERE m.account_id = $1 AND m.thread_id = $2 AND m.is_starred = 1) THEN 1 ELSE 0 END
+           WHERE account_id = $1 AND id = $2`,
+          [accountId, tid],
+        );
+      }
+    }
+    await db.execute(
+      "INSERT OR REPLACE INTO settings (key, value) VALUES ('imap_draft_and_sent_repair_v1', '1')",
+    );
+  }
+
+  // Startup cleanup: remove any orphan empty threads (0 messages) left behind
+  // by an interrupted initial sync so they never surface as "Unknown".
+  await db.execute(
+    `DELETE FROM threads
+     WHERE NOT EXISTS (
+       SELECT 1 FROM messages m
+       WHERE m.account_id = threads.account_id AND m.thread_id = threads.id
+     )`,
+  );
 }

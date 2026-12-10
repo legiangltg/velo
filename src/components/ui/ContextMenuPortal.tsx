@@ -6,7 +6,7 @@ import { useAccountStore } from "@/stores/accountStore";
 import { getActiveLabel } from "@/router/navigate";
 import { useComposerStore } from "@/stores/composerStore";
 import { useLabelStore } from "@/stores/labelStore";
-import { archiveThread, trashThread, permanentDeleteThread, markThreadRead, starThread, spamThread, addThreadLabel, removeThreadLabel } from "@/services/emailActions";
+import { archiveThread, trashThread, untrashThread, permanentDeleteThread, markThreadRead, starThread, spamThread, addThreadLabel, removeThreadLabel } from "@/services/emailActions";
 import { deleteThread as deleteThreadFromDb, pinThread as pinThreadDb, unpinThread as unpinThreadDb, muteThread as muteThreadDb, unmuteThread as unmuteThreadDb } from "@/services/db/threads";
 import { deleteDraftsForThread } from "@/services/gmail/draftDeletion";
 import { getGmailClient } from "@/services/gmail/tokenManager";
@@ -22,6 +22,7 @@ import {
   Forward,
   Archive,
   Trash2,
+  RotateCcw,
   Mail,
   MailOpen,
   Star,
@@ -42,19 +43,7 @@ import {
 import { triggerSync } from "@/services/gmail/syncManager";
 import { useUIStore } from "@/stores/uiStore";
 import { setThreadCategory, ALL_CATEGORIES } from "@/services/db/threadCategories";
-
-function buildQuote(msg: { from_name: string | null; from_address: string | null; date: string | number; body_html: string | null; body_text: string | null }): string {
-  const date = new Date(msg.date).toLocaleString();
-  const from = msg.from_name
-    ? `${msg.from_name} &lt;${msg.from_address}&gt;`
-    : (msg.from_address ?? "Unknown");
-  return `<br><br><div style="border-left:2px solid #ccc;padding-left:12px;margin-left:0;color:#666">On ${date}, ${from} wrote:<br>${msg.body_html ?? msg.body_text ?? ""}</div>`;
-}
-
-function buildForwardQuote(msg: { from_name: string | null; from_address: string | null; date: string | number; subject: string | null; to_addresses: string | null; body_html: string | null; body_text: string | null }): string {
-  const date = new Date(msg.date).toLocaleString();
-  return `<br><br>---------- Forwarded message ---------<br>From: ${msg.from_name ?? ""} &lt;${msg.from_address ?? ""}&gt;<br>Date: ${date}<br>Subject: ${msg.subject ?? ""}<br>To: ${msg.to_addresses ?? ""}<br><br>${msg.body_html ?? msg.body_text ?? ""}`;
-}
+import { buildForwardQuoteHtml, buildReplyQuoteHtml } from "@/components/composer/editorConfig";
 
 export function ContextMenuPortal() {
   const menuType = useContextMenuStore((s) => s.menuType);
@@ -234,6 +223,9 @@ function ThreadMenu({
   const isTrashView = activeLabel === "trash";
   const isDraftsView = activeLabel === "drafts";
   const isSpamView = activeLabel === "spam";
+  const isTrashed =
+    isTrashView ||
+    targetIds.some((id) => threads.find((t) => t.id === id)?.labelIds.includes("TRASH"));
 
   // For single thread: show current state. For multi: be generic
   const isRead = isMulti ? true : thread.isRead;
@@ -250,7 +242,7 @@ function ThreadMenu({
       mode: "reply",
       to: replyTo ? [replyTo] : [],
       subject: `Re: ${lastMessage.subject ?? ""}`,
-      bodyHtml: buildQuote(lastMessage),
+      bodyHtml: buildReplyQuoteHtml(lastMessage),
       threadId: lastMessage.thread_id,
       inReplyToMessageId: lastMessage.id,
     });
@@ -275,7 +267,7 @@ function ThreadMenu({
       to: Array.from(allRecipients),
       cc: ccList,
       subject: `Re: ${lastMessage.subject ?? ""}`,
-      bodyHtml: buildQuote(lastMessage),
+      bodyHtml: buildReplyQuoteHtml(lastMessage),
       threadId: lastMessage.thread_id,
       inReplyToMessageId: lastMessage.id,
     });
@@ -289,7 +281,7 @@ function ThreadMenu({
       mode: "forward",
       to: [],
       subject: `Fwd: ${lastMessage.subject ?? ""}`,
-      bodyHtml: buildForwardQuote(lastMessage),
+      bodyHtml: buildForwardQuoteHtml(lastMessage),
       threadId: lastMessage.thread_id,
       inReplyToMessageId: lastMessage.id,
     });
@@ -301,21 +293,55 @@ function ThreadMenu({
     }
   };
 
+  const handleRestore = async () => {
+    for (const id of targetIds) {
+      await untrashThread(activeAccountId, id, []);
+    }
+  };
+
   const handleDelete = async () => {
     for (const id of targetIds) {
       if (isTrashView) {
         await permanentDeleteThread(activeAccountId, id, []);
         await deleteThreadFromDb(activeAccountId, id);
       } else if (isDraftsView) {
-        useThreadStore.getState().removeThread(id);
-        try {
-          const client = await getGmailClient(activeAccountId);
-          await deleteDraftsForThread(client, activeAccountId, id);
-        } catch (err) {
-          console.error("Failed to delete drafts:", err);
+        const account = useAccountStore.getState().accounts.find((a) => a.id === activeAccountId);
+        if (account?.provider === "imap") {
+          await permanentDeleteThread(activeAccountId, id, []);
+        } else {
+          useThreadStore.getState().removeThread(id);
+          try {
+            const client = await getGmailClient(activeAccountId);
+            await deleteDraftsForThread(client, activeAccountId, id);
+          } catch (err) {
+            console.error("Failed to delete drafts:", err);
+          }
         }
       } else {
         await trashThread(activeAccountId, id, []);
+      }
+    }
+  };
+
+  const handlePermanentDelete = async () => {
+    for (const id of targetIds) {
+      if (isDraftsView) {
+        const account = useAccountStore.getState().accounts.find((a) => a.id === activeAccountId);
+        if (account?.provider === "imap") {
+          await permanentDeleteThread(activeAccountId, id, []);
+          await deleteThreadFromDb(activeAccountId, id);
+        } else {
+          useThreadStore.getState().removeThread(id);
+          try {
+            const client = await getGmailClient(activeAccountId);
+            await deleteDraftsForThread(client, activeAccountId, id);
+          } catch (err) {
+            console.error("Failed to delete drafts:", err);
+          }
+        }
+      } else {
+        await permanentDeleteThread(activeAccountId, id, []);
+        await deleteThreadFromDb(activeAccountId, id);
       }
     }
   };
@@ -458,6 +484,14 @@ function ThreadMenu({
       action: handleForward,
     },
     { id: "sep-1", label: "", separator: true },
+    ...(isTrashed
+      ? [{
+          id: "restore",
+          label: "Restore to Inbox",
+          icon: RotateCcw,
+          action: handleRestore,
+        }]
+      : []),
     {
       id: "archive",
       label: "Archive",
@@ -473,6 +507,15 @@ function ThreadMenu({
       danger: isTrashView,
       action: handleDelete,
     },
+    ...(!isTrashView
+      ? [{
+          id: "permanent-delete",
+          label: "Delete Permanently",
+          icon: Trash2,
+          danger: true,
+          action: handlePermanentDelete,
+        }]
+      : []),
     {
       id: "toggle-read",
       label: isRead ? "Mark as Unread" : "Mark as Read",
@@ -518,11 +561,11 @@ function ThreadMenu({
     { id: "sep-3", label: "", separator: true },
     ...(labelItems.length > 0
       ? [{
-          id: "apply-label",
-          label: "Apply Label",
-          icon: Tag,
-          children: labelItems,
-        }]
+        id: "apply-label",
+        label: "Apply Label",
+        icon: Tag,
+        children: labelItems,
+      }]
       : []),
     {
       id: "move-to-folder",
@@ -550,39 +593,39 @@ function ThreadMenu({
     },
     ...(quickSteps.length > 0
       ? [
-          { id: "sep-4", label: "", separator: true },
-          {
-            id: "quick-steps",
-            label: "Quick Steps",
-            icon: Zap,
-            children: quickSteps.map((qs) => {
-              let parsedActions: QuickStepAction[] = [];
-              try {
-                parsedActions = JSON.parse(qs.actions_json) as QuickStepAction[];
-              } catch { /* ignore */ }
-              return {
-                id: `qs-${qs.id}`,
-                label: qs.name,
-                action: async () => {
-                  const step: QuickStep = {
-                    id: qs.id,
-                    accountId: qs.account_id,
-                    name: qs.name,
-                    description: qs.description,
-                    shortcut: qs.shortcut,
-                    actions: parsedActions,
-                    icon: qs.icon,
-                    isEnabled: qs.is_enabled === 1,
-                    continueOnError: qs.continue_on_error === 1,
-                    sortOrder: qs.sort_order,
-                    createdAt: qs.created_at,
-                  };
-                  await executeQuickStep(step, [...targetIds], activeAccountId);
-                },
-              };
-            }),
-          } as ContextMenuItem,
-        ]
+        { id: "sep-4", label: "", separator: true },
+        {
+          id: "quick-steps",
+          label: "Quick Steps",
+          icon: Zap,
+          children: quickSteps.map((qs) => {
+            let parsedActions: QuickStepAction[] = [];
+            try {
+              parsedActions = JSON.parse(qs.actions_json) as QuickStepAction[];
+            } catch { /* ignore */ }
+            return {
+              id: `qs-${qs.id}`,
+              label: qs.name,
+              action: async () => {
+                const step: QuickStep = {
+                  id: qs.id,
+                  accountId: qs.account_id,
+                  name: qs.name,
+                  description: qs.description,
+                  shortcut: qs.shortcut,
+                  actions: parsedActions,
+                  icon: qs.icon,
+                  isEnabled: qs.is_enabled === 1,
+                  continueOnError: qs.continue_on_error === 1,
+                  sortOrder: qs.sort_order,
+                  createdAt: qs.created_at,
+                };
+                await executeQuickStep(step, [...targetIds], activeAccountId);
+              },
+            };
+          }),
+        } as ContextMenuItem,
+      ]
       : []),
     {
       id: "pop-out",
@@ -628,7 +671,7 @@ function MessageMenu({
       mode: "reply",
       to: replyAddr ? [replyAddr] : [],
       subject: `Re: ${subject ?? ""}`,
-      bodyHtml: buildQuote(msg),
+      bodyHtml: buildReplyQuoteHtml(msg),
       threadId,
       inReplyToMessageId: messageId,
     });
@@ -650,7 +693,7 @@ function MessageMenu({
       to: Array.from(allRecipients),
       cc: ccList,
       subject: `Re: ${subject ?? ""}`,
-      bodyHtml: buildQuote(msg),
+      bodyHtml: buildReplyQuoteHtml(msg),
       threadId,
       inReplyToMessageId: messageId,
     });
@@ -661,7 +704,7 @@ function MessageMenu({
       mode: "forward",
       to: [],
       subject: `Fwd: ${subject ?? ""}`,
-      bodyHtml: buildForwardQuote(msg),
+      bodyHtml: buildForwardQuoteHtml(msg),
       threadId,
       inReplyToMessageId: messageId,
     });
@@ -707,20 +750,20 @@ function MessageMenu({
     },
     ...(accountId
       ? [
-          { id: "sep-2", label: "", separator: true },
-          {
-            id: "view-source",
-            label: "View Source",
-            icon: Code,
-            action: () => {
-              window.dispatchEvent(
-                new CustomEvent("velo-view-raw-message", {
-                  detail: { messageId, accountId },
-                }),
-              );
-            },
+        { id: "sep-2", label: "", separator: true },
+        {
+          id: "view-source",
+          label: "View Source",
+          icon: Code,
+          action: () => {
+            window.dispatchEvent(
+              new CustomEvent("velo-view-raw-message", {
+                detail: { messageId, accountId },
+              }),
+            );
           },
-        ]
+        },
+      ]
       : []),
   ];
 

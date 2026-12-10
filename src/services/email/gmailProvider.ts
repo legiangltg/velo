@@ -152,6 +152,10 @@ export class GmailApiProvider implements EmailProvider {
     await this.client.modifyThread(threadId, ["TRASH"], ["INBOX"]);
   }
 
+  async untrash(threadId: string, _messageIds: string[]): Promise<void> {
+    await this.client.modifyThread(threadId, ["INBOX"], ["TRASH"]);
+  }
+
   async permanentDelete(
     threadId: string,
     _messageIds: string[],

@@ -1,8 +1,13 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tauri::{Manager, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+
+static OAUTH_WEBVIEW_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Serialize)]
 pub struct OAuthResult {
@@ -85,6 +90,104 @@ pub async fn start_oauth_server(port: u16, state: String) -> Result<OAuthResult,
     Ok(OAuthResult { code, state: returned_state })
 }
 
+/// Open an in-app OAuth WebView window (Thunderbird-style) and intercept the
+/// redirect to `redirect_prefix` (e.g. `https://localhost`) before navigation.
+/// Validates the CSRF `state` parameter and returns `{ code, state }`.
+#[tauri::command]
+pub async fn start_oauth_webview(
+    app: tauri::AppHandle,
+    auth_url: String,
+    redirect_prefix: String,
+    state: String,
+) -> Result<OAuthResult, String> {
+    let parsed_auth_url =
+        Url::parse(&auth_url).map_err(|e| format!("Invalid auth URL: {}", e))?;
+    let target_redirect =
+        Url::parse(&redirect_prefix).map_err(|e| format!("Invalid redirect URI: {}", e))?;
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<OAuthResult, String>>();
+    let tx_slot = Arc::new(Mutex::new(Some(tx)));
+
+    let window_id = OAUTH_WEBVIEW_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let label = format!("oauth-login-{}", window_id);
+
+    let nav_tx = Arc::clone(&tx_slot);
+    let nav_app = app.clone();
+    let nav_label = label.clone();
+    let expected_state = state.clone();
+
+    let window = WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(parsed_auth_url))
+        .title("Sign in to your account")
+        .inner_size(520.0, 700.0)
+        .center()
+        .resizable(true)
+        .on_navigation(move |url: &Url| {
+            let matches_redirect = url.scheme() == target_redirect.scheme()
+                && url.host_str() == target_redirect.host_str()
+                && url.port() == target_redirect.port();
+
+            if !matches_redirect {
+                return true;
+            }
+
+            let outcome = match parse_oauth_params(url.as_str()) {
+                Ok((code, returned_state)) => {
+                    if returned_state != expected_state {
+                        Err("OAuth state mismatch — possible CSRF attack".to_string())
+                    } else {
+                        Ok(OAuthResult {
+                            code,
+                            state: returned_state,
+                        })
+                    }
+                }
+                Err(e) => Err(e),
+            };
+
+            if let Ok(mut guard) = nav_tx.lock() {
+                if let Some(sender) = guard.take() {
+                    let _ = sender.send(outcome);
+                }
+            }
+
+            let app_to_close = nav_app.clone();
+            let label_to_close = nav_label.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Some(w) = app_to_close.get_webview_window(&label_to_close) {
+                    let _ = w.close();
+                }
+            });
+
+            false
+        })
+        .build()
+        .map_err(|e| format!("Failed to open sign-in window: {}", e))?;
+
+    let close_tx = Arc::clone(&tx_slot);
+    window.on_window_event(move |event| {
+        if let WindowEvent::Destroyed = event {
+            if let Ok(mut guard) = close_tx.lock() {
+                if let Some(sender) = guard.take() {
+                    let _ = sender.send(Err(
+                        "Sign-in window was closed before completing authentication".to_string(),
+                    ));
+                }
+            }
+        }
+    });
+
+    match tokio::time::timeout(Duration::from_secs(300), rx).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err("OAuth sign-in was cancelled".to_string()),
+        Err(_) => {
+            if let Some(w) = app.get_webview_window(&label) {
+                let _ = w.close();
+            }
+            Err("OAuth timed out — please try again".to_string())
+        }
+    }
+}
+
 fn parse_auth_code_and_state(request: &str) -> Result<(String, String), String> {
     let first_line = request.lines().next().ok_or("Empty request")?;
 
@@ -93,13 +196,23 @@ fn parse_auth_code_and_state(request: &str) -> Result<(String, String), String> 
         .nth(1)
         .ok_or("No path in request")?;
 
-    if path.contains("error=") {
-        let params = parse_query_string(path);
-        let error = params.get("error").cloned().unwrap_or_default();
-        return Err(format!("OAuth error: {}", error));
+    parse_oauth_params(path)
+}
+
+fn parse_oauth_params(path_or_url: &str) -> Result<(String, String), String> {
+    let params = parse_query_string(path_or_url);
+
+    if let Some(error) = params.get("error") {
+        let description = params
+            .get("error_description")
+            .map(|d| d.trim())
+            .filter(|d| !d.is_empty());
+        return match description {
+            Some(desc) => Err(format!("OAuth error: {} ({})", error, desc)),
+            None => Err(format!("OAuth error: {}", error)),
+        };
     }
 
-    let params = parse_query_string(path);
     let code = params
         .get("code")
         .cloned()
@@ -113,7 +226,8 @@ fn parse_auth_code_and_state(request: &str) -> Result<(String, String), String> 
 
 fn parse_query_string(path: &str) -> HashMap<String, String> {
     let mut params = HashMap::new();
-    if let Some(query) = path.split('?').nth(1) {
+    let without_fragment = path.split('#').next().unwrap_or(path);
+    if let Some(query) = without_fragment.split('?').nth(1) {
         for pair in query.split('&') {
             let mut kv = pair.splitn(2, '=');
             if let (Some(key), Some(value)) = (kv.next(), kv.next()) {
@@ -253,4 +367,40 @@ pub async fn oauth_refresh_token(
         .json::<TokenExchangeResult>()
         .await
         .map_err(|e| format!("Failed to parse token response: {}", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_oauth_params_url() {
+        let (code, state) = parse_oauth_params("https://localhost/?code=abc123&state=xyz789").unwrap();
+        assert_eq!(code, "abc123");
+        assert_eq!(state, "xyz789");
+    }
+
+    #[test]
+    fn test_parse_oauth_params_strips_fragment() {
+        let (code, state) = parse_oauth_params("https://localhost/?code=abc&state=st#session=1").unwrap();
+        assert_eq!(code, "abc");
+        assert_eq!(state, "st");
+    }
+
+    #[test]
+    fn test_parse_oauth_params_error_with_description() {
+        let err = parse_oauth_params(
+            "https://localhost/?error=access_denied&error_description=User+cancelled+login",
+        )
+        .unwrap_err();
+        assert_eq!(err, "OAuth error: access_denied (User cancelled login)");
+    }
+
+    #[test]
+    fn test_parse_auth_code_and_state_http_line() {
+        let req = "GET /?code=my_code&state=my_state HTTP/1.1\r\nHost: 127.0.0.1:17248\r\n\r\n";
+        let (code, state) = parse_auth_code_and_state(req).unwrap();
+        assert_eq!(code, "my_code");
+        assert_eq!(state, "my_state");
+    }
 }

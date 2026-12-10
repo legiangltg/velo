@@ -131,4 +131,41 @@ describe("buildSearchQuery", () => {
     expect(sql).not.toContain("DROP TABLE");
     expect(params).toContain("'; DROP TABLE messages; --");
   });
+
+  it("filters by cc: and bcc: operators using parameterized LIKE clauses", () => {
+    const parsed: ParsedSearchQuery = {
+      freeText: "",
+      cc: "carol@example.com",
+      bcc: "dave@example.com",
+    };
+    const { sql, params } = buildSearchQuery(parsed, "acc-1");
+    expect(sql).toContain("m.cc_addresses LIKE '%' || $2 || '%'");
+    expect(sql).toContain("m.bcc_addresses LIKE '%' || $3 || '%'");
+    expect(params).toEqual(["acc-1", "carol@example.com", "dave@example.com", 50]);
+  });
+
+  it("normalizes m.date in SQL for before:/after: so ms timestamps compare against seconds", () => {
+    const ts = 1700000000;
+    const { sql, params } = buildSearchQuery({ freeText: "", after: ts }, "acc-1");
+    expect(sql).toContain("m.date > $2 * 1000");
+    expect(sql).toContain("m.date > $2");
+    expect(params).toContain(ts);
+  });
+
+  it("applies year+month, month-only, and offset when provided", () => {
+    const ym = buildSearchQuery({ freeText: "", isStarred: true }, "acc-1", 50, { year: 2025, month: 4 }, 100);
+    expect(ym.sql).toContain("LIMIT $4");
+    expect(ym.sql).toContain("OFFSET $5");
+    expect(ym.params).toEqual([
+      "acc-1",
+      new Date(2025, 3, 1).getTime(),
+      new Date(2025, 4, 1).getTime(),
+      50,
+      100,
+    ]);
+
+    const mo = buildSearchQuery({ freeText: "", isStarred: true }, "acc-1", 50, { year: null, month: 11 });
+    expect(mo.sql).toContain("strftime('%m'");
+    expect(mo.params).toEqual(["acc-1", 11, 50]);
+  });
 });

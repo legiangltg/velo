@@ -19,9 +19,9 @@ import {
   type SmtpConfig,
 } from "../imap/tauriCommands";
 import { getAccount, type DbAccount } from "../db/accounts";
-import { findSpecialFolder } from "../imap/messageHelper";
+import { findSpecialFolder, resolveFolderPathForLabel } from "../imap/messageHelper";
 import { ensureFreshToken } from "../oauth/oauthTokenManager";
-import { upsertMessage } from "../db/messages";
+import { upsertMessage, getMessagesForThread } from "../db/messages";
 import { upsertThread, setThreadLabels, getThreadLabelIds } from "../db/threads";
 
 /**
@@ -266,11 +266,11 @@ export class ImapSmtpProvider implements EmailProvider {
   // ---- Actions ----
 
   async archive(
-    _threadId: string,
-    _messageIds: string[],
+    threadId: string,
+    messageIds: string[],
   ): Promise<void> {
     const config = await this.getImapConfig();
-    const grouped = this.groupByFolder(_messageIds);
+    const grouped = await this.resolveGroupedMessages(threadId, messageIds);
     const archiveFolder =
       (await findSpecialFolder(this.accountId, "\\Archive")) ?? "Archive";
 
@@ -281,11 +281,11 @@ export class ImapSmtpProvider implements EmailProvider {
   }
 
   async trash(
-    _threadId: string,
-    _messageIds: string[],
+    threadId: string,
+    messageIds: string[],
   ): Promise<void> {
     const config = await this.getImapConfig();
-    const grouped = this.groupByFolder(_messageIds);
+    const grouped = await this.resolveGroupedMessages(threadId, messageIds);
     const trashFolder =
       (await findSpecialFolder(this.accountId, "\\Trash")) ?? "Trash";
 
@@ -295,12 +295,25 @@ export class ImapSmtpProvider implements EmailProvider {
     }
   }
 
-  async permanentDelete(
-    _threadId: string,
-    _messageIds: string[],
+  async untrash(
+    threadId: string,
+    messageIds: string[],
   ): Promise<void> {
     const config = await this.getImapConfig();
-    const grouped = this.groupByFolder(_messageIds);
+    const grouped = await this.resolveGroupedMessages(threadId, messageIds);
+
+    for (const [folder, uids] of grouped) {
+      if (folder === "INBOX") continue;
+      await imapMoveMessages(config, folder, uids, "INBOX");
+    }
+  }
+
+  async permanentDelete(
+    threadId: string,
+    messageIds: string[],
+  ): Promise<void> {
+    const config = await this.getImapConfig();
+    const grouped = await this.resolveGroupedMessages(threadId, messageIds);
 
     for (const [folder, uids] of grouped) {
       await imapDeleteMessages(config, folder, uids);
@@ -308,12 +321,12 @@ export class ImapSmtpProvider implements EmailProvider {
   }
 
   async markRead(
-    _threadId: string,
-    _messageIds: string[],
+    threadId: string,
+    messageIds: string[],
     read: boolean,
   ): Promise<void> {
     const config = await this.getImapConfig();
-    const grouped = this.groupByFolder(_messageIds);
+    const grouped = await this.resolveGroupedMessages(threadId, messageIds);
 
     for (const [folder, uids] of grouped) {
       await imapSetFlags(config, folder, uids, ["Seen"], read);
@@ -321,12 +334,12 @@ export class ImapSmtpProvider implements EmailProvider {
   }
 
   async star(
-    _threadId: string,
-    _messageIds: string[],
+    threadId: string,
+    messageIds: string[],
     starred: boolean,
   ): Promise<void> {
     const config = await this.getImapConfig();
-    const grouped = this.groupByFolder(_messageIds);
+    const grouped = await this.resolveGroupedMessages(threadId, messageIds);
 
     for (const [folder, uids] of grouped) {
       await imapSetFlags(config, folder, uids, ["Flagged"], starred);
@@ -334,12 +347,12 @@ export class ImapSmtpProvider implements EmailProvider {
   }
 
   async spam(
-    _threadId: string,
-    _messageIds: string[],
+    threadId: string,
+    messageIds: string[],
     isSpam: boolean,
   ): Promise<void> {
     const config = await this.getImapConfig();
-    const grouped = this.groupByFolder(_messageIds);
+    const grouped = await this.resolveGroupedMessages(threadId, messageIds);
     const junkFolder =
       (await findSpecialFolder(this.accountId, "\\Junk")) ?? "Junk";
     const destination = isSpam ? junkFolder : "INBOX";
@@ -351,16 +364,20 @@ export class ImapSmtpProvider implements EmailProvider {
   }
 
   async moveToFolder(
-    _threadId: string,
-    _messageIds: string[],
+    threadId: string,
+    messageIds: string[],
     folderPath: string,
   ): Promise<void> {
     const config = await this.getImapConfig();
-    const grouped = this.groupByFolder(_messageIds);
+    const grouped = await this.resolveGroupedMessages(threadId, messageIds);
+    const targetFolder =
+      typeof resolveFolderPathForLabel === "function"
+        ? await resolveFolderPathForLabel(this.accountId, folderPath)
+        : folderPath;
 
     for (const [folder, uids] of grouped) {
-      if (folder === folderPath) continue;
-      await imapMoveMessages(config, folder, uids, folderPath);
+      if (folder === targetFolder) continue;
+      await imapMoveMessages(config, folder, uids, targetFolder);
     }
   }
 
@@ -518,9 +535,18 @@ export class ImapSmtpProvider implements EmailProvider {
     const draftsFolder =
       (await findSpecialFolder(this.accountId, "\\Drafts")) ?? "Drafts";
 
-    await imapAppendMessage(config, draftsFolder, rawBase64Url, "(\\Draft)");
+    const appendedUid = await imapAppendMessage(
+      config,
+      draftsFolder,
+      rawBase64Url,
+      "(\\Draft)",
+    );
 
-    // IMAP APPEND does not return the new UID, so generate a pseudo draft ID
+    if (typeof appendedUid === "number" && appendedUid > 0) {
+      return { draftId: `imap-${this.accountId}-${draftsFolder}-${appendedUid}` };
+    }
+
+    // Fallback when server/command does not return the appended UID
     const draftId = `imap-draft-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     return { draftId };
   }
@@ -599,6 +625,34 @@ export class ImapSmtpProvider implements EmailProvider {
   }
 
   // ---- Helpers ----
+
+  private async resolveGroupedMessages(
+    threadId: string,
+    messageIds: string[],
+  ): Promise<Map<string, number[]>> {
+    const grouped = this.groupByFolder(messageIds);
+    if (grouped.size > 0 || messageIds.length > 0) {
+      return grouped;
+    }
+
+    // Fallback when callers pass [] for messageIds: look up messages from DB
+    if (typeof getMessagesForThread !== "function") {
+      return grouped;
+    }
+    try {
+      const dbMsgs = await getMessagesForThread(this.accountId, threadId);
+      for (const m of dbMsgs ?? []) {
+        if (m.imap_folder && m.imap_uid != null) {
+          const list = grouped.get(m.imap_folder) ?? [];
+          list.push(m.imap_uid);
+          grouped.set(m.imap_folder, list);
+        }
+      }
+    } catch (err) {
+      console.warn("[IMAP] Failed to look up thread messages for action:", err);
+    }
+    return grouped;
+  }
 
   /**
    * Parse IMAP message IDs and group UIDs by folder.

@@ -150,6 +150,22 @@ describe("emailBuilder", () => {
     expect(decoded).toContain("multipart/alternative");
     expect(decoded).not.toContain("multipart/mixed");
   });
+
+  it("uses CRLF line endings everywhere without bare LF or bare CR", () => {
+    const raw = buildRawEmail({
+      from: "sender@example.com",
+      to: ["to@example.com"],
+      subject: "Line\nbreak subject",
+      htmlBody: "<p>First paragraph</p>\n<p>Second paragraph<br>Third line\rFourth</p>",
+    });
+
+    const decoded = decodeBase64Url(raw);
+    // No bare LF (LF not preceded by CR)
+    expect(decoded.replace(/\r\n/g, "")).not.toContain("\n");
+    // No bare CR (CR not followed by LF)
+    expect(decoded.replace(/\r\n/g, "")).not.toContain("\r");
+    expect(decoded).toContain("Subject: Line break subject\r\n");
+  });
 });
 
 function decodeBase64Url(encoded: string): string {

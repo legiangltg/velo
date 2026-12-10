@@ -1,8 +1,15 @@
 import { useState, useCallback, useEffect, useRef } from "react";
 import { useEditor, EditorContent } from "@tiptap/react";
-import StarterKit from "@tiptap/starter-kit";
-import Placeholder from "@tiptap/extension-placeholder";
-import { Reply, ReplyAll, Forward, Send, Maximize2, RotateCcw, X, Loader2 } from "lucide-react";
+import { Reply, ReplyAll, Forward, Send, Maximize2, RotateCcw, X, Loader2, Baseline } from "lucide-react";
+import {
+  PROSE_EDITOR_CLASS,
+  buildForwardQuoteHtml,
+  buildReplyQuoteHtml,
+  createComposerExtensions,
+  insertImageFilesIntoEditor,
+} from "@/components/composer/editorConfig";
+import { EditorToolbar } from "@/components/composer/EditorToolbar";
+import { sanitizeHtml } from "@/utils/sanitize";
 import { useAccountStore } from "@/stores/accountStore";
 import { useComposerStore } from "@/stores/composerStore";
 import { useUIStore } from "@/stores/uiStore";
@@ -36,29 +43,46 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
   const [signatureHtml, setSignatureHtml] = useState("");
   const [autoDraftLoading, setAutoDraftLoading] = useState(false);
   const [hasAutoDraft, setHasAutoDraft] = useState(false);
+  const [showToolbar, setShowToolbar] = useState(true);
   const accounts = useAccountStore((s) => s.accounts);
   const activeAccount = accounts.find((a) => a.id === accountId);
   const openComposer = useComposerStore((s) => s.openComposer);
   const containerRef = useRef<HTMLDivElement>(null);
   const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoDraftAbortRef = useRef(false);
+  const editorRef = useRef<ReturnType<typeof useEditor>>(null);
 
   const lastMessage = messages[messages.length - 1];
 
   const editor = useEditor({
-    extensions: [
-      StarterKit.configure({ heading: false, link: { openOnClick: false } }),
-      Placeholder.configure({
-        placeholder: "Write your reply...",
-      }),
-    ],
+    extensions: createComposerExtensions({
+      placeholder: "Write your reply...",
+      allowImages: true,
+    }),
     content: "",
     editorProps: {
       attributes: {
-        class: "prose prose-sm max-w-none px-3 py-2 min-h-[80px] max-h-[200px] overflow-y-auto focus:outline-none text-text-primary text-sm",
+        class: `${PROSE_EDITOR_CLASS} px-3.5 py-2.5 min-h-[110px] max-h-[280px] overflow-y-auto`,
+      },
+      handlePaste: (_view, event) => {
+        const items = event.clipboardData?.items;
+        if (!items) return false;
+        const imageFiles: File[] = [];
+        for (const item of Array.from(items)) {
+          if (item.type.startsWith("image/")) {
+            const file = item.getAsFile();
+            if (file) imageFiles.push(file);
+          }
+        }
+        if (imageFiles.length > 0 && insertImageFilesIntoEditor(editorRef.current, imageFiles)) {
+          event.preventDefault();
+          return true;
+        }
+        return false;
       },
     },
   });
+  editorRef.current = editor;
 
   const loadAutoDraft = useCallback(async (draftMode: AutoDraftMode) => {
     if (!editor) return;
@@ -168,7 +192,7 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
     try {
       let html = editor.getHTML();
       if (signatureHtml) {
-        html += `<div style="margin-top:16px;border-top:1px solid #e5e5e5;padding-top:12px">${signatureHtml}</div>`;
+        html += `<div style="margin-top:16px;border-top:1px solid #e5e5e5;padding-top:12px">${sanitizeHtml(signatureHtml)}</div>`;
       }
 
       const raw = buildRawEmail({
@@ -224,14 +248,18 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
   const handleExpandToComposer = useCallback(() => {
     if (!editor || !lastMessage) return;
     const { to, cc } = getRecipients();
-    const bodyHtml = editor.getHTML();
+    const typedHtml = editor.isEmpty ? "<p></p>" : editor.getHTML();
+    const quoteHtml =
+      mode === "forward"
+        ? buildForwardQuoteHtml(lastMessage)
+        : buildReplyQuoteHtml(lastMessage);
 
     openComposer({
       mode: mode === "forward" ? "forward" : mode === "replyAll" ? "replyAll" : "reply",
       to,
       cc,
       subject: getSubject(),
-      bodyHtml,
+      bodyHtml: `${typedHtml}${quoteHtml}`,
       threadId: thread.id,
       inReplyToMessageId: lastMessage.id,
     });
@@ -377,9 +405,18 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
         </button>
       </div>
 
+      {/* Formatting toolbar */}
+      {showToolbar && <EditorToolbar editor={editor} compact />}
+
       {/* Editor */}
       <div className="relative">
         <EditorContent editor={editor} />
+        {signatureHtml && (
+          <div
+            className="prose prose-sm max-w-none px-3.5 py-2 border-t border-border-secondary text-xs text-text-primary overflow-x-auto"
+            dangerouslySetInnerHTML={{ __html: sanitizeHtml(signatureHtml) }}
+          />
+        )}
         {autoDraftLoading && (
           <div className="absolute inset-0 flex items-center justify-center bg-bg-primary/60 backdrop-blur-[1px]">
             <div className="flex items-center gap-2 text-xs text-text-secondary">
@@ -393,6 +430,19 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
       {/* Footer */}
       <div className="flex items-center justify-between px-3 py-2 border-t border-border-secondary bg-bg-secondary">
         <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setShowToolbar((v) => !v)}
+            title={showToolbar ? "Hide formatting" : "Show formatting"}
+            className={`flex items-center gap-1 px-2 py-1 text-xs rounded transition-colors ${
+              showToolbar
+                ? "bg-accent/10 text-accent"
+                : "text-text-tertiary hover:text-text-primary"
+            }`}
+          >
+            <Baseline size={12} />
+            Format
+          </button>
           <button
             onClick={handleExpandToComposer}
             title="Expand to full composer"

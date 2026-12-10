@@ -12,6 +12,7 @@ import { AuthWarningBanner } from "./AuthWarningBanner";
 interface MessageItemProps {
   message: DbMessage;
   isLast: boolean;
+  defaultExpanded?: boolean;
   blockImages?: boolean | null;
   senderAllowlisted?: boolean;
   accountId?: string;
@@ -21,8 +22,9 @@ interface MessageItemProps {
   onContextMenu?: (e: React.MouseEvent) => void;
 }
 
-export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(function MessageItem({ message, isLast, blockImages, senderAllowlisted, accountId, threadId, isSpam, focused, onContextMenu }, ref) {
-  const [expanded, setExpanded] = useState(isLast);
+export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(function MessageItem({ message, isLast, defaultExpanded, blockImages, senderAllowlisted, accountId, threadId, isSpam, focused, onContextMenu }, ref) {
+  const initialExpanded = defaultExpanded ?? isLast;
+  const [expanded, setExpanded] = useState(initialExpanded);
   const [attachments, setAttachments] = useState<DbAttachment[]>([]);
   const [authBannerDismissed, setAuthBannerDismissed] = useState(false);
   const attachmentsLoadedRef = useRef(false);
@@ -38,12 +40,21 @@ export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(fun
     }
   };
 
-  // Load attachments for initially-expanded (last) message on mount
+  // Load attachments for initially-expanded message on mount
   useEffect(() => {
-    if (isLast) {
+    if (initialExpanded) {
       loadAttachments();
     }
-  }, [isLast]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [initialExpanded]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Sync expansion when target message changes within the thread
+  useEffect(() => {
+    if (defaultExpanded === undefined) return;
+    setExpanded(defaultExpanded);
+    if (defaultExpanded) {
+      loadAttachments();
+    }
+  }, [defaultExpanded]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Auto-expand when focused via keyboard navigation
   useEffect(() => {
@@ -103,10 +114,22 @@ export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(fun
             {formatFullDate(message.date)}
           </span>
         </div>
-        {expanded && (
-          <div className="mt-1 text-xs text-text-tertiary">
+        {expanded && (message.to_addresses || message.cc_addresses || message.bcc_addresses) && (
+          <div className="mt-1.5 space-y-0.5 text-xs text-text-tertiary">
             {message.to_addresses && (
-              <span>To: {message.to_addresses}</span>
+              <div className="break-words">
+                <span className="font-medium text-text-secondary">To:</span> {message.to_addresses}
+              </div>
+            )}
+            {message.cc_addresses && (
+              <div className="break-words">
+                <span className="font-medium text-text-secondary">Cc:</span> {message.cc_addresses}
+              </div>
+            )}
+            {message.bcc_addresses && (
+              <div className="break-words">
+                <span className="font-medium text-text-secondary">Bcc:</span> {message.bcc_addresses}
+              </div>
             )}
           </div>
         )}

@@ -129,4 +129,52 @@ describe("MessageItem", () => {
     );
     expect(ref.current).toBeInstanceOf(HTMLDivElement);
   });
+
+  it("displays To, Cc, and Bcc recipients when expanded", () => {
+    render(
+      <MessageItem
+        message={makeMessage({
+          to_addresses: "alice@example.com",
+          cc_addresses: "carol@example.com, dave@example.com",
+          bcc_addresses: "secret@example.com",
+        })}
+        isLast={true}
+        blockImages={false}
+      />,
+    );
+
+    expect(screen.getByText(/alice@example\.com/)).toBeInTheDocument();
+    expect(screen.getByText(/carol@example\.com, dave@example\.com/)).toBeInTheDocument();
+    expect(screen.getByText(/secret@example\.com/)).toBeInTheDocument();
+  });
+
+  it("hides Cc and Bcc rows when null", () => {
+    render(
+      <MessageItem
+        message={makeMessage({
+          to_addresses: "alice@example.com",
+          cc_addresses: null,
+          bcc_addresses: null,
+        })}
+        isLast={true}
+        blockImages={false}
+      />,
+    );
+
+    expect(screen.getByText(/alice@example\.com/)).toBeInTheDocument();
+    expect(screen.queryByText(/^Cc:$/)).toBeNull();
+    expect(screen.queryByText(/^Bcc:$/)).toBeNull();
+  });
+
+  it("respects defaultExpanded override over isLast", () => {
+    const { container, rerender } = render(
+      <MessageItem message={makeMessage()} isLast={false} defaultExpanded={true} blockImages={false} />,
+    );
+    expect(container.querySelector("[data-testid='email-renderer']")).toBeInTheDocument();
+
+    rerender(
+      <MessageItem message={makeMessage()} isLast={true} defaultExpanded={false} blockImages={false} />,
+    );
+    expect(container.querySelector("[data-testid='email-renderer']")).toBeNull();
+  });
 });

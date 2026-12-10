@@ -186,4 +186,45 @@ describe("SignatureEditor", () => {
     expect(screen.getByTestId("editor-content")).toBeInTheDocument();
     expect(document.querySelector("textarea")).not.toBeInTheDocument();
   });
+
+  it("renders a live HTML preview immediately when editing in HTML mode", () => {
+    render(<SignatureEditor />);
+    fireEvent.click(screen.getByText("+ Add signature"));
+    fireEvent.click(screen.getByTitle("Edit HTML source"));
+
+    const textarea = document.querySelector("textarea")!;
+    fireEvent.change(textarea, {
+      target: { value: '<div><strong>Alice</strong> — <a href="https://example.com">Site</a></div>' },
+    });
+
+    const preview = screen.getByTestId("signature-html-preview");
+    expect(preview).toBeInTheDocument();
+    expect(preview.innerHTML).toContain("<strong>Alice</strong>");
+    expect(preview.innerHTML).toContain('href="https://example.com"');
+  });
+
+  it("renders saved signature HTML directly in the list and preserves rich HTML on edit", async () => {
+    mockGetSignatures.mockResolvedValue([
+      {
+        id: "sig-1",
+        account_id: "acc-1",
+        name: "Work HTML",
+        body_html: '<table><tr><td style="color: rgb(37, 99, 235);">Alice Nguyen</td></tr></table>',
+        is_default: 1,
+        created_at: 1000,
+      },
+    ]);
+
+    render(<SignatureEditor />);
+
+    const cardPreview = await screen.findByTestId("signature-preview-sig-1");
+    expect(cardPreview).toBeInTheDocument();
+    expect(cardPreview.textContent).toContain("Alice Nguyen");
+
+    fireEvent.click(screen.getByTitle("Edit signature"));
+    const textarea = document.querySelector("textarea")!;
+    expect(textarea).toBeInTheDocument();
+    expect(textarea.value).toContain("<table><tr><td");
+    expect(screen.getByTestId("signature-html-preview").textContent).toContain("Alice Nguyen");
+  });
 });

@@ -1,5 +1,5 @@
 import { parseSearchQuery } from "./searchParser";
-import { buildSearchQuery } from "./searchQueryBuilder";
+import { buildSearchQuery, type SearchDateFilter } from "./searchQueryBuilder";
 import { getThreadLabelIds, getThreadById } from "@/services/db/threads";
 import type { Thread } from "@/stores/threadStore";
 
@@ -48,10 +48,12 @@ export function getSmartFolderSearchQuery(
   rawQuery: string,
   accountId: string,
   limit?: number,
+  dateFilter?: SearchDateFilter,
+  offset?: number,
 ): { sql: string; params: unknown[] } {
   const resolved = resolveQueryTokens(rawQuery);
   const parsed = parseSearchQuery(resolved);
-  return buildSearchQuery(parsed, accountId, limit ?? 50);
+  return buildSearchQuery(parsed, accountId, limit ?? 50, dateFilter, offset ?? 0);
 }
 
 /**
@@ -126,6 +128,7 @@ export async function mapSmartFolderRows(rows: SmartFolderRow[]): Promise<Thread
         labelIds,
         fromName: r.from_name,
         fromAddress: r.from_address,
+        pickedMessageId: r.message_id,
       };
     }),
   );
