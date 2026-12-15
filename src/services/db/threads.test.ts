@@ -261,4 +261,24 @@ describe("threads service - folder-aware queries and recompute", () => {
       new Date(2025, 3, 1).getTime(),
     ]);
   });
+
+  it("filters unread and read threads in SQL inside getThreadsForAccount and getThreadsForCategory", async () => {
+    const { getThreadsForCategory } = await import("./threads");
+
+    mockDb.select.mockResolvedValueOnce([]);
+    await getThreadsForAccount("acc-1", "INBOX", 50, 0, undefined, "unread");
+    expect(mockDb.select.mock.calls[0]![0]).toContain("AND t.is_read = 0");
+
+    mockDb.select.mockResolvedValueOnce([]);
+    await getThreadsForAccount("acc-1", undefined, 50, 0, undefined, "read");
+    expect(mockDb.select.mock.calls[1]![0]).toContain("AND t.is_read = 1");
+
+    mockDb.select.mockResolvedValueOnce([]);
+    await getThreadsForCategory("acc-1", "Primary", 50, 0, undefined, "unread");
+    expect(mockDb.select.mock.calls[2]![0]).toContain("AND t.is_read = 0");
+
+    mockDb.select.mockResolvedValueOnce([]);
+    await getThreadsForCategory("acc-1", "Updates", 50, 0, undefined, "read");
+    expect(mockDb.select.mock.calls[3]![0]).toContain("AND t.is_read = 1");
+  });
 });

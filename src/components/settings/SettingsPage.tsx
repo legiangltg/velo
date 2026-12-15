@@ -5,7 +5,13 @@ import { navigateToLabel, navigateToSettings } from "@/router/navigate";
 import { useAccountStore } from "@/stores/accountStore";
 import { getSetting, setSetting, getSecureSetting, setSecureSetting } from "@/services/db/settings";
 import { PROVIDER_MODELS } from "@/services/ai/types";
-import { deleteAccount } from "@/services/db/accounts";
+import {
+  deleteAccount,
+  getAccount,
+  updateAccountOAuthCredentials,
+  type DbAccount,
+} from "@/services/db/accounts";
+import { THUNDERBIRD_MICROSOFT_CLIENT_ID } from "@/services/oauth/providers";
 import { removeClient, reauthorizeAccount } from "@/services/gmail/tokenManager";
 import { triggerSync, forceFullSync, resyncAccount } from "@/services/gmail/syncManager";
 import {
@@ -35,6 +41,8 @@ import {
   ChevronUp,
   ChevronDown,
   RotateCcw,
+  Eye,
+  EyeOff,
   type LucideIcon,
 } from "lucide-react";
 import { SignatureEditor } from "./SignatureEditor";
@@ -60,23 +68,76 @@ import { ALL_NAV_ITEMS } from "@/components/layout/Sidebar";
 import type { SidebarNavItem } from "@/stores/uiStore";
 import { Button } from "@/components/ui/Button";
 import { TextField } from "@/components/ui/TextField";
+import { SUPPORTED_LANGUAGES, useTranslation, type AppLanguage, type TranslationKey } from "@/i18n";
 import appIcon from "@/assets/icon.png";
 
 type SettingsTab = "general" | "notifications" | "composing" | "mail-rules" | "people" | "accounts" | "shortcuts" | "ai" | "about";
+export type AccountOAuthKind = "google" | "microsoft" | "yahoo" | null;
 
-const tabs: { id: SettingsTab; label: string; icon: LucideIcon }[] = [
-  { id: "general", label: "General", icon: Settings },
-  { id: "notifications", label: "Notifications", icon: Bell },
-  { id: "composing", label: "Composing", icon: PenLine },
-  { id: "mail-rules", label: "Mail Rules", icon: Filter },
-  { id: "people", label: "People", icon: Users },
-  { id: "accounts", label: "Accounts", icon: UserCircle },
-  { id: "shortcuts", label: "Shortcuts", icon: Keyboard },
-  { id: "ai", label: "AI", icon: Sparkles },
-  { id: "about", label: "About", icon: Info },
+export function getAccountOAuthKind(dbAccount: DbAccount | null): AccountOAuthKind {
+  if (!dbAccount || dbAccount.provider === "caldav") return null;
+  if (dbAccount.provider !== "imap") return "google";
+  if (dbAccount.auth_method !== "oauth2") return null;
+  const oauthProvider = dbAccount.oauth_provider?.toLowerCase() ?? "";
+  if (oauthProvider === "google") return "google";
+  if (oauthProvider === "yahoo") return "yahoo";
+  if (oauthProvider === "microsoft" || oauthProvider.startsWith("microsoft:")) return "microsoft";
+  return null;
+}
+
+function SecretTextField({
+  label,
+  value,
+  onChange,
+  placeholder,
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  placeholder?: string;
+}) {
+  const { t } = useTranslation();
+  const [visible, setVisible] = useState(false);
+  return (
+    <div className="relative">
+      <TextField
+        label={label}
+        size="md"
+        type={visible ? "text" : "password"}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+        autoComplete="off"
+        className="[&_input]:pr-9"
+      />
+      <button
+        type="button"
+        onClick={() => setVisible((v) => !v)}
+        aria-label={visible ? `${t("common.hide")} ${label}` : `${t("common.show")} ${label}`}
+        title={visible ? t("common.hide") : t("common.show")}
+        className="absolute right-2.5 bottom-2 text-text-tertiary hover:text-text-primary transition-colors"
+      >
+        {visible ? <EyeOff size={15} /> : <Eye size={15} />}
+      </button>
+    </div>
+  );
+}
+
+const tabs: { id: SettingsTab; labelKey: TranslationKey; icon: LucideIcon }[] = [
+  { id: "general", labelKey: "settings.tab.general", icon: Settings },
+  { id: "notifications", labelKey: "settings.tab.notifications", icon: Bell },
+  { id: "composing", labelKey: "settings.tab.composing", icon: PenLine },
+  { id: "mail-rules", labelKey: "settings.tab.mail-rules", icon: Filter },
+  { id: "people", labelKey: "settings.tab.people", icon: Users },
+  { id: "accounts", labelKey: "settings.tab.accounts", icon: UserCircle },
+  { id: "shortcuts", labelKey: "settings.tab.shortcuts", icon: Keyboard },
+  { id: "ai", labelKey: "settings.tab.ai", icon: Sparkles },
+  { id: "about", labelKey: "settings.tab.about", icon: Info },
 ];
 
 export function SettingsPage() {
+  const { t, language } = useTranslation();
+  const setLanguage = useUIStore((s) => s.setLanguage);
   const theme = useUIStore((s) => s.theme);
   const setTheme = useUIStore((s) => s.setTheme);
   const readingPanePosition = useUIStore((s) => s.readingPanePosition);
@@ -98,7 +159,10 @@ export function SettingsPage() {
   const reduceMotion = useUIStore((s) => s.reduceMotion);
   const setReduceMotion = useUIStore((s) => s.setReduceMotion);
   const accounts = useAccountStore((s) => s.accounts);
+  const activeAccountId = useAccountStore((s) => s.activeAccountId);
+  const setActiveAccount = useAccountStore((s) => s.setActiveAccount);
   const removeAccountFromStore = useAccountStore((s) => s.removeAccount);
+  const [selectedDbAccount, setSelectedDbAccount] = useState<DbAccount | null>(null);
   const { tab } = useParams({ strict: false }) as { tab?: string };
   const activeTab = (tab && tabs.some((t) => t.id === tab) ? tab : "general") as SettingsTab;
   const setActiveTab = (t: SettingsTab) => navigateToSettings(t);
@@ -111,6 +175,9 @@ export function SettingsPage() {
   const [msClientSecret, setMsClientSecret] = useState("");
   const [msTenantId, setMsTenantId] = useState("");
   const [msSettingsSaved, setMsSettingsSaved] = useState(false);
+  const [yahooClientId, setYahooClientId] = useState("");
+  const [yahooClientSecret, setYahooClientSecret] = useState("");
+  const [yahooSettingsSaved, setYahooSettingsSaved] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncPeriodDays, setSyncPeriodDays] = useState("365");
   const [blockRemoteImages, setBlockRemoteImages] = useState(true);
@@ -148,6 +215,16 @@ export function SettingsPage() {
   const [notifyCategories, setNotifyCategories] = useState<Set<string>>(() => new Set(["Primary"]));
   const [vipSenders, setVipSenders] = useState<{ email_address: string; display_name: string | null }[]>([]);
   const [newVipEmail, setNewVipEmail] = useState("");
+  const [appLockEnabled, setAppLockEnabledState] = useState(false);
+  const [appLockHasPin, setAppLockHasPin] = useState(false);
+  const [appLockHelloEnabled, setAppLockHelloEnabled] = useState(false);
+  const [appLockHelloAvailable, setAppLockHelloAvailable] = useState(false);
+  const [appLockTimeout, setAppLockTimeout] = useState(5);
+  const [showPinForm, setShowPinForm] = useState(false);
+  const [newPinValue, setNewPinValue] = useState("");
+  const [confirmPinValue, setConfirmPinValue] = useState("");
+  const [pinFormError, setPinFormError] = useState<string | null>(null);
+  const [pinSavedNotice, setPinSavedNotice] = useState(false);
 
   // Load settings from DB
   useEffect(() => {
@@ -156,16 +233,6 @@ export function SettingsPage() {
       setNotificationsEnabled(notif !== "false");
       const delay = await getSetting("undo_send_delay_seconds");
       setUndoSendDelay(delay ?? "5");
-      const id = await getSetting("google_client_id");
-      setClientId(id ?? "");
-      const secret = await getSecureSetting("google_client_secret");
-      setClientSecret(secret ?? "");
-      const savedMsId = await getSetting("microsoft_client_id");
-      setMsClientId(savedMsId ?? "");
-      const savedMsSecret = await getSecureSetting("microsoft_client_secret");
-      setMsClientSecret(savedMsSecret ?? "");
-      const savedMsTenant = await getSetting("microsoft_tenant_id");
-      setMsTenantId(savedMsTenant ?? "");
       const blockImg = await getSetting("block_remote_images");
       setBlockRemoteImages(blockImg !== "false");
       const phishingEnabled = await getSetting("phishing_detection_enabled");
@@ -251,6 +318,22 @@ export function SettingsPage() {
       } catch {
         // cache manager may not be available
       }
+
+      // Load App Lock configuration
+      try {
+        const { getAppLockConfig, checkWindowsHelloAvailable } = await import("@/services/security/appLock");
+        const [lockCfg, helloAvail] = await Promise.all([
+          getAppLockConfig(),
+          checkWindowsHelloAvailable(),
+        ]);
+        setAppLockEnabledState(lockCfg.enabled);
+        setAppLockHasPin(lockCfg.hasPin);
+        setAppLockHelloEnabled(lockCfg.windowsHelloEnabled);
+        setAppLockTimeout(lockCfg.timeoutMinutes);
+        setAppLockHelloAvailable(helloAvail);
+      } catch {
+        // ignore if appLock unavailable in tests
+      }
     }
     load();
   }, []);
@@ -266,26 +349,118 @@ export function SettingsPage() {
     await setSetting("undo_send_delay_seconds", value);
   }, []);
 
+  // Load OAuth credentials scoped to the selected account
+  const selectedAccountId = activeAccountId ?? accounts[0]?.id ?? null;
+  const selectedOAuthKind = getAccountOAuthKind(selectedDbAccount);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function loadAccountOAuth() {
+      if (!selectedAccountId) {
+        if (!cancelled) {
+          setSelectedDbAccount(null);
+          setClientId("");
+          setClientSecret("");
+          setMsClientId("");
+          setMsClientSecret("");
+          setMsTenantId("");
+          setYahooClientId("");
+          setYahooClientSecret("");
+        }
+        return;
+      }
+
+      setSelectedDbAccount((prev) => (prev?.id === selectedAccountId ? prev : null));
+      const dbAcct = await getAccount(selectedAccountId).catch(() => null);
+      if (cancelled) return;
+      setSelectedDbAccount(dbAcct);
+
+      const kind = getAccountOAuthKind(dbAcct);
+      if (kind === "google") {
+        const [savedId, savedSecret] = await Promise.all([
+          getSetting("google_client_id"),
+          getSecureSetting("google_client_secret"),
+        ]);
+        if (cancelled) return;
+        setClientId(dbAcct?.oauth_client_id?.trim() || savedId || "");
+        setClientSecret(dbAcct?.oauth_client_secret?.trim() || savedSecret || "");
+      } else if (kind === "microsoft") {
+        const [savedMsId, savedMsSecret, savedMsTenant] = await Promise.all([
+          getSetting("microsoft_client_id"),
+          getSecureSetting("microsoft_client_secret"),
+          getSetting("microsoft_tenant_id"),
+        ]);
+        if (cancelled) return;
+        const acctClientId = dbAcct?.oauth_client_id?.trim() ?? "";
+        const customAcctId =
+          acctClientId && acctClientId !== THUNDERBIRD_MICROSOFT_CLIENT_ID ? acctClientId : "";
+        const acctTenant = dbAcct?.oauth_provider?.startsWith("microsoft:")
+          ? dbAcct.oauth_provider.slice("microsoft:".length)
+          : "";
+        setMsClientId(customAcctId || savedMsId || "");
+        setMsClientSecret(dbAcct?.oauth_client_secret?.trim() || savedMsSecret || "");
+        setMsTenantId(acctTenant || savedMsTenant || "");
+      } else if (kind === "yahoo") {
+        setYahooClientId(dbAcct?.oauth_client_id?.trim() || "");
+        setYahooClientSecret(dbAcct?.oauth_client_secret?.trim() || "");
+      }
+    }
+    loadAccountOAuth();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedAccountId, accounts.length]);
+
   const handleSaveApiSettings = useCallback(async () => {
     const trimmedId = clientId.trim();
-    if (trimmedId) {
-      await setSetting("google_client_id", trimmedId);
-    }
     const trimmedSecret = clientSecret.trim();
+    await setSetting("google_client_id", trimmedId);
     if (trimmedSecret) {
       await setSecureSetting("google_client_secret", trimmedSecret);
+    } else {
+      await setSetting("google_client_secret", "");
+    }
+    if (selectedDbAccount?.provider === "imap" && selectedOAuthKind === "google") {
+      await updateAccountOAuthCredentials(selectedDbAccount.id, {
+        oauthClientId: trimmedId || null,
+        oauthClientSecret: trimmedSecret || null,
+      });
     }
     setApiSettingsSaved(true);
     setTimeout(() => setApiSettingsSaved(false), 2000);
-  }, [clientId, clientSecret]);
+  }, [clientId, clientSecret, selectedDbAccount, selectedOAuthKind]);
 
   const handleSaveMicrosoftSettings = useCallback(async () => {
-    await setSetting("microsoft_client_id", msClientId.trim());
-    await setSecureSetting("microsoft_client_secret", msClientSecret.trim());
-    await setSetting("microsoft_tenant_id", msTenantId.trim());
+    const trimmedId = msClientId.trim();
+    const trimmedSecret = msClientSecret.trim();
+    const trimmedTenant = msTenantId.trim();
+    await setSetting("microsoft_client_id", trimmedId);
+    if (trimmedSecret) {
+      await setSecureSetting("microsoft_client_secret", trimmedSecret);
+    } else {
+      await setSetting("microsoft_client_secret", "");
+    }
+    await setSetting("microsoft_tenant_id", trimmedTenant);
+    if (selectedDbAccount?.provider === "imap" && selectedOAuthKind === "microsoft") {
+      await updateAccountOAuthCredentials(selectedDbAccount.id, {
+        oauthProvider: trimmedTenant ? `microsoft:${trimmedTenant}` : "microsoft",
+        oauthClientId: trimmedId || THUNDERBIRD_MICROSOFT_CLIENT_ID,
+        oauthClientSecret: trimmedSecret || null,
+      });
+    }
     setMsSettingsSaved(true);
     setTimeout(() => setMsSettingsSaved(false), 2000);
-  }, [msClientId, msClientSecret, msTenantId]);
+  }, [msClientId, msClientSecret, msTenantId, selectedDbAccount, selectedOAuthKind]);
+
+  const handleSaveYahooSettings = useCallback(async () => {
+    if (!selectedDbAccount || selectedOAuthKind !== "yahoo") return;
+    await updateAccountOAuthCredentials(selectedDbAccount.id, {
+      oauthClientId: yahooClientId.trim() || null,
+      oauthClientSecret: yahooClientSecret.trim() || null,
+    });
+    setYahooSettingsSaved(true);
+    setTimeout(() => setYahooSettingsSaved(false), 2000);
+  }, [selectedDbAccount, selectedOAuthKind, yahooClientId, yahooClientSecret]);
 
   const handleManualSync = useCallback(async () => {
     const activeIds = accounts.filter((a) => a.isActive).map((a) => a.id);
@@ -388,11 +563,11 @@ export function SettingsPage() {
         <button
           onClick={() => navigateToLabel("inbox")}
           className="p-1.5 -ml-1 rounded-md text-text-secondary hover:text-text-primary hover:bg-bg-hover transition-colors"
-          title="Back to Inbox"
+          title={t("settings.backToInbox")}
         >
           <ArrowLeft size={18} />
         </button>
-        <h1 className="text-base font-semibold text-text-primary">Settings</h1>
+        <h1 className="text-base font-semibold text-text-primary">{t("settings.title")}</h1>
       </div>
 
       {/* Body: sidebar nav + content */}
@@ -413,7 +588,7 @@ export function SettingsPage() {
                 }`}
               >
                 <Icon size={15} className="shrink-0" />
-                {tab.label}
+                {t(tab.labelKey)}
               </button>
             );
           })}
@@ -426,7 +601,7 @@ export function SettingsPage() {
             {activeTabDef && (
               <div className="mb-6">
                 <h2 className="text-lg font-semibold text-text-primary">
-                  {activeTabDef.label}
+                  {t(activeTabDef.labelKey)}
                 </h2>
               </div>
             )}
@@ -434,8 +609,22 @@ export function SettingsPage() {
             <div className="space-y-8">
               {activeTab === "general" && (
                 <>
-                  <Section title="Appearance">
-                    <SettingRow label="Theme">
+                  <Section title={t("settings.general.appearance")}>
+                    <SettingRow label={t("settings.general.language")}>
+                      <select
+                        aria-label={t("settings.general.language")}
+                        value={language}
+                        onChange={(e) => setLanguage(e.target.value as AppLanguage)}
+                        className="w-48 bg-bg-tertiary text-text-primary text-sm px-3 py-1.5 rounded-md border border-border-primary focus:border-accent outline-none"
+                      >
+                        {SUPPORTED_LANGUAGES.map((lang) => (
+                          <option key={lang.id} value={lang.id}>
+                            {lang.label}
+                          </option>
+                        ))}
+                      </select>
+                    </SettingRow>
+                    <SettingRow label={t("settings.general.theme")}>
                       <select
                         value={theme}
                         onChange={(e) => {
@@ -445,12 +634,12 @@ export function SettingsPage() {
                         }}
                         className="w-48 bg-bg-tertiary text-text-primary text-sm px-3 py-1.5 rounded-md border border-border-primary focus:border-accent outline-none"
                       >
-                        <option value="system">System</option>
-                        <option value="light">Light</option>
-                        <option value="dark">Dark</option>
+                        <option value="system">{t("settings.general.themeSystem")}</option>
+                        <option value="light">{t("settings.general.themeLight")}</option>
+                        <option value="dark">{t("settings.general.themeDark")}</option>
                       </select>
                     </SettingRow>
-                    <SettingRow label="Reading pane">
+                    <SettingRow label={t("settings.general.readingPane")}>
                       <select
                         value={readingPanePosition}
                         onChange={(e) => {
@@ -458,12 +647,12 @@ export function SettingsPage() {
                         }}
                         className="w-48 bg-bg-tertiary text-text-primary text-sm px-3 py-1.5 rounded-md border border-border-primary focus:border-accent outline-none"
                       >
-                        <option value="right">Right</option>
-                        <option value="bottom">Bottom</option>
-                        <option value="hidden">Off</option>
+                        <option value="right">{t("settings.general.readingPaneRight")}</option>
+                        <option value="bottom">{t("settings.general.readingPaneBottom")}</option>
+                        <option value="hidden">{t("settings.general.readingPaneHidden")}</option>
                       </select>
                     </SettingRow>
-                    <SettingRow label="Email density">
+                    <SettingRow label={t("settings.general.emailDensity")}>
                       <select
                         value={emailDensity}
                         onChange={(e) => {
@@ -471,12 +660,12 @@ export function SettingsPage() {
                         }}
                         className="w-48 bg-bg-tertiary text-text-primary text-sm px-3 py-1.5 rounded-md border border-border-primary focus:border-accent outline-none"
                       >
-                        <option value="compact">Compact</option>
-                        <option value="default">Default</option>
-                        <option value="spacious">Spacious</option>
+                        <option value="compact">{t("settings.general.densityCompact")}</option>
+                        <option value="default">{t("settings.general.densityDefault")}</option>
+                        <option value="spacious">{t("settings.general.densitySpacious")}</option>
                       </select>
                     </SettingRow>
-                    <SettingRow label="Font size">
+                    <SettingRow label={t("settings.general.fontSize")}>
                       <select
                         value={fontScale}
                         onChange={(e) => {
@@ -484,13 +673,13 @@ export function SettingsPage() {
                         }}
                         className="w-48 bg-bg-tertiary text-text-primary text-sm px-3 py-1.5 rounded-md border border-border-primary focus:border-accent outline-none"
                       >
-                        <option value="small">Small</option>
-                        <option value="default">Default</option>
-                        <option value="large">Large</option>
-                        <option value="xlarge">Extra Large</option>
+                        <option value="small">{t("settings.general.fontSmall")}</option>
+                        <option value="default">{t("settings.general.fontDefault")}</option>
+                        <option value="large">{t("settings.general.fontLarge")}</option>
+                        <option value="xlarge">{t("settings.general.fontXlarge")}</option>
                       </select>
                     </SettingRow>
-                    <SettingRow label="Accent color">
+                    <SettingRow label={t("settings.general.accentColor")}>
                       <div className="flex items-center gap-2">
                         {COLOR_THEMES.map((t) => {
                           const isSelected = colorTheme === t.id;
@@ -519,7 +708,7 @@ export function SettingsPage() {
                         })}
                       </div>
                     </SettingRow>
-                    <SettingRow label="Inbox view mode">
+                    <SettingRow label={t("settings.general.inboxViewMode")}>
                       <select
                         value={inboxViewMode}
                         onChange={(e) => {
@@ -527,13 +716,13 @@ export function SettingsPage() {
                         }}
                         className="w-48 bg-bg-tertiary text-text-primary text-sm px-3 py-1.5 rounded-md border border-border-primary focus:border-accent outline-none"
                       >
-                        <option value="unified">Unified</option>
-                        <option value="split">Split (Categories)</option>
+                        <option value="unified">{t("settings.general.viewUnified")}</option>
+                        <option value="split">{t("settings.general.viewSplit")}</option>
                       </select>
                     </SettingRow>
                     <ToggleRow
-                      label="Reduce motion"
-                      description="Disable animated background effects (fixes flickering on some GPUs)"
+                      label={t("settings.general.reduceMotion")}
+                      description={t("settings.general.reduceMotionDesc")}
                       checked={reduceMotion}
                       onToggle={() => setReduceMotion(!reduceMotion)}
                     />
@@ -541,19 +730,19 @@ export function SettingsPage() {
 
                   <SidebarNavEditor />
 
-                  <Section title="Startup">
+                  <Section title={t("settings.general.startup")}>
                     <ToggleRow
-                      label="Launch at login"
-                      description="Start Velo automatically when you log in (minimized to tray)"
+                      label={t("settings.general.launchAtLogin")}
+                      description={t("settings.general.launchAtLoginDesc")}
                       checked={autostartEnabled}
                       onToggle={handleAutostartToggle}
                     />
                   </Section>
 
-                  <Section title="Privacy & Security">
+                  <Section title={t("settings.general.privacySecurity")}>
                     <ToggleRow
-                      label="Block remote images"
-                      description="Hides tracking pixels and remote images until you choose to load them"
+                      label={t("settings.general.blockRemoteImages")}
+                      description={t("settings.general.blockRemoteImagesDesc")}
                       checked={blockRemoteImages}
                       onToggle={async () => {
                         const newVal = !blockRemoteImages;
@@ -562,8 +751,8 @@ export function SettingsPage() {
                       }}
                     />
                     <ToggleRow
-                      label="Phishing link detection"
-                      description="Scan message links for phishing indicators and show warnings"
+                      label={t("settings.general.phishingDetection")}
+                      description={t("settings.general.phishingDetectionDesc")}
                       checked={phishingDetectionEnabled}
                       onToggle={async () => {
                         const newVal = !phishingDetectionEnabled;
@@ -572,7 +761,7 @@ export function SettingsPage() {
                       }}
                     />
                     {phishingDetectionEnabled && (
-                      <SettingRow label="Detection sensitivity">
+                      <SettingRow label={t("settings.general.detectionSensitivity")}>
                         <select
                           value={phishingSensitivity}
                           onChange={async (e) => {
@@ -582,20 +771,203 @@ export function SettingsPage() {
                           }}
                           className="w-48 bg-bg-tertiary text-text-primary text-sm px-3 py-1.5 rounded-md border border-border-primary focus:border-accent outline-none"
                         >
-                          <option value="low">Low (fewer warnings)</option>
-                          <option value="default">Default</option>
-                          <option value="high">High (more warnings)</option>
+                          <option value="low">{t("settings.general.sensitivityLow")}</option>
+                          <option value="default">{t("settings.general.sensitivityDefault")}</option>
+                          <option value="high">{t("settings.general.sensitivityHigh")}</option>
                         </select>
                       </SettingRow>
                     )}
                   </Section>
 
-                  <Section title="Storage">
+                  <Section title={t("appLock.section")}>
+                    <ToggleRow
+                      label={t("appLock.enableToggle")}
+                      description={t("appLock.enableDescription")}
+                      checked={appLockEnabled}
+                      onToggle={async () => {
+                        const { setAppLockEnabled } = await import("@/services/security/appLock");
+                        if (!appLockEnabled) {
+                          if (!appLockHasPin) {
+                            setShowPinForm(true);
+                            setPinFormError(null);
+                            return;
+                          }
+                          await setAppLockEnabled(true);
+                          setAppLockEnabledState(true);
+                        } else {
+                          await setAppLockEnabled(false);
+                          setAppLockEnabledState(false);
+                          setShowPinForm(false);
+                        }
+                        window.dispatchEvent(new Event("velo-app-lock-updated"));
+                      }}
+                    />
+
+                    {(showPinForm || (appLockEnabled && !appLockHasPin)) && (
+                      <div className="p-3 rounded-lg bg-bg-tertiary/60 border border-border-primary space-y-2.5">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <input
+                            type="password"
+                            inputMode="numeric"
+                            autoComplete="off"
+                            placeholder={t("appLock.newPin")}
+                            value={newPinValue}
+                            onChange={(e) => {
+                              setNewPinValue(e.target.value.replace(/\D/g, ""));
+                              setPinFormError(null);
+                            }}
+                            className="bg-bg-tertiary text-text-primary text-sm px-3 py-1.5 rounded-md border border-border-primary focus:border-accent outline-none"
+                          />
+                          <input
+                            type="password"
+                            inputMode="numeric"
+                            autoComplete="off"
+                            placeholder={t("appLock.confirmPin")}
+                            value={confirmPinValue}
+                            onChange={(e) => {
+                              setConfirmPinValue(e.target.value.replace(/\D/g, ""));
+                              setPinFormError(null);
+                            }}
+                            className="bg-bg-tertiary text-text-primary text-sm px-3 py-1.5 rounded-md border border-border-primary focus:border-accent outline-none"
+                          />
+                        </div>
+                        {pinFormError && (
+                          <p className="text-xs text-danger">{pinFormError}</p>
+                        )}
+                        <div className="flex items-center gap-2">
+                          <Button
+                            onClick={async () => {
+                              const { isValidPinFormat, setupAppLockPin } = await import("@/services/security/appLock");
+                              if (!isValidPinFormat(newPinValue)) {
+                                setPinFormError(t("appLock.pinInvalid"));
+                                return;
+                              }
+                              if (newPinValue !== confirmPinValue) {
+                                setPinFormError(t("appLock.pinMismatch"));
+                                return;
+                              }
+                              await setupAppLockPin(newPinValue);
+                              setAppLockHasPin(true);
+                              setAppLockEnabledState(true);
+                              setShowPinForm(false);
+                              setNewPinValue("");
+                              setConfirmPinValue("");
+                              setPinFormError(null);
+                              setPinSavedNotice(true);
+                              setTimeout(() => setPinSavedNotice(false), 2500);
+                              window.dispatchEvent(new Event("velo-app-lock-updated"));
+                            }}
+                          >
+                            {t("appLock.savePin")}
+                          </Button>
+                          <Button
+                            variant="secondary"
+                            onClick={() => {
+                              setShowPinForm(false);
+                              setNewPinValue("");
+                              setConfirmPinValue("");
+                              setPinFormError(null);
+                            }}
+                            className="bg-bg-tertiary text-text-primary border border-border-primary"
+                          >
+                            {t("appLock.cancel")}
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+
+                    {pinSavedNotice && (
+                      <p className="text-xs text-accent">{t("appLock.pinSaved")}</p>
+                    )}
+
+                    {appLockHasPin && (
+                      <>
+                        <ToggleRow
+                          label={t("appLock.windowsHelloToggle")}
+                          description={
+                            appLockHelloAvailable ? undefined : t("appLock.windowsHelloUnavailable")
+                          }
+                          checked={appLockHelloEnabled}
+                          onToggle={async () => {
+                            if (!appLockHelloAvailable && !appLockHelloEnabled) return;
+                            const { setAppLockWindowsHello } = await import("@/services/security/appLock");
+                            const next = !appLockHelloEnabled;
+                            await setAppLockWindowsHello(next);
+                            setAppLockHelloEnabled(next);
+                            window.dispatchEvent(new Event("velo-app-lock-updated"));
+                          }}
+                        />
+
+                        <SettingRow label={t("appLock.timeoutLabel")}>
+                          <select
+                            aria-label={t("appLock.timeoutLabel")}
+                            value={String(appLockTimeout)}
+                            onChange={async (e) => {
+                              const minutes = Number(e.target.value);
+                              const { setAppLockTimeoutMinutes } = await import("@/services/security/appLock");
+                              setAppLockTimeout(minutes);
+                              await setAppLockTimeoutMinutes(minutes);
+                              window.dispatchEvent(new Event("velo-app-lock-updated"));
+                            }}
+                            className="w-48 bg-bg-tertiary text-text-primary text-sm px-3 py-1.5 rounded-md border border-border-primary focus:border-accent outline-none"
+                          >
+                            <option value="-1">{t("appLock.timeoutStartupOnly")}</option>
+                            <option value="0">{t("appLock.timeoutImmediate")}</option>
+                            <option value="1">{t("appLock.timeout1m")}</option>
+                            <option value="5">{t("appLock.timeout5m")}</option>
+                            <option value="15">{t("appLock.timeout15m")}</option>
+                            <option value="30">{t("appLock.timeout30m")}</option>
+                          </select>
+                        </SettingRow>
+
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          <Button
+                            variant="secondary"
+                            onClick={() => {
+                              setShowPinForm(true);
+                              setPinFormError(null);
+                            }}
+                            className="bg-bg-tertiary text-text-primary border border-border-primary"
+                          >
+                            {t("appLock.changePin")}
+                          </Button>
+                          {appLockEnabled && (
+                            <Button
+                              variant="secondary"
+                              onClick={() => {
+                                window.dispatchEvent(new Event("velo-lock-app"));
+                              }}
+                              className="bg-bg-tertiary text-text-primary border border-border-primary"
+                            >
+                              {t("appLock.lockNow")}
+                            </Button>
+                          )}
+                          <Button
+                            variant="secondary"
+                            onClick={async () => {
+                              const { disableAndClearAppLock } = await import("@/services/security/appLock");
+                              await disableAndClearAppLock();
+                              setAppLockEnabledState(false);
+                              setAppLockHasPin(false);
+                              setAppLockHelloEnabled(false);
+                              setShowPinForm(false);
+                              window.dispatchEvent(new Event("velo-app-lock-updated"));
+                            }}
+                            className="bg-bg-tertiary text-danger border border-border-primary"
+                          >
+                            {t("appLock.removePin")}
+                          </Button>
+                        </div>
+                      </>
+                    )}
+                  </Section>
+
+                  <Section title={t("settings.general.storage")}>
                     <div className="flex items-center justify-between">
                       <div>
-                        <span className="text-sm text-text-secondary">Attachment cache</span>
+                        <span className="text-sm text-text-secondary">{t("settings.general.attachmentCache")}</span>
                         <p className="text-xs text-text-tertiary mt-0.5">
-                          {cacheSizeMb !== null ? `${cacheSizeMb} MB used` : "Calculating..."}
+                          {cacheSizeMb !== null ? t("settings.general.cacheUsed", { size: cacheSizeMb }) : t("settings.general.calculating")}
                         </p>
                       </div>
                       <Button
@@ -615,10 +987,10 @@ export function SettingsPage() {
                         disabled={clearingCache}
                         className="bg-bg-tertiary text-text-primary border border-border-primary"
                       >
-                        {clearingCache ? "Clearing..." : "Clear Cache"}
+                        {clearingCache ? t("settings.general.clearing") : t("settings.general.clearCache")}
                       </Button>
                     </div>
-                    <SettingRow label="Max cache size">
+                    <SettingRow label={t("settings.general.maxCacheSize")}>
                       <select
                         value={cacheMaxMb}
                         onChange={async (e) => {
@@ -641,15 +1013,15 @@ export function SettingsPage() {
 
               {activeTab === "notifications" && (
                 <>
-                  <Section title="Notifications">
+                  <Section title={t("settings.notifications.section")}>
                     <ToggleRow
-                      label="Enable notifications"
+                      label={t("settings.notifications.enable")}
                       checked={notificationsEnabled}
                       onToggle={handleNotificationsToggle}
                     />
                     <ToggleRow
-                      label="Smart notifications"
-                      description="Only notify for selected categories and VIP senders"
+                      label={t("settings.notifications.smart")}
+                      description={t("settings.notifications.smartDesc")}
                       checked={smartNotifications}
                       onToggle={async () => {
                         const newVal = !smartNotifications;
@@ -661,9 +1033,9 @@ export function SettingsPage() {
 
                   {smartNotifications && (
                     <>
-                      <Section title="Category Filters">
+                      <Section title={t("settings.notifications.categoryFilters")}>
                         <div>
-                          <span className="text-sm text-text-secondary">Notify for categories</span>
+                          <span className="text-sm text-text-secondary">{t("settings.notifications.notifyCategories")}</span>
                           <div className="flex flex-wrap gap-2 mt-2">
                             {(["Primary", "Updates", "Promotions", "Social", "Newsletters"] as const).map((cat) => (
                               <button
@@ -681,16 +1053,16 @@ export function SettingsPage() {
                                     : "bg-bg-tertiary text-text-tertiary border-border-primary hover:text-text-primary"
                                 }`}
                               >
-                                {cat}
+                                {t(`category.${cat}`)}
                               </button>
                             ))}
                           </div>
                         </div>
                       </Section>
 
-                      <Section title="VIP Senders">
+                      <Section title={t("settings.notifications.vipSenders")}>
                         <p className="text-xs text-text-tertiary mb-2">
-                          These senders always trigger notifications regardless of category
+                          {t("settings.notifications.vipDesc")}
                         </p>
                         <div className="space-y-1.5">
                           {vipSenders.map((vip) => (
@@ -708,7 +1080,7 @@ export function SettingsPage() {
                                 }}
                                 className="text-xs text-danger hover:text-danger/80 ml-2 shrink-0"
                               >
-                                Remove
+                                {t("common.remove")}
                               </button>
                             </div>
                           ))}
@@ -743,7 +1115,7 @@ export function SettingsPage() {
                             }}
                             disabled={!newVipEmail.trim()}
                           >
-                            Add
+                            {t("common.add")}
                           </Button>
                         </div>
                       </Section>
@@ -754,28 +1126,28 @@ export function SettingsPage() {
 
               {activeTab === "composing" && (
                 <>
-                  <Section title="Sending">
-                    <SettingRow label="Undo send delay">
+                  <Section title={t("settings.composing.sendingSection")}>
+                    <SettingRow label={t("settings.composing.undoSendDelay")}>
                       <select
                         value={undoSendDelay}
                         onChange={(e) => handleUndoDelayChange(e.target.value)}
                         className="w-48 bg-bg-tertiary text-text-primary text-sm px-3 py-1.5 rounded-md border border-border-primary focus:border-accent outline-none"
                       >
-                        <option value="5">5 seconds</option>
-                        <option value="10">10 seconds</option>
-                        <option value="30">30 seconds</option>
+                        <option value="5">{t("settings.composing.undoSendSeconds", { seconds: 5 })}</option>
+                        <option value="10">{t("settings.composing.undoSendSeconds", { seconds: 10 })}</option>
+                        <option value="30">{t("settings.composing.undoSendSeconds", { seconds: 30 })}</option>
                       </select>
                     </SettingRow>
                     <ToggleRow
-                      label="Send and archive"
-                      description="Automatically archive threads after sending a reply"
+                      label={t("settings.composing.sendAndArchive")}
+                      description={t("settings.composing.sendAndArchiveDescAlt")}
                       checked={sendAndArchive}
                       onToggle={() => setSendAndArchive(!sendAndArchive)}
                     />
                   </Section>
 
-                  <Section title="Behavior">
-                    <SettingRow label="Default reply action">
+                  <Section title={t("settings.composing.behaviorSection")}>
+                    <SettingRow label={t("settings.composing.defaultReplyAction")}>
                       <select
                         value={defaultReplyMode}
                         onChange={(e) => {
@@ -783,11 +1155,11 @@ export function SettingsPage() {
                         }}
                         className="w-48 bg-bg-tertiary text-text-primary text-sm px-3 py-1.5 rounded-md border border-border-primary focus:border-accent outline-none"
                       >
-                        <option value="reply">Reply</option>
-                        <option value="replyAll">Reply All</option>
+                        <option value="reply">{t("settings.composing.reply")}</option>
+                        <option value="replyAll">{t("settings.composing.replyAll")}</option>
                       </select>
                     </SettingRow>
-                    <SettingRow label="Mark as read">
+                    <SettingRow label={t("settings.composing.markAsRead")}>
                       <select
                         value={markAsReadBehavior}
                         onChange={(e) => {
@@ -795,18 +1167,18 @@ export function SettingsPage() {
                         }}
                         className="w-48 bg-bg-tertiary text-text-primary text-sm px-3 py-1.5 rounded-md border border-border-primary focus:border-accent outline-none"
                       >
-                        <option value="instant">Instantly</option>
-                        <option value="2s">After 2 seconds</option>
-                        <option value="manual">Manually</option>
+                        <option value="instant">{t("settings.composing.markReadInstant")}</option>
+                        <option value="2s">{t("settings.composing.markRead2s")}</option>
+                        <option value="manual">{t("settings.composing.markReadManual")}</option>
                       </select>
                     </SettingRow>
                   </Section>
 
-                  <Section title="Signatures">
+                  <Section title={t("settings.composing.signatures")}>
                     <SignatureEditor />
                   </Section>
 
-                  <Section title="Templates">
+                  <Section title={t("settings.composing.templatesTitle")}>
                     <TemplateEditor />
                   </Section>
                 </>
@@ -814,38 +1186,38 @@ export function SettingsPage() {
 
               {activeTab === "mail-rules" && (
                 <>
-                  <Section title="Labels">
+                  <Section title={t("settings.rules.labels")}>
                     <p className="text-xs text-text-tertiary mb-3">
-                      Create, rename, recolor, delete, or reorder your Gmail labels.
+                      {t("settings.rules.labelsDesc")}
                     </p>
                     <LabelEditor />
                   </Section>
 
-                  <Section title="Filters">
+                  <Section title={t("settings.rules.filters")}>
                     <p className="text-xs text-text-tertiary mb-3">
-                      Filters automatically apply actions to new incoming emails during sync.
+                      {t("settings.rules.filtersDesc")}
                     </p>
                     <FilterEditor />
                   </Section>
 
-                  <Section title="Smart Labels">
+                  <Section title={t("settings.rules.smartLabels")}>
                     <p className="text-xs text-text-tertiary mb-3">
-                      Describe what emails should get a label using plain English. AI automatically labels matching emails during sync.
+                      {t("settings.rules.smartLabelsDesc")}
                     </p>
                     <SmartLabelEditor />
                   </Section>
 
-                  <Section title="Smart Folders">
+                  <Section title={t("settings.rules.smartFolders")}>
                     <p className="text-xs text-text-tertiary mb-3">
-                      Smart folders are saved searches that automatically show matching emails. Use search operators like <code className="bg-bg-tertiary px-1 rounded">is:unread</code>, <code className="bg-bg-tertiary px-1 rounded">from:</code>, <code className="bg-bg-tertiary px-1 rounded">has:attachment</code>, <code className="bg-bg-tertiary px-1 rounded">after:</code>.
+                      {t("settings.rules.smartFoldersDescPrefix")}
+                      <code className="bg-bg-tertiary px-1 rounded">is:unread</code>, <code className="bg-bg-tertiary px-1 rounded">from:</code>, <code className="bg-bg-tertiary px-1 rounded">has:attachment</code>, <code className="bg-bg-tertiary px-1 rounded">after:</code>.
                     </p>
                     <SmartFolderEditor />
                   </Section>
 
-                  <Section title="Quick Steps">
+                  <Section title={t("settings.rules.quickSteps")}>
                     <p className="text-xs text-text-tertiary mb-3">
-                      Quick steps let you chain multiple actions together into a single click.
-                      Apply them from the right-click menu on any thread.
+                      {t("settings.rules.quickStepsDesc")}
                     </p>
                     <QuickStepEditor />
                   </Section>
@@ -854,16 +1226,16 @@ export function SettingsPage() {
 
               {activeTab === "people" && (
                 <>
-                  <Section title="Contacts">
+                  <Section title={t("settings.people.contacts")}>
                     <p className="text-xs text-text-tertiary mb-3">
-                      Contacts are automatically added when you send or receive emails. Edit display names or remove contacts below.
+                      {t("settings.people.contactsDesc")}
                     </p>
                     <ContactEditor />
                   </Section>
 
-                  <Section title="Subscriptions">
+                  <Section title={t("settings.people.subscriptions")}>
                     <p className="text-xs text-text-tertiary mb-3">
-                      View all detected newsletter and promotional senders. Unsubscribe using RFC 8058 one-click POST, mailto, or browser fallback.
+                      {t("settings.people.subscriptionsDesc")}
                     </p>
                     <SubscriptionManager />
                   </Section>
@@ -872,19 +1244,25 @@ export function SettingsPage() {
 
               {activeTab === "accounts" && (
                 <>
-                  <Section title="Mail Accounts">
+                  <Section title={t("settings.accounts.mailAccounts")}>
                     {accounts.filter((a) => a.provider !== "caldav").length === 0 ? (
                       <p className="text-sm text-text-tertiary">
-                        No mail accounts connected
+                        {t("settings.accounts.noMailAccounts")}
                       </p>
                     ) : (
                       <div className="space-y-2">
                         {accounts.filter((a) => a.provider !== "caldav").map((account) => {
                           const providerLabel = account.provider === "imap" ? "IMAP" : "Gmail";
+                          const isSelected = account.id === selectedAccountId;
                           return (
                             <div
                               key={account.id}
-                              className="flex items-center justify-between py-2.5 px-4 bg-bg-secondary rounded-lg"
+                              onClick={() => setActiveAccount(account.id)}
+                              className={`flex items-center justify-between py-2.5 px-4 rounded-lg cursor-pointer border transition-colors ${
+                                isSelected
+                                  ? "bg-accent/5 border-accent/40"
+                                  : "bg-bg-secondary border-transparent hover:bg-bg-hover/60"
+                              }`}
                             >
                               <div>
                                 <div className="text-sm font-medium text-text-primary flex items-center gap-2">
@@ -892,37 +1270,42 @@ export function SettingsPage() {
                                   <span className="text-[0.6rem] font-medium px-1.5 py-0.5 rounded-full bg-bg-tertiary text-text-tertiary">
                                     {providerLabel}
                                   </span>
+                                  {isSelected && (
+                                    <span className="text-[0.6rem] font-medium px-1.5 py-0.5 rounded-full bg-accent/15 text-accent">
+                                      {t("settings.accounts.selected")}
+                                    </span>
+                                  )}
                                 </div>
                                 <div className="text-xs text-text-tertiary">
                                   {account.email}
                                 </div>
                               </div>
-                              <div className="flex items-center gap-3">
+                              <div className="flex items-center gap-3" onClick={(e) => e.stopPropagation()}>
                                 <button
                                   onClick={() => handleReauthorizeAccount(account.id, account.email)}
                                   disabled={reauthStatus[account.id] === "authorizing"}
                                   className="text-xs text-accent hover:text-accent-hover transition-colors disabled:opacity-50"
                                 >
-                                  {reauthStatus[account.id] === "authorizing" && "Waiting..."}
-                                  {reauthStatus[account.id] === "done" && "Done!"}
-                                  {reauthStatus[account.id] === "error" && "Failed"}
-                                  {(!reauthStatus[account.id] || reauthStatus[account.id] === "idle") && "Re-authorize"}
+                                  {reauthStatus[account.id] === "authorizing" && t("settings.accounts.waiting")}
+                                  {reauthStatus[account.id] === "done" && t("settings.accounts.authorized")}
+                                  {reauthStatus[account.id] === "error" && t("settings.accounts.failed")}
+                                  {(!reauthStatus[account.id] || reauthStatus[account.id] === "idle") && t("settings.accounts.reauthorize")}
                                 </button>
                                 <button
                                   onClick={() => handleResyncAccount(account.id)}
                                   disabled={resyncStatus[account.id] === "syncing"}
                                   className="text-xs text-accent hover:text-accent-hover transition-colors disabled:opacity-50"
                                 >
-                                  {resyncStatus[account.id] === "syncing" && "Resyncing..."}
-                                  {resyncStatus[account.id] === "done" && "Done!"}
-                                  {resyncStatus[account.id] === "error" && "Failed"}
-                                  {(!resyncStatus[account.id] || resyncStatus[account.id] === "idle") && "Resync"}
+                                  {resyncStatus[account.id] === "syncing" && t("settings.accounts.resyncing")}
+                                  {resyncStatus[account.id] === "done" && t("settings.accounts.authorized")}
+                                  {resyncStatus[account.id] === "error" && t("settings.accounts.failed")}
+                                  {(!resyncStatus[account.id] || resyncStatus[account.id] === "idle") && t("settings.accounts.resync")}
                                 </button>
                                 <button
                                   onClick={() => handleRemoveAccount(account.id)}
                                   className="text-xs text-danger hover:text-danger/80 transition-colors"
                                 >
-                                  Remove
+                                  {t("settings.accounts.remove")}
                                 </button>
                               </div>
                             </div>
@@ -933,113 +1316,177 @@ export function SettingsPage() {
                   </Section>
 
                   {accounts.some((a) => a.provider === "caldav") && (
-                    <Section title="Calendar Accounts">
+                    <Section title={t("settings.accounts.calendarAccounts")}>
                       <div className="space-y-2">
-                        {accounts.filter((a) => a.provider === "caldav").map((account) => (
-                          <div
-                            key={account.id}
-                            className="flex items-center justify-between py-2.5 px-4 bg-bg-secondary rounded-lg"
-                          >
-                            <div>
-                              <div className="text-sm font-medium text-text-primary flex items-center gap-2">
-                                {account.displayName ?? account.email}
-                                <span className="text-[0.6rem] font-medium px-1.5 py-0.5 rounded-full bg-accent/10 text-accent">
-                                  CalDAV
-                                </span>
-                              </div>
-                              <div className="text-xs text-text-tertiary">
-                                {account.email}
-                              </div>
-                            </div>
-                            <button
-                              onClick={() => handleRemoveAccount(account.id)}
-                              className="text-xs text-danger hover:text-danger/80 transition-colors"
+                        {accounts.filter((a) => a.provider === "caldav").map((account) => {
+                          const isSelected = account.id === selectedAccountId;
+                          return (
+                            <div
+                              key={account.id}
+                              onClick={() => setActiveAccount(account.id)}
+                              className={`flex items-center justify-between py-2.5 px-4 rounded-lg cursor-pointer border transition-colors ${
+                                isSelected
+                                  ? "bg-accent/5 border-accent/40"
+                                  : "bg-bg-secondary border-transparent hover:bg-bg-hover/60"
+                              }`}
                             >
-                              Remove
-                            </button>
-                          </div>
-                        ))}
+                              <div>
+                                <div className="text-sm font-medium text-text-primary flex items-center gap-2">
+                                  {account.displayName ?? account.email}
+                                  <span className="text-[0.6rem] font-medium px-1.5 py-0.5 rounded-full bg-accent/10 text-accent">
+                                    CalDAV
+                                  </span>
+                                  {isSelected && (
+                                    <span className="text-[0.6rem] font-medium px-1.5 py-0.5 rounded-full bg-accent/15 text-accent">
+                                      {t("settings.accounts.selected")}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-xs text-text-tertiary">
+                                  {account.email}
+                                </div>
+                              </div>
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleRemoveAccount(account.id);
+                                }}
+                                className="text-xs text-danger hover:text-danger/80 transition-colors"
+                              >
+                                {t("settings.accounts.remove")}
+                              </button>
+                            </div>
+                          );
+                        })}
                       </div>
                     </Section>
                   )}
 
-                  <SendAsAliasesSection />
+                  {selectedOAuthKind === "google" && selectedDbAccount?.provider !== "imap" && (
+                    <SendAsAliasesSection accountId={selectedDbAccount?.id ?? null} />
+                  )}
 
-                  <ImapCalDavSection />
+                  <AccountCalDavSection
+                    account={selectedDbAccount}
+                    onSaved={async () => {
+                      if (!selectedAccountId) return;
+                      const refreshed = await getAccount(selectedAccountId).catch(() => null);
+                      if (refreshed) setSelectedDbAccount(refreshed);
+                    }}
+                  />
 
-                  <Section title="Google API">
-                    <div className="space-y-3">
-                      <TextField
-                        label="Client ID"
-                        size="md"
-                        type="text"
-                        value={clientId}
-                        onChange={(e) => setClientId(e.target.value)}
-                        placeholder="Google OAuth Client ID"
-                      />
-                      <TextField
-                        label="Client Secret"
-                        size="md"
-                        type="password"
-                        value={clientSecret}
-                        onChange={(e) => setClientSecret(e.target.value)}
-                        placeholder="Google OAuth Client Secret"
-                      />
-                      <Button
-                        variant="primary"
-                        size="md"
-                        onClick={handleSaveApiSettings}
-                        disabled={!clientId.trim()}
-                      >
-                        {apiSettingsSaved ? "Saved!" : "Save"}
-                      </Button>
-                    </div>
-                  </Section>
+                  {selectedOAuthKind === "google" && (
+                    <Section title={`Google API — ${selectedDbAccount?.email ?? ""}`}>
+                      <p className="text-xs text-text-tertiary mb-3">
+                        {t("settings.accounts.googleOAuthDesc")}
+                        <code className="bg-bg-tertiary px-1 rounded">http://127.0.0.1:17248</code>).
+                      </p>
+                      <div className="space-y-3">
+                        <TextField
+                          label={t("settings.accounts.clientId")}
+                          size="md"
+                          type="text"
+                          value={clientId}
+                          onChange={(e) => setClientId(e.target.value)}
+                          placeholder="Google OAuth Client ID"
+                          autoComplete="off"
+                        />
+                        <SecretTextField
+                          label={t("settings.accounts.clientSecret")}
+                          value={clientSecret}
+                          onChange={setClientSecret}
+                          placeholder="Google OAuth Client Secret"
+                        />
+                        <Button
+                          variant="primary"
+                          size="md"
+                          onClick={handleSaveApiSettings}
+                        >
+                          {apiSettingsSaved ? t("settings.accounts.savedSuccess") : t("common.save")}
+                        </Button>
+                      </div>
+                    </Section>
+                  )}
 
-                  <Section title="Microsoft / Exchange Online OAuth">
-                    <p className="text-xs text-text-tertiary mb-3">
-                      Leave Client ID blank to use the built-in Thunderbird-style Microsoft OAuth2 sign-in. Set a custom Azure App Registration Client ID or Tenant ID below for private/enterprise apps (redirect URI:{" "}
-                      <code className="bg-bg-tertiary px-1 rounded">http://127.0.0.1:17248</code>).
-                    </p>
-                    <div className="space-y-3">
-                      <TextField
-                        label="Client ID (optional)"
-                        size="md"
-                        type="text"
-                        value={msClientId}
-                        onChange={(e) => setMsClientId(e.target.value)}
-                        placeholder="Leave blank for default Thunderbird-style sign-in"
-                      />
-                      <TextField
-                        label="Client Secret (optional)"
-                        size="md"
-                        type="password"
-                        value={msClientSecret}
-                        onChange={(e) => setMsClientSecret(e.target.value)}
-                        placeholder="Only needed for confidential Web apps"
-                      />
-                      <TextField
-                        label="Tenant ID (optional)"
-                        size="md"
-                        type="text"
-                        value={msTenantId}
-                        onChange={(e) => setMsTenantId(e.target.value)}
-                        placeholder="common (default), organizations, or Tenant GUID"
-                      />
-                      <Button
-                        variant="primary"
-                        size="md"
-                        onClick={handleSaveMicrosoftSettings}
-                      >
-                        {msSettingsSaved ? "Saved!" : "Save"}
-                      </Button>
-                    </div>
-                  </Section>
+                  {selectedOAuthKind === "microsoft" && (
+                    <Section title={`Microsoft / Exchange Online OAuth — ${selectedDbAccount?.email ?? ""}`}>
+                      <p className="text-xs text-text-tertiary mb-3">
+                        {t("settings.accounts.msOAuthDesc")}
+                        <code className="bg-bg-tertiary px-1 rounded">http://127.0.0.1:17248</code>).
+                      </p>
+                      <div className="space-y-3">
+                        <TextField
+                          label={t("settings.accounts.clientIdOptional")}
+                          size="md"
+                          type="text"
+                          value={msClientId}
+                          onChange={(e) => setMsClientId(e.target.value)}
+                          placeholder="Leave blank for default Thunderbird-style sign-in"
+                          autoComplete="off"
+                        />
+                        <SecretTextField
+                          label={t("settings.accounts.clientSecretOptional")}
+                          value={msClientSecret}
+                          onChange={setMsClientSecret}
+                          placeholder="Only needed for confidential Web apps"
+                        />
+                        <TextField
+                          label={t("settings.accounts.tenantIdOptional")}
+                          size="md"
+                          type="text"
+                          value={msTenantId}
+                          onChange={(e) => setMsTenantId(e.target.value)}
+                          placeholder="common (default), organizations, or Tenant GUID"
+                          autoComplete="off"
+                        />
+                        <Button
+                          variant="primary"
+                          size="md"
+                          onClick={handleSaveMicrosoftSettings}
+                        >
+                          {msSettingsSaved ? t("settings.accounts.savedSuccess") : t("common.save")}
+                        </Button>
+                      </div>
+                    </Section>
+                  )}
 
-                  <Section title="Sync">
+                  {selectedOAuthKind === "yahoo" && (
+                    <Section title={`Yahoo OAuth — ${selectedDbAccount?.email ?? ""}`}>
+                      <p className="text-xs text-text-tertiary mb-3">
+                        {t("settings.accounts.yahooOAuthDesc")}
+                        <code className="bg-bg-tertiary px-1 rounded">http://127.0.0.1:17248</code>).
+                      </p>
+                      <div className="space-y-3">
+                        <TextField
+                          label={t("settings.accounts.clientId")}
+                          size="md"
+                          type="text"
+                          value={yahooClientId}
+                          onChange={(e) => setYahooClientId(e.target.value)}
+                          placeholder="Yahoo app Client ID"
+                          autoComplete="off"
+                        />
+                        <SecretTextField
+                          label={t("settings.accounts.clientSecretOptional")}
+                          value={yahooClientSecret}
+                          onChange={setYahooClientSecret}
+                          placeholder="Leave blank for public clients"
+                        />
+                        <Button
+                          variant="primary"
+                          size="md"
+                          onClick={handleSaveYahooSettings}
+                        >
+                          {yahooSettingsSaved ? t("settings.accounts.savedSuccess") : t("common.save")}
+                        </Button>
+                      </div>
+                    </Section>
+                  )}
+
+                  <Section title={t("settings.accounts.sync")}>
                     <div className="flex items-center justify-between">
                       <span className="text-sm text-text-secondary">
-                        Check for new mail
+                        {t("settings.accounts.checkNewMail")}
                       </span>
                       <Button
                         variant="primary"
@@ -1048,16 +1495,16 @@ export function SettingsPage() {
                         onClick={handleManualSync}
                         disabled={isSyncing || accounts.length === 0}
                       >
-                        {isSyncing ? "Syncing..." : "Sync now"}
+                        {isSyncing ? t("syncModal.syncing") : t("settings.accounts.syncNow")}
                       </Button>
                     </div>
                     <div className="flex items-center justify-between">
                       <div>
                         <span className="text-sm text-text-secondary">
-                          Full resync
+                          {t("settings.accounts.fullResync")}
                         </span>
                         <p className="text-xs text-text-tertiary mt-0.5">
-                          Re-download all emails from scratch
+                          {t("settings.accounts.fullResyncDesc")}
                         </p>
                       </div>
                       <Button
@@ -1068,13 +1515,13 @@ export function SettingsPage() {
                         disabled={isSyncing || accounts.length === 0}
                         className="bg-bg-tertiary text-text-primary border border-border-primary"
                       >
-                        {isSyncing ? "Syncing..." : "Full resync"}
+                        {isSyncing ? t("syncModal.syncing") : t("settings.accounts.fullResync")}
                       </Button>
                     </div>
                   </Section>
 
-                  <Section title="Sync Period">
-                    <SettingRow label="Sync emails from">
+                  <Section title={t("settings.accounts.syncPeriodTitle")}>
+                    <SettingRow label={t("settings.accounts.syncEmailsFrom")}>
                       <select
                         value={syncPeriodDays}
                         onChange={async (e) => {
@@ -1084,16 +1531,16 @@ export function SettingsPage() {
                         }}
                         className="w-48 bg-bg-tertiary text-text-primary text-sm px-3 py-1.5 rounded-md border border-border-primary focus:border-accent outline-none"
                       >
-                        <option value="30">Last 30 days</option>
-                        <option value="90">Last 90 days</option>
-                        <option value="180">Last 180 days</option>
-                        <option value="365">Last 1 year</option>
-                        <option value="730">Last 2 years</option>
-                        <option value="0">All time</option>
+                        <option value="30">{t("settings.accounts.syncLast30Days")}</option>
+                        <option value="90">{t("settings.accounts.syncLast90Days")}</option>
+                        <option value="180">{t("settings.accounts.syncLast180Days")}</option>
+                        <option value="365">{t("settings.accounts.syncLast1Year")}</option>
+                        <option value="730">{t("settings.accounts.syncLast2Years")}</option>
+                        <option value="0">{t("settings.accounts.syncAllTime")}</option>
                       </select>
                     </SettingRow>
                     <p className="text-xs text-text-tertiary">
-                      Changes apply on the next full resync.
+                      {t("settings.accounts.syncPeriodNote")}
                     </p>
                   </Section>
 
@@ -1109,11 +1556,11 @@ export function SettingsPage() {
 
               {activeTab === "ai" && (
                 <>
-                  <Section title="Provider">
+                  <Section title={t("settings.ai.providerSection")}>
                     <p className="text-xs text-text-tertiary mb-3">
-                      Choose which AI provider to use for summarization, compose assistance, and smart categorization.
+                      {t("settings.ai.providerDesc")}
                     </p>
-                    <SettingRow label="AI Provider">
+                    <SettingRow label={t("settings.ai.providerLabel")}>
                       <select
                         value={aiProvider}
                         onChange={async (e) => {
@@ -1143,17 +1590,17 @@ export function SettingsPage() {
                   </Section>
 
                   {aiProvider === "ollama" ? (
-                    <Section title="Local Server">
+                    <Section title={t("settings.ai.localServer")}>
                       <div className="space-y-3">
                         <TextField
-                          label="Server URL"
+                          label={t("settings.ai.serverUrl")}
                           size="md"
                           value={ollamaServerUrl}
                           onChange={(e) => setOllamaServerUrl(e.target.value)}
                           placeholder="http://localhost:11434"
                         />
                         <TextField
-                          label="Model Name"
+                          label={t("settings.ai.modelName")}
                           size="md"
                           value={ollamaModel}
                           onChange={(e) => setOllamaModel(e.target.value)}
@@ -1173,7 +1620,7 @@ export function SettingsPage() {
                             }}
                             disabled={!ollamaServerUrl.trim() || !ollamaModel.trim()}
                           >
-                            {aiKeySaved ? "Saved!" : "Save"}
+                            {aiKeySaved ? t("settings.accounts.savedSuccess") : t("common.save")}
                           </Button>
                           <Button
                             variant="secondary"
@@ -1194,19 +1641,19 @@ export function SettingsPage() {
                             disabled={!ollamaServerUrl.trim() || !ollamaModel.trim() || aiTesting}
                             className="bg-bg-tertiary text-text-primary border border-border-primary"
                           >
-                            {aiTesting ? "Testing..." : "Test Connection"}
+                            {aiTesting ? t("settings.ai.testing") : t("settings.ai.testConnection")}
                           </Button>
                           {aiTestResult === "success" && (
-                            <span className="text-xs text-success">Connected!</span>
+                            <span className="text-xs text-success">{t("settings.ai.connected")}</span>
                           )}
                           {aiTestResult === "fail" && (
-                            <span className="text-xs text-danger">Connection failed</span>
+                            <span className="text-xs text-danger">{t("settings.ai.connectionFailed")}</span>
                           )}
                         </div>
                       </div>
                     </Section>
                   ) : (
-                    <Section title="API Key">
+                    <Section title={t("settings.ai.apiKeySection")}>
                       <div className="space-y-3">
                         <TextField
                           label={
@@ -1236,7 +1683,7 @@ export function SettingsPage() {
                             : "AI..."
                           }
                         />
-                        <SettingRow label="Model">
+                        <SettingRow label={t("settings.ai.modelLabel")}>
                           <select
                             value={
                               aiProvider === "claude" ? claudeModel
@@ -1298,7 +1745,7 @@ export function SettingsPage() {
                               : geminiApiKey.trim())
                             }
                           >
-                            {aiKeySaved ? "Saved!" : "Save Key"}
+                            {aiKeySaved ? t("settings.accounts.savedSuccess") : t("settings.ai.saveKey")}
                           </Button>
                           <Button
                             variant="secondary"
@@ -1324,23 +1771,23 @@ export function SettingsPage() {
                             }
                             className="bg-bg-tertiary text-text-primary border border-border-primary"
                           >
-                            {aiTesting ? "Testing..." : "Test Connection"}
+                            {aiTesting ? t("settings.ai.testing") : t("settings.ai.testConnection")}
                           </Button>
                           {aiTestResult === "success" && (
-                            <span className="text-xs text-success">Connected!</span>
+                            <span className="text-xs text-success">{t("settings.ai.connected")}</span>
                           )}
                           {aiTestResult === "fail" && (
-                            <span className="text-xs text-danger">Connection failed</span>
+                            <span className="text-xs text-danger">{t("settings.ai.connectionFailed")}</span>
                           )}
                         </div>
                       </div>
                     </Section>
                   )}
 
-                  <Section title="Features">
+                  <Section title={t("settings.ai.featuresSection")}>
                     <ToggleRow
-                      label="Enable AI features"
-                      description="Master toggle for all AI functionality"
+                      label={t("settings.ai.enableAi")}
+                      description={t("settings.ai.enableAiDesc")}
                       checked={aiEnabled}
                       onToggle={async () => {
                         const newVal = !aiEnabled;
@@ -1349,8 +1796,8 @@ export function SettingsPage() {
                       }}
                     />
                     <ToggleRow
-                      label="Auto-categorize inbox"
-                      description="Use AI to refine rule-based categorization"
+                      label={t("settings.ai.autoCategorize")}
+                      description={t("settings.ai.autoCategorizeDesc")}
                       checked={aiAutoCategorize}
                       onToggle={async () => {
                         const newVal = !aiAutoCategorize;
@@ -1359,8 +1806,8 @@ export function SettingsPage() {
                       }}
                     />
                     <ToggleRow
-                      label="Auto-summarize threads"
-                      description="Show AI summaries on multi-message threads"
+                      label={t("settings.ai.autoSummarize")}
+                      description={t("settings.ai.autoSummarizeDesc")}
                       checked={aiAutoSummarize}
                       onToggle={async () => {
                         const newVal = !aiAutoSummarize;
@@ -1370,10 +1817,10 @@ export function SettingsPage() {
                     />
                   </Section>
 
-                  <Section title="Auto-Draft Replies">
+                  <Section title={t("settings.ai.autoDraftSection")}>
                     <ToggleRow
-                      label="Auto-draft replies"
-                      description="Pre-populate the reply editor with an AI-generated draft"
+                      label={t("settings.ai.autoDraftSection")}
+                      description={t("settings.ai.autoDraftDesc")}
                       checked={aiAutoDraftEnabled}
                       onToggle={async () => {
                         const newVal = !aiAutoDraftEnabled;
@@ -1382,8 +1829,8 @@ export function SettingsPage() {
                       }}
                     />
                     <ToggleRow
-                      label="Learn writing style"
-                      description="Analyze your sent emails to match your tone and voice"
+                      label={t("settings.ai.learnStyle")}
+                      description={t("settings.ai.learnStyleDesc")}
                       checked={aiWritingStyleEnabled}
                       onToggle={async () => {
                         const newVal = !aiWritingStyleEnabled;
@@ -1394,9 +1841,9 @@ export function SettingsPage() {
                     {aiWritingStyleEnabled && (
                       <div className="flex items-center justify-between">
                         <div>
-                          <span className="text-sm text-text-secondary">Writing style profile</span>
+                          <span className="text-sm text-text-secondary">{t("settings.ai.styleProfile")}</span>
                           <p className="text-xs text-text-tertiary mt-0.5">
-                            Reanalyze your writing style from recent sent emails
+                            {t("settings.ai.styleProfileDesc")}
                           </p>
                         </div>
                         <Button
@@ -1422,24 +1869,24 @@ export function SettingsPage() {
                           disabled={styleAnalyzing}
                           className="bg-bg-tertiary text-text-primary border border-border-primary"
                         >
-                          {styleAnalyzing ? "Analyzing..." : styleAnalyzeDone ? "Done!" : "Reanalyze"}
+                          {styleAnalyzing ? t("settings.ai.analyzing") : styleAnalyzeDone ? t("settings.accounts.authorized") : t("settings.ai.reanalyze")}
                         </Button>
                       </div>
                     )}
                   </Section>
 
-                  <Section title="Categories">
+                  <Section title={t("settings.ai.categoriesSection")}>
                     <p className="text-xs text-text-tertiary mb-1">
-                      Incoming emails are automatically sorted using rule-based heuristics (Gmail labels, sender domain, headers). When AI is enabled, it refines results for better accuracy.
+                      {t("settings.ai.categoriesDesc1")}
                     </p>
                     <p className="text-xs text-text-tertiary mb-3">
-                      Enable auto-archive to skip the inbox for specific categories.
+                      {t("settings.ai.categoriesDesc2")}
                     </p>
                     {(["Updates", "Promotions", "Social", "Newsletters"] as const).map((cat) => (
                       <ToggleRow
                         key={cat}
-                        label={`Auto-archive ${cat}`}
-                        description={`Skip inbox for ${cat.toLowerCase()} emails`}
+                        label={t("settings.ai.autoArchiveCat", { category: t(`category.${cat}`) })}
+                        description={t("settings.ai.skipInboxCat", { category: t(`category.${cat}`).toLowerCase() })}
                         checked={autoArchiveCategories.has(cat)}
                         onToggle={async () => {
                           const next = new Set(autoArchiveCategories);
@@ -1452,9 +1899,9 @@ export function SettingsPage() {
                     ))}
                   </Section>
 
-                  <Section title="Bundling & Delivery Schedules">
+                  <Section title={t("settings.ai.bundlingSection")}>
                     <p className="text-xs text-text-tertiary mb-3">
-                      Collapse categories into a single row in the inbox. Optionally set a delivery schedule to batch emails.
+                      {t("settings.ai.bundlingDesc")}
                     </p>
                     <BundleSettings />
                   </Section>
@@ -1475,26 +1922,26 @@ export function SettingsPage() {
   );
 }
 
-function SendAsAliasesSection() {
-  const accounts = useAccountStore((s) => s.accounts);
+function SendAsAliasesSection({ accountId }: { accountId: string | null }) {
+  const { t } = useTranslation();
   const [aliases, setAliases] = useState<SendAsAlias[]>([]);
 
   useEffect(() => {
-    const activeAccount = accounts.find((a) => a.isActive);
-    if (!activeAccount) return;
+    if (!accountId) {
+      setAliases([]);
+      return;
+    }
     let cancelled = false;
-    getAliasesForAccount(activeAccount.id).then((dbAliases) => {
+    getAliasesForAccount(accountId).then((dbAliases) => {
       if (cancelled) return;
       setAliases(dbAliases.map(mapDbAlias));
     });
     return () => { cancelled = true; };
-  }, [accounts]);
-
-  const activeAccount = accounts.find((a) => a.isActive);
+  }, [accountId]);
 
   const handleSetDefault = async (alias: SendAsAlias) => {
-    if (!activeAccount) return;
-    await setDefaultAlias(activeAccount.id, alias.id);
+    if (!accountId) return;
+    await setDefaultAlias(accountId, alias.id);
     setAliases((prev) =>
       prev.map((a) => ({
         ...a,
@@ -1504,13 +1951,13 @@ function SendAsAliasesSection() {
   };
 
   return (
-    <Section title="Send-As Aliases">
+    <Section title={t("settings.composing.sendAsAliases")}>
       <p className="text-xs text-text-tertiary mb-3">
-        These aliases are synced from your Gmail settings. You can select which alias to use as the default sender.
+        {t("settings.accounts.aliasesDesc")}
       </p>
       {aliases.length === 0 ? (
         <p className="text-sm text-text-tertiary">
-          No aliases found. Aliases are fetched from Gmail on startup.
+          {t("settings.accounts.noAliases")}
         </p>
       ) : (
         <div className="space-y-2">
@@ -1528,12 +1975,12 @@ function SendAsAliasesSection() {
                   <div className="flex items-center gap-2 mt-0.5">
                     {alias.isPrimary && (
                       <span className="text-[0.625rem] bg-accent/15 text-accent px-1.5 py-0.5 rounded-full">
-                        Primary
+                        {t("settings.accounts.primaryBadge")}
                       </span>
                     )}
                     {alias.isDefault && (
                       <span className="text-[0.625rem] bg-success/15 text-success px-1.5 py-0.5 rounded-full">
-                        Default
+                        {t("settings.accounts.defaultBadge")}
                       </span>
                     )}
                     {alias.verificationStatus !== "accepted" && (
@@ -1549,7 +1996,7 @@ function SendAsAliasesSection() {
                   onClick={() => handleSetDefault(alias)}
                   className="text-xs text-accent hover:text-accent-hover transition-colors shrink-0 ml-3"
                 >
-                  Set as default
+                  {t("settings.accounts.setAsDefault")}
                 </button>
               )}
             </div>
@@ -1561,6 +2008,7 @@ function SendAsAliasesSection() {
 }
 
 function SyncOfflineSection() {
+  const { t } = useTranslation();
   const [pendingCount, setPendingCount] = useState(0);
   const [failedCount, setFailedCount] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -1598,13 +2046,13 @@ function SyncOfflineSection() {
   };
 
   return (
-    <Section title="Sync & Offline">
+    <Section title={t("settings.accounts.syncOfflineTitle")}>
       <div className="space-y-3">
         <div className="flex items-center justify-between">
           <div>
-            <span className="text-sm text-text-secondary">Pending operations</span>
+            <span className="text-sm text-text-secondary">{t("settings.accounts.pendingOps")}</span>
             <p className="text-xs text-text-tertiary mt-0.5">
-              Changes waiting to sync to the server
+              {t("settings.accounts.pendingOpsDesc")}
             </p>
           </div>
           <span className="text-sm font-mono text-text-primary">{pendingCount}</span>
@@ -1612,9 +2060,9 @@ function SyncOfflineSection() {
 
         <div className="flex items-center justify-between">
           <div>
-            <span className="text-sm text-text-secondary">Failed operations</span>
+            <span className="text-sm text-text-secondary">{t("settings.accounts.failedOps")}</span>
             <p className="text-xs text-text-tertiary mt-0.5">
-              Changes that could not be synced after multiple retries
+              {t("settings.accounts.failedOpsDesc")}
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -1626,14 +2074,14 @@ function SyncOfflineSection() {
                   disabled={loading}
                   className="text-xs text-accent hover:text-accent-hover transition-colors disabled:opacity-50"
                 >
-                  Retry
+                  {t("settings.accounts.retry")}
                 </button>
                 <button
                   onClick={handleClearFailed}
                   disabled={loading}
                   className="text-xs text-danger hover:opacity-80 transition-colors disabled:opacity-50"
                 >
-                  Clear
+                  {t("settings.accounts.clear")}
                 </button>
               </>
             )}
@@ -1645,6 +2093,7 @@ function SyncOfflineSection() {
 }
 
 function DeveloperTab() {
+  const { t } = useTranslation();
   const [appVersion, setAppVersion] = useState("");
   const [tauriVersion, setTauriVersion] = useState("");
   const [webviewVersion, setWebviewVersion] = useState("");
@@ -1723,24 +2172,24 @@ function DeveloperTab() {
 
   return (
     <>
-      <Section title="App Info">
-        <InfoRow label="App version" value={appVersion || "..."} />
-        <InfoRow label="Tauri version" value={tauriVersion || "..."} />
-        <InfoRow label="WebView version" value={webviewVersion || "..."} />
-        <InfoRow label="Platform" value={platformLabel} />
+      <Section title={t("settings.about.appInfo")}>
+        <InfoRow label={t("settings.about.appVersion")} value={appVersion || "..."} />
+        <InfoRow label={t("settings.about.tauriVersion")} value={tauriVersion || "..."} />
+        <InfoRow label={t("settings.about.webviewVersion")} value={webviewVersion || "..."} />
+        <InfoRow label={t("settings.about.platform")} value={platformLabel} />
       </Section>
 
-      <Section title="Updates">
+      <Section title={t("settings.about.updates")}>
         <div className="flex items-center justify-between">
           <div>
-            <span className="text-sm text-text-secondary">Software updates</span>
+            <span className="text-sm text-text-secondary">{t("settings.about.softwareUpdates")}</span>
             {updateVersion && (
               <p className="text-xs text-accent mt-0.5">
-                v{updateVersion} available
+                {t("settings.about.versionAvailable", { version: updateVersion })}
               </p>
             )}
             {updateCheckDone && !updateVersion && (
-              <p className="text-xs text-success mt-0.5">Up to date</p>
+              <p className="text-xs text-success mt-0.5">{t("settings.about.upToDate")}</p>
             )}
           </div>
           <div className="flex items-center gap-2">
@@ -1752,7 +2201,7 @@ function DeveloperTab() {
                 onClick={handleInstallUpdate}
                 disabled={installingUpdate}
               >
-                {installingUpdate ? "Updating..." : "Update & Restart"}
+                {installingUpdate ? t("settings.about.updating") : t("settings.about.updateRestart")}
               </Button>
             ) : (
               <Button
@@ -1763,19 +2212,19 @@ function DeveloperTab() {
                 disabled={checkingForUpdate}
                 className="bg-bg-tertiary text-text-primary border border-border-primary"
               >
-                {checkingForUpdate ? "Checking..." : "Check for Updates"}
+                {checkingForUpdate ? t("settings.about.checking") : t("settings.about.checkUpdates")}
               </Button>
             )}
           </div>
         </div>
       </Section>
 
-      <Section title="Developer Tools">
+      <Section title={t("settings.about.devTools")}>
         <div className="flex items-center justify-between">
           <div>
-            <span className="text-sm text-text-secondary">Open DevTools</span>
+            <span className="text-sm text-text-secondary">{t("settings.about.openDevTools")}</span>
             <p className="text-xs text-text-tertiary mt-0.5">
-              Open the WebView developer tools inspector
+              {t("settings.about.openDevToolsDesc")}
             </p>
           </div>
           <Button
@@ -1787,7 +2236,7 @@ function DeveloperTab() {
             }}
             className="bg-bg-tertiary text-text-primary border border-border-primary"
           >
-            Open DevTools
+            {t("settings.about.openDevTools")}
           </Button>
         </div>
       </Section>
@@ -1796,6 +2245,7 @@ function DeveloperTab() {
 }
 
 function AboutTab() {
+  const { t } = useTranslation();
   const [appVersion, setAppVersion] = useState("");
   const [portableInfo, setPortableInfo] = useState<{
     is_portable: boolean;
@@ -1824,28 +2274,28 @@ function AboutTab() {
           <div>
             <h3 className="text-base font-semibold text-text-primary">Velo</h3>
             <p className="text-sm text-text-tertiary">
-              {appVersion ? `Version ${appVersion}` : "Loading..."}
+              {appVersion ? t("settings.about.versionLabel", { version: appVersion }) : t("common.loading")}
             </p>
           </div>
         </div>
         <p className="text-sm text-text-secondary leading-relaxed">
-          A fast, open-source desktop email client built with privacy in mind. Your emails stay on your machine — no cloud, no tracking.
+          {t("settings.about.description")}
         </p>
         {portableInfo && (
           <div className="mt-3 px-3 py-2 rounded-lg bg-bg-secondary text-xs text-text-secondary">
-            <span className="font-medium text-text-primary">Storage Mode: </span>
+            <span className="font-medium text-text-primary">{t("settings.about.storageMode")}</span>
             {portableInfo.is_portable ? (
               <>
-                Portable (<code className="text-accent">{portableInfo.data_dir}</code>)
+                {t("settings.about.portableMode")} (<code className="text-accent">{portableInfo.data_dir}</code>)
               </>
             ) : (
-              "Standard (AppData)"
+              t("settings.about.standardMode")
             )}
           </div>
         )}
       </Section>
 
-      <Section title="Links">
+      <Section title={t("settings.about.links")}>
         <div className="space-y-1">
           <button
             onClick={() => openExternal("https://velomail.app")}
@@ -1853,7 +2303,7 @@ function AboutTab() {
           >
             <Globe size={16} className="text-text-tertiary shrink-0" />
             <div className="min-w-0 flex-1">
-              <span className="text-sm text-text-primary">Website</span>
+              <span className="text-sm text-text-primary">{t("settings.about.website")}</span>
               <p className="text-xs text-text-tertiary">velomail.app</p>
             </div>
             <ExternalLink size={14} className="text-text-tertiary shrink-0" />
@@ -1865,7 +2315,7 @@ function AboutTab() {
           >
             <Github size={16} className="text-text-tertiary shrink-0" />
             <div className="min-w-0 flex-1">
-              <span className="text-sm text-text-primary">GitHub Repository</span>
+              <span className="text-sm text-text-primary">{t("settings.about.github")}</span>
               <p className="text-xs text-text-tertiary">avihaymenahem/velo</p>
             </div>
             <ExternalLink size={14} className="text-text-tertiary shrink-0" />
@@ -1877,7 +2327,7 @@ function AboutTab() {
           >
             <Mail size={16} className="text-text-tertiary shrink-0" />
             <div className="min-w-0 flex-1">
-              <span className="text-sm text-text-primary">Contact</span>
+              <span className="text-sm text-text-primary">{t("settings.about.contact")}</span>
               <p className="text-xs text-text-tertiary">info@velomail.app</p>
             </div>
             <ExternalLink size={14} className="text-text-tertiary shrink-0" />
@@ -1885,7 +2335,7 @@ function AboutTab() {
         </div>
       </Section>
 
-      <Section title="License">
+      <Section title={t("settings.about.license")}>
         <div className="px-4 py-3 bg-bg-secondary rounded-lg">
           <div className="flex items-center gap-2 mb-2">
             <Scale size={15} className="text-text-tertiary" />
@@ -1920,6 +2370,7 @@ function InfoRow({ label, value }: { label: string; value: string }) {
 }
 
 function ShortcutsTab() {
+  const { t } = useTranslation();
   const keyMap = useShortcutStore((s) => s.keyMap);
   const setKey = useShortcutStore((s) => s.setKey);
   const resetKey = useShortcutStore((s) => s.resetKey);
@@ -1983,12 +2434,12 @@ function ShortcutsTab() {
 
   return (
     <>
-      <Section title="Global Shortcut">
+      <Section title={t("settings.shortcuts.globalSection")}>
         <div className="flex items-center justify-between">
           <div>
-            <span className="text-sm text-text-secondary">Quick compose</span>
+            <span className="text-sm text-text-secondary">{t("settings.shortcuts.quickCompose")}</span>
             <p className="text-xs text-text-tertiary mt-0.5">
-              Open compose window from any app
+              {t("settings.shortcuts.quickComposeDesc")}
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -2006,7 +2457,7 @@ function ShortcutsTab() {
                   : "bg-bg-tertiary text-text-secondary hover:text-text-primary border border-border-primary"
               }`}
             >
-              {recordingGlobal ? "Press keys..." : "Change"}
+              {recordingGlobal ? t("settings.shortcuts.pressKeys") : t("settings.shortcuts.change")}
             </button>
           </div>
         </div>
@@ -2014,14 +2465,14 @@ function ShortcutsTab() {
 
       <div className="flex items-center justify-between mb-4">
         <p className="text-sm text-text-tertiary">
-          Click a shortcut to rebind it. Press any key or key combination to set.
+          {t("settings.shortcuts.hint")}
         </p>
         {hasCustom && (
           <button
             onClick={resetAll}
             className="text-xs text-accent hover:text-accent-hover transition-colors shrink-0 ml-4"
           >
-            Reset all
+            {t("settings.shortcuts.resetAll")}
           </button>
         )}
       </div>
@@ -2054,7 +2505,7 @@ function ShortcutsTab() {
                           : "bg-bg-tertiary text-text-tertiary hover:text-text-primary border border-border-primary"
                       }`}
                     >
-                      {isRecording ? "Press key..." : currentKey}
+                      {isRecording ? t("settings.shortcuts.pressKey") : currentKey}
                     </button>
                     {!isDefault && (
                       <button
@@ -2076,31 +2527,22 @@ function ShortcutsTab() {
   );
 }
 
-function ImapCalDavSection() {
-  const accounts = useAccountStore((s) => s.accounts);
-  const activeAccountId = useAccountStore((s) => s.activeAccountId);
-  const [account, setAccount] = useState<import("@/services/db/accounts").DbAccount | null>(null);
+function AccountCalDavSection({
+  account,
+  onSaved,
+}: {
+  account: import("@/services/db/accounts").DbAccount | null;
+  onSaved: () => void;
+}) {
+  const { t } = useTranslation();
 
-  useEffect(() => {
-    if (!activeAccountId) return;
-    import("@/services/db/accounts").then(({ getAccount }) => {
-      getAccount(activeAccountId).then(setAccount);
-    });
-  }, [activeAccountId]);
-
-  const activeUiAccount = accounts.find((a) => a.id === activeAccountId);
-  const isImap = activeUiAccount?.provider === "imap";
-
-  if (!isImap || !account) return null;
+  if (!account || (account.provider !== "imap" && account.provider !== "caldav")) {
+    return null;
+  }
 
   return (
-    <Section title="Calendar (CalDAV)">
-      <CalDavSettingsInline account={account} onSaved={() => {
-        // Reload account
-        import("@/services/db/accounts").then(({ getAccount }) => {
-          getAccount(account.id).then(setAccount);
-        });
-      }} />
+    <Section title={`${t("settings.accounts.caldavTitle")} — ${account.email}`}>
+      <CalDavSettingsInline key={account.id} account={account} onSaved={onSaved} />
     </Section>
   );
 }
@@ -2118,6 +2560,7 @@ function CalDavSettingsInline({ account, onSaved }: { account: import("@/service
 }
 
 function SidebarNavEditor() {
+  const { t } = useTranslation();
   const sidebarNavConfig = useUIStore((s) => s.sidebarNavConfig);
   const setSidebarNavConfig = useUIStore((s) => s.setSidebarNavConfig);
 
@@ -2161,13 +2604,14 @@ function SidebarNavEditor() {
       items.every((item, i) => item.id === ALL_NAV_ITEMS[i]?.id && item.visible));
 
   return (
-    <Section title="Sidebar">
+    <Section title={t("settings.sidebar.title")}>
       <div className="space-y-1">
         {items.map((item, index) => {
           const nav = navLookup.get(item.id);
           if (!nav) return null;
           const Icon = nav.icon;
           const isInbox = item.id === "inbox";
+          const navLabel = t(`nav.${item.id}` as TranslationKey);
           return (
             <div
               key={item.id}
@@ -2179,7 +2623,7 @@ function SidebarNavEditor() {
                 onClick={() => moveItem(index, -1)}
                 disabled={index === 0}
                 className="p-0.5 rounded text-text-tertiary hover:text-text-primary disabled:opacity-25 disabled:cursor-not-allowed transition-colors"
-                title="Move up"
+                title={t("settings.sidebar.moveUp")}
               >
                 <ChevronUp size={14} />
               </button>
@@ -2187,12 +2631,12 @@ function SidebarNavEditor() {
                 onClick={() => moveItem(index, 1)}
                 disabled={index === items.length - 1}
                 className="p-0.5 rounded text-text-tertiary hover:text-text-primary disabled:opacity-25 disabled:cursor-not-allowed transition-colors"
-                title="Move down"
+                title={t("settings.sidebar.moveDown")}
               >
                 <ChevronDown size={14} />
               </button>
               <Icon size={16} className="shrink-0 ml-1" />
-              <span className="flex-1 truncate">{nav.label}</span>
+              <span className="flex-1 truncate">{navLabel}</span>
               <button
                 onClick={() => toggleItem(index)}
                 disabled={isInbox}
@@ -2203,7 +2647,7 @@ function SidebarNavEditor() {
                       ? "bg-accent cursor-pointer"
                       : "bg-bg-tertiary cursor-pointer"
                 }`}
-                title={isInbox ? "Inbox is always visible" : item.visible ? "Hide" : "Show"}
+                title={isInbox ? t("settings.sidebar.inboxAlwaysVisible") : item.visible ? t("common.hide") : t("common.show")}
               >
                 <span
                   className={`absolute top-0.5 left-0.5 w-4 h-4 bg-white rounded-full shadow transition-transform ${
@@ -2221,7 +2665,7 @@ function SidebarNavEditor() {
           className="flex items-center gap-1.5 text-xs text-accent hover:text-accent-hover mt-2 transition-colors"
         >
           <RotateCcw size={12} />
-          Reset to defaults
+          {t("settings.sidebar.resetDefaults")}
         </button>
       )}
     </Section>
@@ -2263,6 +2707,7 @@ function SettingRow({
 const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 function BundleSettings() {
+  const { t } = useTranslation();
   const accounts = useAccountStore((s) => s.accounts);
   const activeAccountId = accounts.find((a) => a.isActive)?.id;
   const [rules, setRules] = useState<Record<string, { bundled: boolean; delivery: boolean; days: number[]; hour: number; minute: number }>>({});
@@ -2311,7 +2756,7 @@ function BundleSettings() {
         return (
           <div key={cat} className="py-3 px-4 bg-bg-secondary rounded-lg space-y-2">
             <div className="flex items-center justify-between">
-              <span className="text-sm font-medium text-text-primary">{cat}</span>
+              <span className="text-sm font-medium text-text-primary">{t(`category.${cat}`)}</span>
               <div className="flex items-center gap-3">
                 <label className="flex items-center gap-1.5 text-xs text-text-secondary">
                   <input
@@ -2320,7 +2765,7 @@ function BundleSettings() {
                     onChange={() => saveRule(cat, { bundled: !(rule?.bundled ?? false) })}
                     className="accent-accent"
                   />
-                  Bundle
+                  {t("settings.ai.bundleLabel")}
                 </label>
                 <label className="flex items-center gap-1.5 text-xs text-text-secondary">
                   <input
@@ -2329,7 +2774,7 @@ function BundleSettings() {
                     onChange={() => saveRule(cat, { delivery: !(rule?.delivery ?? false) })}
                     className="accent-accent"
                   />
-                  Schedule
+                  {t("settings.ai.scheduleLabel")}
                 </label>
               </div>
             </div>

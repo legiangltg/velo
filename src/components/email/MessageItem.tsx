@@ -8,6 +8,7 @@ import type { DbAttachment } from "@/services/db/attachments";
 import { MailMinus } from "lucide-react";
 import { AuthBadge } from "./AuthBadge";
 import { AuthWarningBanner } from "./AuthWarningBanner";
+import { useTranslation } from "@/i18n";
 
 interface MessageItemProps {
   message: DbMessage;
@@ -23,9 +24,11 @@ interface MessageItemProps {
 }
 
 export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(function MessageItem({ message, isLast, defaultExpanded, blockImages, senderAllowlisted, accountId, threadId, isSpam, focused, onContextMenu }, ref) {
+  const { t } = useTranslation();
   const initialExpanded = defaultExpanded ?? isLast;
   const [expanded, setExpanded] = useState(initialExpanded);
   const [attachments, setAttachments] = useState<DbAttachment[]>([]);
+  const [previewAttachment, setPreviewAttachment] = useState<DbAttachment | null>(null);
   const [authBannerDismissed, setAuthBannerDismissed] = useState(false);
   const attachmentsLoadedRef = useRef(false);
 
@@ -84,7 +87,7 @@ export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(fun
     return cids;
   }, [message.body_html]);
 
-  const fromDisplay = message.from_name ?? message.from_address ?? "Unknown";
+  const fromDisplay = message.from_name ?? message.from_address ?? t("common.unknown");
 
   return (
     <div ref={ref} className={`border-b border-border-secondary last:border-b-0 ${isSpam ? "bg-red-500/8 dark:bg-red-500/10" : ""} ${focused ? "ring-2 ring-inset ring-accent/50" : ""}`} onContextMenu={onContextMenu}>
@@ -118,17 +121,17 @@ export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(fun
           <div className="mt-1.5 space-y-0.5 text-xs text-text-tertiary">
             {message.to_addresses && (
               <div className="break-words">
-                <span className="font-medium text-text-secondary">To:</span> {message.to_addresses}
+                <span className="font-medium text-text-secondary">{t("message.to")}</span> {message.to_addresses}
               </div>
             )}
             {message.cc_addresses && (
               <div className="break-words">
-                <span className="font-medium text-text-secondary">Cc:</span> {message.cc_addresses}
+                <span className="font-medium text-text-secondary">{t("message.cc")}</span> {message.cc_addresses}
               </div>
             )}
             {message.bcc_addresses && (
               <div className="break-words">
-                <span className="font-medium text-text-secondary">Bcc:</span> {message.bcc_addresses}
+                <span className="font-medium text-text-secondary">{t("message.bcc")}</span> {message.bcc_addresses}
               </div>
             )}
           </div>
@@ -169,7 +172,7 @@ export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(fun
               inlineAttachments={attachments.filter((a) => a.content_id)}
             />
           ) : (
-            <div className="py-8 text-center text-text-tertiary text-sm">Loading...</div>
+            <div className="py-8 text-center text-text-tertiary text-sm">{t("common.loading")}</div>
           )}
 
           <InlineAttachmentPreview
@@ -177,7 +180,7 @@ export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(fun
             messageId={message.id}
             attachments={attachments}
             referencedCids={referencedCids}
-            onAttachmentClick={() => {}}
+            onAttachmentClick={setPreviewAttachment}
           />
 
           <AttachmentList
@@ -185,6 +188,8 @@ export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(fun
             messageId={message.id}
             attachments={attachments}
             referencedCids={referencedCids}
+            previewAttachment={previewAttachment}
+            onPreviewChange={setPreviewAttachment}
           />
         </div>
       )}
@@ -216,6 +221,7 @@ function UnsubscribeLink({
   fromAddress: string | null;
   fromName: string | null;
 }) {
+  const { t } = useTranslation();
   const url = parseUnsubscribeUrl(header);
   const [status, setStatus] = useState<"idle" | "loading" | "done" | "failed">("idle");
   if (!url) return null;
@@ -253,10 +259,10 @@ function UnsubscribeLink({
       }`}
     >
       <MailMinus size={12} />
-      {status === "loading" && "Unsubscribing..."}
-      {status === "done" && "Unsubscribed"}
-      {status === "failed" && "Unsubscribe failed — click to retry"}
-      {status === "idle" && "Unsubscribe"}
+      {status === "loading" && t("action.unsubscribing")}
+      {status === "done" && t("action.unsubscribed")}
+      {status === "failed" && t("action.unsubscribe")}
+      {status === "idle" && t("action.unsubscribe")}
     </button>
   );
 }

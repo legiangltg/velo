@@ -15,7 +15,7 @@ import {
 } from "lucide-react";
 import { Modal } from "@/components/ui/Modal";
 import { insertImapAccount, insertOAuthImapAccount } from "@/services/db/accounts";
-import { getSetting, getSecureSetting } from "@/services/db/settings";
+import { getSetting, setSetting, getSecureSetting, setSecureSetting } from "@/services/db/settings";
 import { useAccountStore } from "@/stores/accountStore";
 import {
   discoverSettings,
@@ -345,11 +345,11 @@ export function AddImapAccount({
         acceptInvalidCerts: false,
         ...(providerChanged
           ? {
-              oauthAccessToken: null,
-              oauthRefreshToken: null,
-              oauthExpiresAt: null,
-              oauthEmail: null,
-            }
+            oauthAccessToken: null,
+            oauthRefreshToken: null,
+            oauthExpiresAt: null,
+            oauthEmail: null,
+          }
           : {}),
       };
     });
@@ -390,14 +390,14 @@ export function AddImapAccount({
       ...prev,
       ...(hostsWereAutoFilled
         ? {
-            imapHost: result.settings.imapHost,
-            imapPort: result.settings.imapPort,
-            imapSecurity: result.settings.imapSecurity,
-            smtpHost: result.settings.smtpHost,
-            smtpPort: result.settings.smtpPort,
-            smtpSecurity: result.settings.smtpSecurity,
-            acceptInvalidCerts: result.acceptInvalidCerts ?? false,
-          }
+          imapHost: result.settings.imapHost,
+          imapPort: result.settings.imapPort,
+          imapSecurity: result.settings.imapSecurity,
+          smtpHost: result.settings.smtpHost,
+          smtpPort: result.settings.smtpPort,
+          smtpSecurity: result.settings.smtpSecurity,
+          acceptInvalidCerts: result.acceptInvalidCerts ?? false,
+        }
         : {}),
       authMode: result.authMethods[0] === "oauth2" ? "oauth2" : prev.authMode,
       oauthProvider:
@@ -535,13 +535,13 @@ export function AddImapAccount({
             oauthClientSecret: result.clientSecret ?? "",
             ...(shouldApplyExchangeHosts
               ? {
-                  imapHost: targetSettings.imapHost,
-                  imapPort: targetSettings.imapPort,
-                  imapSecurity: targetSettings.imapSecurity,
-                  smtpHost: targetSettings.smtpHost,
-                  smtpPort: targetSettings.smtpPort,
-                  smtpSecurity: targetSettings.smtpSecurity,
-                }
+                imapHost: targetSettings.imapHost,
+                imapPort: targetSettings.imapPort,
+                imapSecurity: targetSettings.imapSecurity,
+                smtpHost: targetSettings.smtpHost,
+                smtpPort: targetSettings.smtpPort,
+                smtpSecurity: targetSettings.smtpSecurity,
+              }
               : {}),
           };
         });
@@ -567,6 +567,14 @@ export function AddImapAccount({
       );
 
       const expiresAt = Math.floor(Date.now() / 1000) + tokens.expires_in;
+
+      if (providerId === "google") {
+        setSetting("google_client_id", form.oauthClientId.trim()).catch(() => { });
+        const trimmedSecret = form.oauthClientSecret.trim();
+        if (trimmedSecret) {
+          setSecureSetting("google_client_secret", trimmedSecret).catch(() => { });
+        }
+      }
 
       setForm((prev) => ({
         ...prev,
@@ -737,13 +745,12 @@ export function AddImapAccount({
               />
             )}
             <div
-              className={`flex items-center gap-1.5 px-2 py-1 rounded-md text-xs font-medium transition-colors ${
-                isActive
+              className={`flex items-center gap-1.5 px-2 py-1 rounded-md text-xs font-medium transition-colors ${isActive
                   ? "bg-accent/10 text-accent"
                   : isCompleted
                     ? "text-accent"
                     : "text-text-tertiary"
-              }`}
+                }`}
             >
               {stepIcons[step]}
               <span className="hidden sm:inline">{stepLabels[step]}</span>
@@ -783,11 +790,10 @@ export function AddImapAccount({
             <button
               type="button"
               onClick={() => updateForm("authMode", "password")}
-              className={`flex-1 flex items-center justify-center gap-2 px-3 py-2 text-sm rounded-lg border transition-colors ${
-                form.authMode === "password"
+              className={`flex-1 flex items-center justify-center gap-2 px-3 py-2 text-sm rounded-lg border transition-colors ${form.authMode === "password"
                   ? "border-accent bg-accent/10 text-accent"
                   : "border-border-primary bg-bg-secondary text-text-secondary hover:bg-bg-hover"
-              }`}
+                }`}
             >
               <KeyRound className="w-4 h-4" />
               Password
@@ -797,11 +803,10 @@ export function AddImapAccount({
             <button
               type="button"
               onClick={selectOAuthMode}
-              className={`flex-1 flex items-center justify-center gap-2 px-3 py-2 text-sm rounded-lg border transition-colors ${
-                form.authMode === "oauth2"
+              className={`flex-1 flex items-center justify-center gap-2 px-3 py-2 text-sm rounded-lg border transition-colors ${form.authMode === "oauth2"
                   ? "border-accent bg-accent/10 text-accent"
                   : "border-border-primary bg-bg-secondary text-text-secondary hover:bg-bg-hover"
-              }`}
+                }`}
             >
               <ShieldCheck className="w-4 h-4" />
               OAuth2 (XOAUTH2)
@@ -990,11 +995,10 @@ export function AddImapAccount({
               key={preset.id}
               type="button"
               onClick={() => applyPreset(preset.id)}
-              className={`px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
-                selectedPreset === preset.id
+              className={`px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors ${selectedPreset === preset.id
                   ? "border-accent bg-accent/10 text-accent"
                   : "border-border-primary bg-bg-secondary text-text-secondary hover:bg-bg-hover"
-              }`}
+                }`}
             >
               {preset.label}
             </button>
@@ -1287,13 +1291,12 @@ export function AddImapAccount({
           <div className="text-sm font-medium text-text-primary">{label}</div>
           {status.message && (
             <div
-              className={`text-xs mt-0.5 ${
-                status.state === "error"
+              className={`text-xs mt-0.5 ${status.state === "error"
                   ? "text-danger"
                   : status.state === "success"
                     ? "text-success"
                     : "text-text-tertiary"
-              }`}
+                }`}
             >
               {status.message}
             </div>
@@ -1335,23 +1338,23 @@ export function AddImapAccount({
           </div>
         )}
 
-      <button
-        onClick={testBothConnections}
-        disabled={imapTest.state === "testing" || smtpTest.state === "testing"}
-        className="w-full px-4 py-2 text-sm bg-bg-secondary border border-border-primary rounded-lg text-text-primary hover:bg-bg-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-      >
-        {imapTest.state === "testing" || smtpTest.state === "testing"
-          ? "Testing..."
-          : imapTest.state === "idle" && smtpTest.state === "idle"
-            ? "Test Connection"
-            : "Re-test Connection"}
-      </button>
+        <button
+          onClick={testBothConnections}
+          disabled={imapTest.state === "testing" || smtpTest.state === "testing"}
+          className="w-full px-4 py-2 text-sm bg-bg-secondary border border-border-primary rounded-lg text-text-primary hover:bg-bg-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+        >
+          {imapTest.state === "testing" || smtpTest.state === "testing"
+            ? "Testing..."
+            : imapTest.state === "idle" && smtpTest.state === "idle"
+              ? "Test Connection"
+              : "Re-test Connection"}
+        </button>
 
-      {saveError && (
-        <div className="bg-danger/10 border border-danger/20 rounded-lg p-3 text-sm text-danger">
-          {saveError}
-        </div>
-      )}
+        {saveError && (
+          <div className="bg-danger/10 border border-danger/20 rounded-lg p-3 text-sm text-danger">
+            {saveError}
+          </div>
+        )}
       </div>
     );
   };

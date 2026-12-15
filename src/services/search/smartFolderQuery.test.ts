@@ -105,6 +105,14 @@ describe("getSmartFolderSearchQuery", () => {
       50,
     ]);
   });
+
+  it("applies readFilter unread/read into SQL criteria", () => {
+    const unread = getSmartFolderSearchQuery("from:alice", "acc-1", 50, undefined, 0, "unread");
+    expect(unread.sql).toContain("m.is_read = 0");
+
+    const read = getSmartFolderSearchQuery("from:alice", "acc-1", 50, undefined, 0, "read");
+    expect(read.sql).toContain("m.is_read = 1");
+  });
 });
 
 describe("getSmartFolderUnreadCount", () => {

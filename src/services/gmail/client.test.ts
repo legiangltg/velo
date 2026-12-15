@@ -151,4 +151,21 @@ describe("GmailClient.request", () => {
     expect(result).toEqual({ id: "after-429" });
     expect(mockFetch).toHaveBeenCalledTimes(3);
   });
+
+  it("encodes labelId in updateLabel and deleteLabel URLs", async () => {
+    const mockFetch = vi.fn()
+      .mockResolvedValueOnce(
+        createMockFetchResponse({ status: 200, data: { id: "Label/1", name: "Renamed", type: "user" } }),
+      )
+      .mockResolvedValueOnce(
+        createMockFetchResponse({ status: 204 }),
+      );
+    vi.stubGlobal("fetch", mockFetch);
+
+    await client.updateLabel("Label/1", { name: "Renamed" });
+    expect(mockFetch.mock.calls[0]?.[0]).toContain("/users/me/labels/Label%2F1");
+
+    await client.deleteLabel("Label/1");
+    expect(mockFetch.mock.calls[1]?.[0]).toContain("/users/me/labels/Label%2F1");
+  });
 });

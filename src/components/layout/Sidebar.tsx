@@ -1,6 +1,5 @@
 import { useEffect, useState, useCallback, useMemo } from "react";
 import { useDroppable } from "@dnd-kit/core";
-import { AccountSwitcher } from "../accounts/AccountSwitcher";
 import { LabelForm } from "../labels/LabelForm";
 import { InputDialog } from "../ui/InputDialog";
 import { useUIStore } from "@/stores/uiStore";
@@ -44,10 +43,11 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useTaskStore } from "@/stores/taskStore";
+import { useTranslation, type TranslationKey } from "@/i18n";
 
 interface SidebarProps {
   collapsed: boolean;
-  onAddAccount: () => void;
+  onAddAccount?: () => void;
 }
 
 export const ALL_NAV_ITEMS: { id: string; label: string; icon: LucideIcon }[] = [
@@ -119,6 +119,7 @@ function DroppableLabelItem({
   count,
   isActive,
   collapsed,
+  canEdit,
   onClick,
   onContextMenu,
   onEditClick,
@@ -127,8 +128,9 @@ function DroppableLabelItem({
   count?: number;
   isActive: boolean;
   collapsed: boolean;
+  canEdit: boolean;
   onClick: () => void;
-  onContextMenu: (e: React.MouseEvent) => void;
+  onContextMenu?: (e: React.MouseEvent) => void;
   onEditClick: () => void;
 }) {
   const { setNodeRef, isOver } = useDroppable({ id: label.id });
@@ -186,16 +188,18 @@ function DroppableLabelItem({
               {count.toLocaleString()}
             </span>
           )}
-          <span
-            role="button"
-            tabIndex={0}
-            onClick={(e) => { e.stopPropagation(); onEditClick(); }}
-            onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); onEditClick(); } }}
-            className="opacity-0 group-hover:opacity-100 p-0.5 text-sidebar-text/40 hover:text-sidebar-text transition-opacity"
-            title="Edit label"
-          >
-            <Pencil size={12} />
-          </span>
+          {canEdit && (
+            <span
+              role="button"
+              tabIndex={0}
+              onClick={(e) => { e.stopPropagation(); onEditClick(); }}
+              onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); onEditClick(); } }}
+              className="opacity-0 group-hover:opacity-100 p-0.5 text-sidebar-text/40 hover:text-sidebar-text transition-opacity"
+              title="Edit label"
+            >
+              <Pencil size={12} />
+            </span>
+          )}
         </>
       )}
     </button>
@@ -219,7 +223,8 @@ function getSmartFolderIcon(iconName: string): LucideIcon {
 
 const LABELS_COLLAPSED_COUNT = 3;
 
-export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
+export function Sidebar({ collapsed }: SidebarProps) {
+  const { t, dateLocale } = useTranslation();
   const activeLabel = useActiveLabel();
   const toggleSidebar = useUIStore((s) => s.toggleSidebar);
   const sidebarNavConfig = useUIStore((s) => s.sidebarNavConfig);
@@ -386,7 +391,6 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
         collapsed ? "w-16" : "w-60"
       }`}
     >
-      <AccountSwitcher collapsed={collapsed} onAddAccount={onAddAccount} />
 
       {/* Compose button */}
       <div className="px-3 py-2">
@@ -394,7 +398,7 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
           onClick={() => openComposer()}
           className="w-full flex items-center justify-center gap-2 bg-accent hover:bg-accent-hover text-white rounded-lg py-2 text-sm font-medium interactive-btn"
         >
-          {collapsed ? <Plus size={16} /> : "Compose"}
+          {collapsed ? <Plus size={16} /> : t("sidebar.compose")}
         </button>
       </div>
 
@@ -402,6 +406,7 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
         {visibleNavItems.map((item) => {
           const Icon = item.icon;
           const isInbox = item.id === "inbox";
+          const itemLabel = t(`nav.${item.id}` as TranslationKey);
           return (
             <div key={item.id}>
               <DroppableNavItem
@@ -416,7 +421,7 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
                   }
                 }}
                 onContextMenu={(e) => handleNavContextMenu(e, item.id)}
-                title={collapsed ? item.label : undefined}
+                title={collapsed ? itemLabel : undefined}
               >
                 {() => (
                   <>
@@ -426,7 +431,7 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
                       <Icon size={18} className="shrink-0" />
                     )}
                     {!collapsed && (
-                      <span className="flex-1 truncate">{item.label}</span>
+                      <span className="flex-1 truncate">{itemLabel}</span>
                     )}
                     {item.id !== "tasks" && !collapsed && (sidebarCounts.navCounts[item.id] ?? 0) > 0 && (
                       <span
@@ -437,7 +442,7 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
                             : "bg-sidebar-hover text-sidebar-text/70"
                         }`}
                       >
-                        {sidebarCounts.navCounts[item.id]!.toLocaleString()}
+                        {sidebarCounts.navCounts[item.id]!.toLocaleString(dateLocale)}
                       </span>
                     )}
                     {item.id === "tasks" && taskIncompleteCount > 0 && !collapsed && (
@@ -460,7 +465,7 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
                             setInboxViewMode(inboxViewMode === "split" ? "unified" : "split");
                           }
                         }}
-                        title={inboxViewMode === "split" ? "Switch to unified inbox" : "Switch to split inbox"}
+                        title={inboxViewMode === "split" ? t("sidebar.switchToUnified") : t("sidebar.switchToSplit")}
                         className={`p-1 rounded transition-colors ${
                           inboxViewMode === "split"
                             ? "text-accent hover:bg-accent/10"
@@ -492,10 +497,10 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
                         }`}
                       >
                         <CatIcon size={14} className="shrink-0" />
-                        <span className="flex-1 truncate">{cat.label}</span>
+                        <span className="flex-1 truncate">{t(`category.${cat.id}` as TranslationKey)}</span>
                         {(sidebarCounts.categoryCounts[cat.id] ?? 0) > 0 && (
                           <span className="text-[0.625rem] px-1.5 rounded-full leading-normal shrink-0 tabular-nums bg-sidebar-hover text-sidebar-text/70">
-                            {sidebarCounts.categoryCounts[cat.id]!.toLocaleString()}
+                            {sidebarCounts.categoryCounts[cat.id]!.toLocaleString(dateLocale)}
                           </span>
                         )}
                       </button>
@@ -513,12 +518,12 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
             {!collapsed && (
               <div className="flex items-center justify-between px-3 pt-4 pb-1">
                 <span className="text-xs font-medium text-sidebar-text/60 uppercase tracking-wider">
-                  Smart Folders
+                  {t("sidebar.smartFolders")}
                 </span>
                 <button
                   onClick={handleAddSmartFolder}
                   className="p-0.5 text-sidebar-text/40 hover:text-sidebar-text transition-colors"
-                  title="Add smart folder"
+                  title={t("sidebar.addSmartFolder")}
                 >
                   <Plus size={14} />
                 </button>
@@ -568,12 +573,12 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
             {!collapsed && (
               <div className="flex items-center justify-between px-3 pt-4 pb-1">
                 <span className="text-xs font-medium text-sidebar-text/60 uppercase tracking-wider">
-                  Labels
+                  {t("sidebar.labels")}
                 </span>
                 <button
                   onClick={handleAddLabel}
                   className="p-0.5 text-sidebar-text/40 hover:text-sidebar-text transition-colors"
-                  title="Add label"
+                  title={t("sidebar.addLabel")}
                 >
                   <Plus size={14} />
                 </button>
@@ -587,6 +592,7 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
                   count={sidebarCounts.labelCounts[label.id]}
                   isActive={activeLabel === label.id}
                   collapsed={collapsed}
+                  canEdit={true}
                   onClick={() => navigateToLabel(label.id)}
                   onContextMenu={(e) => handleLabelContextMenu(e, label.id)}
                   onEditClick={() => handleEditLabel(label.id)}
@@ -612,6 +618,7 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
                         count={sidebarCounts.labelCounts[label.id]}
                         isActive={activeLabel === label.id}
                         collapsed={collapsed}
+                        canEdit={true}
                         onClick={() => navigateToLabel(label.id)}
                         onContextMenu={(e) => handleLabelContextMenu(e, label.id)}
                         onEditClick={() => handleEditLabel(label.id)}
@@ -637,12 +644,12 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
                 {labelsExpanded ? (
                   <>
                     <ChevronUp size={12} />
-                    <span>Show less</span>
+                    <span>{t("sidebar.showLess")}</span>
                   </>
                 ) : (
                   <>
                     <ChevronDown size={12} />
-                    <span>{labels.length - LABELS_COLLAPSED_COUNT} more</span>
+                    <span>{t("sidebar.moreCount", { count: labels.length - LABELS_COLLAPSED_COUNT })}</span>
                   </>
                 )}
               </button>
@@ -670,10 +677,10 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
               ? "bg-accent/10 text-accent font-medium"
               : "text-sidebar-text hover:bg-sidebar-hover"
           }`}
-          title="Settings"
+          title={t("sidebar.settings")}
         >
           <Settings size={18} className="shrink-0" />
-          {!collapsed && <span>Settings</span>}
+          {!collapsed && <span>{t("sidebar.settings")}</span>}
         </button>
         <button
           onClick={() => navigateToLabel("help")}
@@ -684,14 +691,14 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
               ? "bg-accent/10 text-accent font-medium"
               : "text-sidebar-text hover:bg-sidebar-hover"
           }`}
-          title="Help"
+          title={t("sidebar.help")}
         >
           <HelpCircle size={18} className="shrink-0" />
         </button>
         <button
           onClick={toggleSidebar}
           className="p-2 text-sidebar-text/60 hover:text-sidebar-text hover:bg-sidebar-hover rounded-md transition-colors"
-          title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+          title={collapsed ? t("sidebar.expand") : t("sidebar.collapse")}
         >
           {collapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
         </button>
@@ -707,10 +714,10 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
             activeAccountId ?? undefined,
           );
         }}
-        title="New Smart Folder"
+        title={t("sidebar.newSmartFolderTitle")}
         fields={[
-          { key: "name", label: "Name", placeholder: "e.g. Unread from boss" },
-          { key: "query", label: "Search query", placeholder: "e.g. is:unread from:boss" },
+          { key: "name", label: t("sidebar.smartFolderName"), placeholder: t("sidebar.smartFolderNamePlaceholder") },
+          { key: "query", label: t("sidebar.smartFolderQuery"), placeholder: t("sidebar.smartFolderQueryPlaceholder") },
         ]}
       />
 
@@ -721,6 +728,7 @@ export function Sidebar({ collapsed, onAddAccount }: SidebarProps) {
 }
 
 function PendingOpsIndicator({ collapsed }: { collapsed: boolean }) {
+  const { t } = useTranslation();
   const pendingOpsCount = useUIStore((s) => s.pendingOpsCount);
   if (pendingOpsCount <= 0) return null;
 
@@ -732,7 +740,9 @@ function PendingOpsIndicator({ collapsed }: { collapsed: boolean }) {
         </div>
       ) : (
         <div className="text-xs text-text-secondary">
-          {pendingOpsCount} pending {pendingOpsCount === 1 ? "change" : "changes"}
+          {pendingOpsCount === 1
+            ? t("sidebar.pendingChangeOne", { count: pendingOpsCount })
+            : t("sidebar.pendingChangeMany", { count: pendingOpsCount })}
         </div>
       )}
     </div>

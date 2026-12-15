@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from "react";
 import { Trash2, Pencil, ChevronDown, ChevronUp, Loader2 } from "lucide-react";
 import { TextField } from "@/components/ui/TextField";
 import { useAccountStore } from "@/stores/accountStore";
+import { useLabelStore } from "@/stores/labelStore";
 import { getLabelsForAccount, type DbLabel } from "@/services/db/labels";
 import {
   getSmartLabelRulesForAccount,
@@ -15,6 +16,7 @@ import { backfillSmartLabels } from "@/services/smartLabels/backfillService";
 
 export function SmartLabelEditor() {
   const activeAccountId = useAccountStore((s) => s.activeAccountId);
+  const storeLabels = useLabelStore((s) => s.labels);
   const [rules, setRules] = useState<DbSmartLabelRule[]>([]);
   const [labels, setLabels] = useState<DbLabel[]>([]);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -45,7 +47,7 @@ export function SmartLabelEditor() {
       setLabels(l.filter((lb) => lb.type === "user")),
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps -- loadRules is stable
-  }, [activeAccountId]);
+  }, [activeAccountId, storeLabels]);
 
   const resetForm = useCallback(() => {
     setLabelId("");

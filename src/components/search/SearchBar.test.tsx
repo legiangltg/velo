@@ -59,20 +59,20 @@ vi.mock("@/stores/smartFolderStore", () => ({
 describe("getSearchPlaceholder", () => {
   it("shows from:, has:attachment, cc:, bcc: in inbox", () => {
     expect(getSearchPlaceholder("inbox")).toBe(
-      "Search... (from: cc: bcc: has:attachment)",
+      "Search... (from: cc: subject: body: has:attachment)",
     );
   });
 
   it("shows to:, has:attachment, cc:, bcc: in sent", () => {
     expect(getSearchPlaceholder("sent")).toBe(
-      "Search... (to: cc: bcc: has:attachment)",
+      "Search... (to: cc: bcc: subject: body: has:attachment)",
     );
   });
 
   it("shows all operators (from:, to:, has:attachment, cc:, bcc:) in other folders", () => {
     for (const label of ["drafts", "trash", "spam", "all", "folder-UPS"]) {
       expect(getSearchPlaceholder(label)).toBe(
-        "Search... (from: to: cc: bcc: has:attachment)",
+        "Search... (from: to: cc: bcc: subject: body: has:attachment)",
       );
     }
   });
@@ -96,20 +96,20 @@ describe("SearchBar", () => {
     mockActiveLabel = "inbox";
     const { rerender } = render(<SearchBar />);
     expect(
-      screen.getByPlaceholderText("Search... (from: cc: bcc: has:attachment)"),
+      screen.getByPlaceholderText("Search... (from: cc: subject: body: has:attachment)"),
     ).toBeInTheDocument();
 
     mockActiveLabel = "sent";
     rerender(<SearchBar />);
     expect(
-      screen.getByPlaceholderText("Search... (to: cc: bcc: has:attachment)"),
+      screen.getByPlaceholderText("Search... (to: cc: bcc: subject: body: has:attachment)"),
     ).toBeInTheDocument();
 
     mockActiveLabel = "folder-UPS";
     rerender(<SearchBar />);
     expect(
       screen.getByPlaceholderText(
-        "Search... (from: to: cc: bcc: has:attachment)",
+        "Search... (from: to: cc: bcc: subject: body: has:attachment)",
       ),
     ).toBeInTheDocument();
   });
@@ -171,6 +171,8 @@ describe("SearchBar", () => {
     expect(dialog.textContent).toContain("from:alice");
     expect(dialog.textContent).toContain("cc:lan");
     expect(dialog.textContent).toContain("bcc:audit");
+    expect(dialog.textContent).toContain('body:"keyword"');
+    expect(dialog.textContent).toContain("filename:.pdf");
     expect(dialog.textContent).toContain("has:attachment");
 
     fireEvent.click(screen.getByText("from:alice"));

@@ -168,4 +168,17 @@ describe("buildSearchQuery", () => {
     expect(mo.sql).toContain("strftime('%m'");
     expect(mo.params).toEqual(["acc-1", 11, 50]);
   });
+
+  it("builds body: filter matching both body_text and body_html", () => {
+    const { sql, params } = buildSearchQuery({ freeText: "", body: "vpn password" }, "acc-1");
+    expect(sql).toContain("m.body_text LIKE '%' || $2 || '%'");
+    expect(sql).toContain("m.body_html LIKE '%' || $2 || '%'");
+    expect(params).toEqual(["acc-1", "vpn password", 50]);
+  });
+
+  it("builds filename: filter joining attachments table", () => {
+    const { sql, params } = buildSearchQuery({ freeText: "", filename: "hopdong.pdf" }, "acc-1");
+    expect(sql).toContain("EXISTS (SELECT 1 FROM attachments a WHERE a.account_id = m.account_id AND a.message_id = m.id AND a.filename LIKE '%' || $2 || '%')");
+    expect(params).toEqual(["acc-1", "hopdong.pdf", 50]);
+  });
 });

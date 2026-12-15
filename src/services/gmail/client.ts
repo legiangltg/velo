@@ -232,7 +232,7 @@ export class GmailClient {
     const body: Record<string, unknown> = {};
     if (updates.name !== undefined) body.name = updates.name;
     if (updates.color !== undefined) body.color = updates.color;
-    return this.request(`/labels/${labelId}`, {
+    return this.request(`/labels/${encodeURIComponent(labelId)}`, {
       method: "PATCH",
       body: JSON.stringify(body),
     });
@@ -243,7 +243,7 @@ export class GmailClient {
    */
   async deleteLabel(labelId: string): Promise<void> {
     const token = await this.getValidToken();
-    const url = `${GMAIL_API_BASE}/users/me/labels/${labelId}`;
+    const url = `${GMAIL_API_BASE}/users/me/labels/${encodeURIComponent(labelId)}`;
     const response = await fetch(url, {
       method: "DELETE",
       headers: { Authorization: `Bearer ${token}` },

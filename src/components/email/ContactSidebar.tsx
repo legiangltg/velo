@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import {
   Mail, Clock, X, Send, Copy, Star, UserPlus, Check, PenLine,
-  Paperclip, Building2, ChevronDown, ChevronRight,
+  Paperclip, Building2, ChevronDown, ChevronRight, Download, Loader2,
 } from "lucide-react";
 import {
   getContactByEmail, getContactStats, getRecentThreadsWithContact,
@@ -16,7 +16,16 @@ import { useComposerStore } from "@/stores/composerStore";
 import { getThreadById, getThreadLabelIds } from "@/services/db/threads";
 import { navigateToThread } from "@/router/navigate";
 import { formatRelativeDate } from "@/utils/date";
-import { formatFileSize, getFileIcon } from "@/utils/fileTypeHelpers";
+import { formatFileSize, getFileIcon, isPdf, isText } from "@/utils/fileTypeHelpers";
+import {
+  fetchAttachmentBytes,
+  saveAttachmentBytes,
+  openAttachmentBytesWithDefaultApp,
+} from "@/utils/attachmentDownload";
+import { Modal } from "@/components/ui/Modal";
+import { Button } from "@/components/ui/Button";
+import { AttachmentPreviewContent } from "@/components/ui/AttachmentPreviewContent";
+import { useTranslation } from "@/i18n";
 import { AuthBadge } from "./AuthBadge";
 
 interface ContactSidebarProps {
@@ -27,6 +36,7 @@ interface ContactSidebarProps {
 }
 
 export function ContactSidebar({ email, name, accountId, onClose }: ContactSidebarProps) {
+  const { t } = useTranslation();
   const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
   const [stats, setStats] = useState<ContactStats | null>(null);
   const [recentThreads, setRecentThreads] = useState<{ thread_id: string; subject: string | null; last_message_at: number | null }[]>([]);
@@ -38,6 +48,21 @@ export function ContactSidebar({ email, name, accountId, onClose }: ContactSideb
   const [sameDomainContacts, setSameDomainContacts] = useState<SameDomainContact[]>([]);
   const [authResults, setAuthResults] = useState<string | null>(null);
   const [copyFeedback, setCopyFeedback] = useState(false);
+  const [copiedPeerEmail, setCopiedPeerEmail] = useState<string | null>(null);
+  const [downloadingFileKey, setDownloadingFileKey] = useState<string | null>(null);
+  const [downloadedFileKey, setDownloadedFileKey] = useState<string | null>(null);
+  const [previewTarget, setPreviewTarget] = useState<{
+    att: ContactAttachment;
+    blobUrl: string | null;
+    effectiveMime: string | null;
+    loading: boolean;
+    error: string | null;
+  } | null>(null);
+  const [openDefaultPrompt, setOpenDefaultPrompt] = useState<{
+    att: ContactAttachment;
+    opening: boolean;
+    error: string | null;
+  } | null>(null);
   const [addedFeedback, setAddedFeedback] = useState(false);
   const [editingName, setEditingName] = useState(false);
   const [editNameValue, setEditNameValue] = useState("");
@@ -45,6 +70,8 @@ export function ContactSidebar({ email, name, accountId, onClose }: ContactSideb
   const loadedRef = useRef<string | null>(null);
   const notesTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const peerCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const downloadedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const addedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const handleThreadClick = useCallback(async (threadId: string) => {
     const { threads, threadMap, setThreads } = useThreadStore.getState();
@@ -128,6 +155,123 @@ export function ContactSidebar({ email, name, accountId, onClose }: ContactSideb
     copyTimerRef.current = setTimeout(() => setCopyFeedback(false), 1500);
   }, [email]);
 
+  const handleCopyPeerEmail = useCallback((peerEmail: string) => {
+    navigator.clipboard.writeText(peerEmail);
+    setCopiedPeerEmail(peerEmail);
+    if (peerCopyTimerRef.current) clearTimeout(peerCopyTimerRef.current);
+    peerCopyTimerRef.current = setTimeout(() => setCopiedPeerEmail(null), 1500);
+  }, []);
+
+  const handleDownloadSharedFile = useCallback(
+    async (att: ContactAttachment, fileKey: string) => {
+      if (!att.message_id || !att.gmail_attachment_id || downloadingFileKey) return;
+      setDownloadingFileKey(fileKey);
+      try {
+        const bytes = await fetchAttachmentBytes(
+          att.account_id ?? accountId,
+          att.message_id,
+          att.gmail_attachment_id,
+        );
+        const saved = await saveAttachmentBytes(bytes, att.filename || "attachment");
+        if (saved) {
+          setDownloadedFileKey(fileKey);
+          if (downloadedTimerRef.current) clearTimeout(downloadedTimerRef.current);
+          downloadedTimerRef.current = setTimeout(() => setDownloadedFileKey(null), 1500);
+        }
+      } catch (err) {
+        console.error("Failed to download shared file:", err);
+      } finally {
+        setDownloadingFileKey(null);
+      }
+    },
+    [accountId, downloadingFileKey],
+  );
+
+  const previewUrlRef = useRef<string | null>(null);
+  useEffect(() => {
+    return () => {
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+        previewUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  const closePreview = useCallback(() => {
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current);
+      previewUrlRef.current = null;
+    }
+    setPreviewTarget(null);
+  }, []);
+
+  const handleSharedFileClick = useCallback(
+    async (att: ContactAttachment) => {
+      if (!att.message_id || !att.gmail_attachment_id) return;
+
+      const pdfFile = isPdf(att.mime_type, att.filename);
+      const textFile = isText(att.mime_type, att.filename);
+      if (pdfFile || textFile) {
+        if (previewUrlRef.current) {
+          URL.revokeObjectURL(previewUrlRef.current);
+          previewUrlRef.current = null;
+        }
+        const effectiveMime = pdfFile
+          ? "application/pdf"
+          : (att.mime_type && att.mime_type !== "application/octet-stream" ? att.mime_type : "text/plain");
+        setPreviewTarget({ att, blobUrl: null, effectiveMime, loading: true, error: null });
+        try {
+          const bytes = await fetchAttachmentBytes(
+            att.account_id ?? accountId,
+            att.message_id,
+            att.gmail_attachment_id,
+          );
+          const blob = new Blob([bytes.buffer as ArrayBuffer], { type: effectiveMime });
+          const blobUrl = URL.createObjectURL(blob);
+          previewUrlRef.current = blobUrl;
+          setPreviewTarget({ att, blobUrl, effectiveMime, loading: false, error: null });
+        } catch (err) {
+          console.error("Failed to preview shared file:", err);
+          setPreviewTarget({
+            att,
+            blobUrl: null,
+            effectiveMime,
+            loading: false,
+            error: t("attachment.failedPreview"),
+          });
+        }
+        return;
+      }
+
+      setOpenDefaultPrompt({ att, opening: false, error: null });
+    },
+    [accountId, t],
+  );
+
+  const handleConfirmOpenDefaultApp = useCallback(async () => {
+    if (!openDefaultPrompt || openDefaultPrompt.opening) return;
+    const { att } = openDefaultPrompt;
+    if (!att.message_id || !att.gmail_attachment_id) return;
+
+    setOpenDefaultPrompt({ att, opening: true, error: null });
+    try {
+      const bytes = await fetchAttachmentBytes(
+        att.account_id ?? accountId,
+        att.message_id,
+        att.gmail_attachment_id,
+      );
+      await openAttachmentBytesWithDefaultApp(bytes, att.filename || "attachment");
+      setOpenDefaultPrompt(null);
+    } catch (err) {
+      console.error("Failed to open shared file with default app:", err);
+      setOpenDefaultPrompt({
+        att,
+        opening: false,
+        error: t("contact.openWithDefaultFailed"),
+      });
+    }
+  }, [accountId, openDefaultPrompt, t]);
+
   const handleToggleVip = useCallback(async () => {
     if (isVip) {
       await removeVipSender(accountId, email);
@@ -181,6 +325,8 @@ export function ContactSidebar({ email, name, accountId, onClose }: ContactSideb
     return () => {
       if (notesTimerRef.current) clearTimeout(notesTimerRef.current);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      if (peerCopyTimerRef.current) clearTimeout(peerCopyTimerRef.current);
+      if (downloadedTimerRef.current) clearTimeout(downloadedTimerRef.current);
       if (addedTimerRef.current) clearTimeout(addedTimerRef.current);
     };
   }, []);
@@ -196,7 +342,7 @@ export function ContactSidebar({ email, name, accountId, onClose }: ContactSideb
         <div className="flex justify-end -mt-1 -mr-1 mb-1">
           <button
             onClick={onClose}
-            title="Close contact sidebar"
+            title={t("contact.close")}
             className="p-1 text-text-tertiary hover:text-text-primary hover:bg-bg-hover rounded transition-colors"
           >
             <X size={14} />
@@ -233,7 +379,7 @@ export function ContactSidebar({ email, name, accountId, onClose }: ContactSideb
               />
               <button
                 onClick={handleSaveEditName}
-                title="Save name"
+                title={t("contact.saveName")}
                 className="p-0.5 text-success hover:text-success/80 transition-colors"
               >
                 <Check size={14} />
@@ -255,21 +401,21 @@ export function ContactSidebar({ email, name, accountId, onClose }: ContactSideb
         <div className="flex items-center justify-center gap-3 mb-4">
           <button
             onClick={handleCompose}
-            title="Send email"
+            title={t("contact.sendEmail")}
             className="p-2 text-text-secondary hover:text-accent hover:bg-bg-hover rounded-lg transition-colors"
           >
             <Send size={16} />
           </button>
           <button
             onClick={handleCopyEmail}
-            title={copyFeedback ? "Copied!" : "Copy email"}
+            title={copyFeedback ? t("contact.copied") : t("contact.copyEmail")}
             className="p-2 text-text-secondary hover:text-accent hover:bg-bg-hover rounded-lg transition-colors"
           >
             {copyFeedback ? <Check size={16} className="text-success" /> : <Copy size={16} />}
           </button>
           <button
             onClick={handleToggleVip}
-            title={isVip ? "Remove VIP" : "Mark as VIP"}
+            title={isVip ? t("contact.removeVip") : t("contact.markVip")}
             className={`p-2 rounded-lg transition-colors ${
               isVip
                 ? "text-warning hover:text-warning/80 hover:bg-bg-hover"
@@ -289,12 +435,12 @@ export function ContactSidebar({ email, name, accountId, onClose }: ContactSideb
             {addedFeedback ? (
               <>
                 <Check size={12} className="text-success" />
-                <span className="text-success">Added!</span>
+                <span className="text-success">{t("contact.added")}</span>
               </>
             ) : (
               <>
                 <UserPlus size={12} />
-                <span>Add to Contacts</span>
+                <span>{t("contact.addToContacts")}</span>
               </>
             )}
           </button>
@@ -304,7 +450,7 @@ export function ContactSidebar({ email, name, accountId, onClose }: ContactSideb
             className="w-full flex items-center justify-center gap-1.5 px-3 py-1 text-xs text-text-tertiary hover:text-text-secondary transition-colors mb-4"
           >
             <PenLine size={11} />
-            <span>Edit name</span>
+            <span>{t("contact.editName")}</span>
           </button>
         ) : null}
 
@@ -313,18 +459,18 @@ export function ContactSidebar({ email, name, accountId, onClose }: ContactSideb
           <div className="space-y-2 mb-4">
             <div className="flex items-center gap-2 text-xs text-text-secondary">
               <Mail size={12} className="text-text-tertiary shrink-0" />
-              <span>{stats.emailCount} emails</span>
+              <span>{t("contact.emailCount", { count: stats.emailCount })}</span>
             </div>
             {stats.firstEmail && (
               <div className="flex items-center gap-2 text-xs text-text-secondary">
                 <Clock size={12} className="text-text-tertiary shrink-0" />
-                <span>First email: {formatRelativeDate(stats.firstEmail)}</span>
+                <span>{t("contact.firstEmail", { date: formatRelativeDate(stats.firstEmail) })}</span>
               </div>
             )}
             {stats.lastEmail && (
               <div className="flex items-center gap-2 text-xs text-text-secondary">
                 <Clock size={12} className="text-text-tertiary shrink-0" />
-                <span>Last email: {formatRelativeDate(stats.lastEmail)}</span>
+                <span>{t("contact.lastEmail", { date: formatRelativeDate(stats.lastEmail) })}</span>
               </div>
             )}
           </div>
@@ -338,14 +484,14 @@ export function ContactSidebar({ email, name, accountId, onClose }: ContactSideb
               className="flex items-center gap-1 text-xs font-semibold uppercase tracking-wider text-text-tertiary mb-2 hover:text-text-secondary transition-colors"
             >
               {notesExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-              Notes
+              {t("contact.notes")}
             </button>
             {notesExpanded && (
               <textarea
                 value={notes}
                 onChange={(e) => handleNotesChange(e.target.value)}
                 onBlur={handleNotesBlur}
-                placeholder="Add a note..."
+                placeholder={t("contact.notesPlaceholder")}
                 rows={3}
                 className="w-full text-xs bg-bg-primary border border-border-primary rounded-md px-2 py-1.5 text-text-secondary placeholder:text-text-tertiary focus:outline-none focus:ring-1 focus:ring-accent resize-y"
               />
@@ -358,25 +504,65 @@ export function ContactSidebar({ email, name, accountId, onClose }: ContactSideb
           <div className="mb-4">
             <h4 className="flex items-center gap-1 text-xs font-semibold uppercase tracking-wider text-text-tertiary mb-2">
               <Paperclip size={11} />
-              Shared Files
+              {t("contact.sharedFiles")}
             </h4>
             <div className="space-y-1">
-              {attachments.map((att, i) => (
-                <div
-                  key={`${att.filename}-${att.date}-${i}`}
-                  className="flex items-center gap-2 px-2 py-1.5 text-xs rounded hover:bg-bg-hover transition-colors"
-                >
-                  <span className="shrink-0">{getFileIcon(att.mime_type)}</span>
-                  <div className="min-w-0 flex-1">
-                    <div className="text-text-secondary truncate">{att.filename}</div>
-                    <div className="text-text-tertiary text-[0.625rem]">
-                      {att.size != null && formatFileSize(att.size)}
-                      {att.size != null && " \u00B7 "}
-                      {formatRelativeDate(att.date)}
-                    </div>
+              {attachments.map((att, i) => {
+                const fileKey = att.id ?? `${att.filename}-${att.date}-${i}`;
+                const canDownload = Boolean(att.message_id && att.gmail_attachment_id);
+                const isDownloading = downloadingFileKey === fileKey;
+                const isDownloaded = downloadedFileKey === fileKey;
+                const canPreviewHere = isPdf(att.mime_type, att.filename) || isText(att.mime_type, att.filename);
+                return (
+                  <div
+                    key={fileKey}
+                    className="flex items-center gap-1 rounded hover:bg-bg-hover transition-colors group"
+                  >
+                    <button
+                      type="button"
+                      disabled={!canDownload}
+                      onClick={() => handleSharedFileClick(att)}
+                      title={
+                        canDownload
+                          ? canPreviewHere
+                            ? t("contact.previewTooltip", { filename: att.filename })
+                            : t("contact.openWithDefaultAction")
+                          : att.filename
+                      }
+                      className="flex-1 min-w-0 text-left flex items-center gap-2 px-2 py-1.5 text-xs disabled:cursor-default"
+                    >
+                      <span className="shrink-0">{getFileIcon(att.mime_type)}</span>
+                      <div className="min-w-0 flex-1">
+                        <div className="text-text-secondary truncate group-hover:text-text-primary">
+                          {att.filename}
+                        </div>
+                        <div className="text-text-tertiary text-[0.625rem]">
+                          {att.size != null && formatFileSize(att.size)}
+                          {att.size != null && " \u00B7 "}
+                          {formatRelativeDate(att.date)}
+                        </div>
+                      </div>
+                    </button>
+                    {canDownload && (
+                      <button
+                        type="button"
+                        disabled={isDownloading}
+                        onClick={() => handleDownloadSharedFile(att, fileKey)}
+                        title={`${t("attachment.download")}: ${att.filename}`}
+                        className="shrink-0 p-1.5 mr-0.5 text-text-tertiary hover:text-accent transition-colors disabled:cursor-default"
+                      >
+                        {isDownloading ? (
+                          <Loader2 size={13} className="animate-spin text-accent" />
+                        ) : isDownloaded ? (
+                          <Check size={13} className="text-success" />
+                        ) : (
+                          <Download size={13} />
+                        )}
+                      </button>
+                    )}
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}
@@ -386,29 +572,38 @@ export function ContactSidebar({ email, name, accountId, onClose }: ContactSideb
           <div className="mb-4">
             <h4 className="flex items-center gap-1 text-xs font-semibold uppercase tracking-wider text-text-tertiary mb-2">
               <Building2 size={11} />
-              Others at @{domain}
+              {t("contact.othersAt", { domain })}
             </h4>
             <div className="space-y-1">
-              {sameDomainContacts.map((c) => (
-                <div
-                  key={c.email}
-                  className="flex items-center gap-2 px-2 py-1.5 text-xs rounded hover:bg-bg-hover transition-colors"
-                >
-                  {c.avatar_url ? (
-                    <img src={c.avatar_url} alt="" className="w-5 h-5 rounded-full shrink-0" />
-                  ) : (
-                    <div className="w-5 h-5 rounded-full bg-accent/20 text-accent flex items-center justify-center text-[0.5rem] font-semibold shrink-0">
-                      {(c.display_name?.[0] ?? c.email[0] ?? "?").toUpperCase()}
+              {sameDomainContacts.map((c) => {
+                const isCopied = copiedPeerEmail === c.email;
+                return (
+                  <button
+                    key={c.email}
+                    type="button"
+                    onClick={() => handleCopyPeerEmail(c.email)}
+                    title={isCopied ? t("contact.copied") : t("contact.copyAddressTooltip", { email: c.email })}
+                    className="w-full text-left flex items-center gap-2 px-2 py-1.5 text-xs rounded hover:bg-bg-hover transition-colors group"
+                  >
+                    {c.avatar_url ? (
+                      <img src={c.avatar_url} alt="" className="w-5 h-5 rounded-full shrink-0" />
+                    ) : (
+                      <div className="w-5 h-5 rounded-full bg-accent/20 text-accent flex items-center justify-center text-[0.5rem] font-semibold shrink-0">
+                        {(c.display_name?.[0] ?? c.email[0] ?? "?").toUpperCase()}
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="text-text-secondary truncate group-hover:text-text-primary">
+                        {c.display_name ?? c.email.split("@")[0]}
+                      </div>
+                      <div className="text-text-tertiary text-[0.625rem] truncate">{c.email}</div>
                     </div>
-                  )}
-                  <div className="min-w-0">
-                    <div className="text-text-secondary truncate">
-                      {c.display_name ?? c.email.split("@")[0]}
-                    </div>
-                    <div className="text-text-tertiary text-[0.625rem] truncate">{c.email}</div>
-                  </div>
-                </div>
-              ))}
+                    <span className="shrink-0 text-text-tertiary group-hover:text-accent transition-colors">
+                      {isCopied ? <Check size={13} className="text-success" /> : <Copy size={13} />}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </div>
         )}
@@ -417,7 +612,7 @@ export function ContactSidebar({ email, name, accountId, onClose }: ContactSideb
         {recentThreads.length > 0 && (
           <div>
             <h4 className="text-xs font-semibold uppercase tracking-wider text-text-tertiary mb-2">
-              Recent Conversations
+              {t("contact.recentConversations")}
             </h4>
             <div className="space-y-1">
               {recentThreads.map((thread) => (
@@ -427,7 +622,7 @@ export function ContactSidebar({ email, name, accountId, onClose }: ContactSideb
                   className="w-full text-left px-2 py-1.5 text-xs rounded hover:bg-bg-hover transition-colors group"
                 >
                   <div className="text-text-secondary group-hover:text-text-primary truncate">
-                    {thread.subject ?? "(No subject)"}
+                    {thread.subject ?? t("thread.noSubject")}
                   </div>
                   {thread.last_message_at && (
                     <div className="text-text-tertiary text-[0.625rem] mt-0.5">
@@ -440,6 +635,90 @@ export function ContactSidebar({ email, name, accountId, onClose }: ContactSideb
           </div>
         )}
       </div>
+
+      {/* Inline preview modal for PDF and text shared files */}
+      <Modal
+        isOpen={Boolean(previewTarget)}
+        onClose={closePreview}
+        title={previewTarget?.att.filename ?? ""}
+        width="w-[min(92vw,760px)]"
+      >
+        <div className="flex flex-col max-h-[82vh]">
+          <AttachmentPreviewContent
+            blobUrl={previewTarget?.blobUrl ?? null}
+            mimeType={previewTarget?.effectiveMime ?? null}
+            filename={previewTarget?.att.filename ?? null}
+            isPreviewable={true}
+            loading={previewTarget?.loading ?? false}
+            error={previewTarget?.error ?? null}
+          />
+          {previewTarget && (
+            <div className="flex items-center justify-end gap-2 px-4 py-2.5 border-t border-border-primary shrink-0">
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => handleDownloadSharedFile(previewTarget.att, previewTarget.att.id ?? previewTarget.att.filename)}
+              >
+                {t("attachment.download")}
+              </Button>
+              <Button variant="primary" size="sm" onClick={closePreview}>
+                {t("common.close")}
+              </Button>
+            </div>
+          )}
+        </div>
+      </Modal>
+
+      {/* Confirmation dialog to open non-previewable shared files with Windows default app */}
+      <Modal
+        isOpen={Boolean(openDefaultPrompt)}
+        onClose={() => setOpenDefaultPrompt(null)}
+        title={t("contact.openWithDefaultPromptTitle")}
+        width="w-96"
+      >
+        <div className="p-4 space-y-4">
+          <p className="text-xs text-text-secondary">
+            {t("contact.openWithDefaultPromptMessage", {
+              filename: openDefaultPrompt?.att.filename ?? "",
+            })}
+          </p>
+          {openDefaultPrompt?.error && (
+            <p className="text-xs text-danger">{openDefaultPrompt.error}</p>
+          )}
+          <div className="flex items-center justify-end gap-2">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setOpenDefaultPrompt(null)}
+              disabled={openDefaultPrompt?.opening}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={openDefaultPrompt?.opening}
+              onClick={() => {
+                if (!openDefaultPrompt) return;
+                const target = openDefaultPrompt.att;
+                setOpenDefaultPrompt(null);
+                handleDownloadSharedFile(target, target.id ?? target.filename);
+              }}
+            >
+              {t("attachment.download")}
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={handleConfirmOpenDefaultApp}
+              disabled={openDefaultPrompt?.opening}
+            >
+              {openDefaultPrompt?.opening && <Loader2 size={13} className="animate-spin mr-1" />}
+              {t("contact.openWithDefaultAction")}
+            </Button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }

@@ -8,33 +8,38 @@ import { useActiveLabel } from "@/hooks/useRouteNavigation";
 import { useClickOutside } from "@/hooks/useClickOutside";
 import { InputDialog } from "@/components/ui/InputDialog";
 import { Search, X, FolderPlus, HelpCircle } from "lucide-react";
+import { translate, useTranslation, type TranslationKey } from "@/i18n";
 
-const SEARCH_GUIDE_ITEMS: { token: string; insert: string; desc: string }[] = [
-  { token: "from:alice", insert: "from:", desc: "Sender name or email" },
-  { token: "to:bob@", insert: "to:", desc: "Recipient email" },
-  { token: "cc:lan", insert: "cc:", desc: "CC recipient" },
-  { token: "bcc:audit", insert: "bcc:", desc: "BCC recipient" },
-  { token: 'subject:"Q3 report"', insert: "subject:", desc: "Subject contains text" },
-  { token: "has:attachment", insert: "has:attachment ", desc: "Emails with attachments" },
-  { token: "is:unread", insert: "is:unread ", desc: "Unread emails (also is:read, is:starred)" },
-  { token: "label:work", insert: "label:", desc: "Filter by label or folder name" },
+const SEARCH_GUIDE_ITEMS: { token: string; insert: string; descKey: TranslationKey }[] = [
+  { token: "from:alice", insert: "from:", descKey: "search.guideFrom" },
+  { token: "to:bob@", insert: "to:", descKey: "search.guideTo" },
+  { token: "cc:lan", insert: "cc:", descKey: "search.guideCc" },
+  { token: "bcc:audit", insert: "bcc:", descKey: "search.guideBcc" },
+  { token: 'subject:"Q3 report"', insert: "subject:", descKey: "search.guideSubject" },
+  { token: 'body:"keyword"', insert: "body:", descKey: "search.guideBody" },
+  { token: "filename:.pdf", insert: "filename:", descKey: "search.guideFilename" },
+  { token: "has:attachment", insert: "has:attachment ", descKey: "search.guideAttachment" },
+  { token: "is:unread", insert: "is:unread ", descKey: "search.guideUnread" },
+  { token: "label:work", insert: "label:", descKey: "search.guideLabel" },
 ];
 
 export function getSearchPlaceholder(activeLabel: string): string {
   if (activeLabel === "inbox") {
-    return "Search... (from: cc: bcc: has:attachment)";
+    return translate("search.placeholderInbox");
   }
   if (activeLabel === "sent") {
-    return "Search... (to: cc: bcc: has:attachment)";
+    return translate("search.placeholderSent");
   }
-  return "Search... (from: to: cc: bcc: has:attachment)";
+  return translate("search.placeholderOther");
 }
 
 export function SearchBar() {
+  const { t } = useTranslation();
   const searchQuery = useThreadStore((s) => s.searchQuery);
   const activeAccountId = useAccountStore((s) => s.activeAccountId);
   const yearFilter = useUIStore((s) => s.yearFilter);
   const monthFilter = useUIStore((s) => s.monthFilter);
+  const readFilter = useUIStore((s) => s.readFilter);
   const activeLabel = useActiveLabel();
   const [localQuery, setLocalQuery] = useState(searchQuery);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -93,12 +98,21 @@ export function SearchBar() {
             yearFilter !== null || monthFilter !== null
               ? { year: yearFilter, month: monthFilter }
               : undefined;
-          const hits = await searchMessages(
-            value,
-            activeAccountId ?? undefined,
-            100,
-            dateFilter,
-          );
+          const hits =
+            readFilter !== "all"
+              ? await searchMessages(
+                  value,
+                  activeAccountId ?? undefined,
+                  100,
+                  dateFilter,
+                  readFilter,
+                )
+              : await searchMessages(
+                  value,
+                  activeAccountId ?? undefined,
+                  100,
+                  dateFilter,
+                );
           if (reqId !== requestIdRef.current) return;
           const threadIds = new Set<string>();
           const messageIds = new Map<string, string>();
@@ -115,7 +129,7 @@ export function SearchBar() {
         }
       }, 200);
     },
-    [activeAccountId, yearFilter, monthFilter],
+    [activeAccountId, yearFilter, monthFilter, readFilter],
   );
 
   const handleClear = useCallback(() => {
@@ -180,7 +194,7 @@ export function SearchBar() {
                 <button
                   onClick={handleSaveAsSmartFolder}
                   className="text-text-tertiary hover:text-accent transition-colors"
-                  title="Save as Smart Folder"
+                  title={t("search.saveSmartFolder")}
                 >
                   <FolderPlus size={14} />
                 </button>
@@ -197,8 +211,8 @@ export function SearchBar() {
         <button
           type="button"
           onClick={() => setShowGuide((v) => !v)}
-          title="Search syntax guide"
-          aria-label="Search syntax guide"
+          title={t("search.guideTitle")}
+          aria-label={t("search.guideTitle")}
           aria-expanded={showGuide}
           className={`p-1.5 rounded-md border transition-colors shrink-0 ${
             showGuide
@@ -213,22 +227,22 @@ export function SearchBar() {
       {showGuide && (
         <div
           role="dialog"
-          aria-label="Search syntax guide"
+          aria-label={t("search.guideTitle")}
           className="absolute left-0 right-0 top-full mt-1.5 z-50 bg-bg-primary border border-border-primary rounded-lg shadow-lg p-3 text-xs space-y-2.5 max-h-[70vh] overflow-y-auto"
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="font-semibold text-text-primary">Search syntax guide</span>
+            <span className="font-semibold text-text-primary">{t("search.guideTitle")}</span>
             <button
               type="button"
               onClick={() => setShowGuide(false)}
-              aria-label="Close search guide"
+              aria-label={t("search.closeGuide")}
               className="text-text-tertiary hover:text-text-primary"
             >
               <X size={13} />
             </button>
           </div>
           <p className="text-[0.6875rem] text-text-secondary leading-relaxed">
-            Type keywords to search across <strong>subject, sender, and body text</strong> (3+ chars for partial match). Combine multiple conditions with spaces (AND). Wrap phrases in quotes, e.g. <code className="px-1 py-0.5 rounded bg-bg-tertiary">&quot;Q3 report&quot;</code>.
+            {t("search.guideDescPrefix")}<strong>{t("search.guideDescBold")}</strong>{t("search.guideDescSuffix")}<code className="px-1 py-0.5 rounded bg-bg-tertiary">&quot;Q3 report&quot;</code>.
           </p>
           <div className="space-y-1">
             {SEARCH_GUIDE_ITEMS.map((item) => (
@@ -242,13 +256,13 @@ export function SearchBar() {
                   {item.token}
                 </code>
                 <span className="text-[0.6875rem] text-text-secondary truncate">
-                  {item.desc}
+                  {t(item.descKey)}
                 </span>
               </button>
             ))}
           </div>
           <div className="pt-1.5 border-t border-border-secondary text-[0.6875rem] text-text-tertiary">
-            Example: <code className="font-mono text-text-secondary">from:alice has:attachment is:unread invoice</code>
+            {t("search.guideExample")} <code className="font-mono text-text-secondary">from:alice has:attachment is:unread invoice</code>
           </div>
         </div>
       )}
@@ -259,11 +273,11 @@ export function SearchBar() {
         onSubmit={(values) => {
           useSmartFolderStore.getState().createFolder(values.name!.trim(), localQuery.trim(), activeAccountId ?? undefined);
         }}
-        title="Save as Smart Folder"
+        title={t("search.saveSmartFolder")}
         fields={[
-          { key: "name", label: "Name", defaultValue: localQuery.trim() },
+          { key: "name", label: t("sidebar.smartFolderName"), defaultValue: localQuery.trim() },
         ]}
-        submitLabel="Save"
+        submitLabel={t("common.save")}
       />
     </div>
   );

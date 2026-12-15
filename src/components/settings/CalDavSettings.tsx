@@ -5,6 +5,7 @@ import { TextField } from "@/components/ui/TextField";
 import { discoverCalDavSettings, testCalDavConnection } from "@/services/calendar/autoDiscovery";
 import { updateAccountCalDav, type DbAccount } from "@/services/db/accounts";
 import { removeCalendarProvider } from "@/services/calendar/providerFactory";
+import { useTranslation } from "@/i18n";
 
 interface CalDavSettingsProps {
   account: DbAccount;
@@ -12,25 +13,37 @@ interface CalDavSettingsProps {
 }
 
 export function CalDavSettings({ account, onSaved }: CalDavSettingsProps) {
+  const { t } = useTranslation();
   const [caldavUrl, setCaldavUrl] = useState(account.caldav_url ?? "");
   const [username, setUsername] = useState(account.caldav_username ?? account.email);
   const [password, setPassword] = useState(account.caldav_password ?? "");
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null);
   const [saving, setSaving] = useState(false);
-  const [discovered, setDiscovered] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
 
-  // Auto-discover on mount if not already configured
+  // Sync form state whenever the selected account or its saved CalDAV fields change
   useEffect(() => {
-    if (!account.caldav_url && !discovered) {
-      setDiscovered(true);
-      discoverCalDavSettings(account.email).then((result) => {
-        if (result.caldavUrl) {
-          setCaldavUrl(result.caldavUrl);
-        }
-      });
-    }
-  }, [account.email, account.caldav_url, discovered]);
+    setCaldavUrl(account.caldav_url ?? "");
+    setUsername(account.caldav_username ?? account.email);
+    setPassword(account.caldav_password ?? "");
+    setTestResult(null);
+    setSavedNotice(false);
+  }, [account.id, account.caldav_url, account.caldav_username, account.caldav_password, account.email]);
+
+  // Auto-discover on mount / account switch if not already configured
+  useEffect(() => {
+    if (account.caldav_url) return;
+    let cancelled = false;
+    discoverCalDavSettings(account.email).then((result) => {
+      if (!cancelled && result.caldavUrl) {
+        setCaldavUrl((prev) => prev || result.caldavUrl || "");
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [account.id, account.email, account.caldav_url]);
 
   const handleTest = useCallback(async () => {
     setTesting(true);
@@ -42,6 +55,7 @@ export function CalDavSettings({ account, onSaved }: CalDavSettingsProps) {
 
   const handleSave = useCallback(async () => {
     setSaving(true);
+    setSavedNotice(false);
     try {
       await updateAccountCalDav(account.id, {
         caldavUrl,
@@ -50,6 +64,7 @@ export function CalDavSettings({ account, onSaved }: CalDavSettingsProps) {
         calendarProvider: "caldav",
       });
       removeCalendarProvider(account.id);
+      setSavedNotice(true);
       onSaved();
     } catch (err) {
       console.error("Failed to save CalDAV settings:", err);
@@ -72,6 +87,7 @@ export function CalDavSettings({ account, onSaved }: CalDavSettingsProps) {
       setUsername(account.email);
       setPassword("");
       setTestResult(null);
+      setSavedNotice(false);
       onSaved();
     } finally {
       setSaving(false);
@@ -79,21 +95,25 @@ export function CalDavSettings({ account, onSaved }: CalDavSettingsProps) {
   }, [account.id, account.email, onSaved]);
 
   const isConfigured = !!account.caldav_url;
+  const isStandaloneCalDav = account.provider === "caldav";
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <h4 className="text-sm font-medium text-text-primary">Calendar (CalDAV)</h4>
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-xs text-text-tertiary">
+          {isStandaloneCalDav
+            ? t("settings.accounts.caldavDescStandalone")
+            : t("settings.accounts.caldavDescImap")}
+        </p>
         {isConfigured && (
-          <span className="text-xs text-success font-medium">Connected</span>
+          <span className="shrink-0 text-xs text-success font-medium">
+            {t("settings.accounts.caldavConnected")}
+          </span>
         )}
       </div>
-      <p className="text-xs text-text-tertiary">
-        Connect a CalDAV calendar server to enable calendar features for this IMAP account.
-      </p>
 
       <TextField
-        label="CalDAV Server URL"
+        label={t("settings.accounts.caldavServerUrl")}
         type="url"
         value={caldavUrl}
         onChange={(e) => setCaldavUrl(e.target.value)}
@@ -101,7 +121,7 @@ export function CalDavSettings({ account, onSaved }: CalDavSettingsProps) {
       />
 
       <TextField
-        label="Username"
+        label={t("settings.accounts.caldavUsername")}
         type="text"
         value={username}
         onChange={(e) => setUsername(e.target.value)}
@@ -109,7 +129,7 @@ export function CalDavSettings({ account, onSaved }: CalDavSettingsProps) {
       />
 
       <TextField
-        label="Password / App Password"
+        label={t("settings.accounts.caldavPassword")}
         type="password"
         value={password}
         onChange={(e) => setPassword(e.target.value)}
@@ -131,7 +151,7 @@ export function CalDavSettings({ account, onSaved }: CalDavSettingsProps) {
           disabled={testing || !caldavUrl || !password}
         >
           {testing && <Loader2 size={14} className="animate-spin" />}
-          {testing ? "Testing..." : "Test Connection"}
+          {testing ? t("settings.accounts.caldavTesting") : t("settings.accounts.caldavTest")}
         </Button>
 
         <Button
@@ -140,17 +160,21 @@ export function CalDavSettings({ account, onSaved }: CalDavSettingsProps) {
           onClick={handleSave}
           disabled={saving || !caldavUrl || !password}
         >
-          {saving ? "Saving..." : "Save"}
+          {saving
+            ? t("settings.accounts.caldavSaving")
+            : savedNotice
+              ? t("settings.accounts.savedSuccess")
+              : t("common.save")}
         </Button>
 
-        {isConfigured && (
+        {isConfigured && !isStandaloneCalDav && (
           <Button
             variant="ghost"
             size="sm"
             onClick={handleRemove}
             disabled={saving}
           >
-            Remove
+            {t("settings.accounts.remove")}
           </Button>
         )}
       </div>

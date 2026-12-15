@@ -181,12 +181,39 @@ export async function deleteMovedPlaceholdersByMessageId(
   accountId: string,
   messageIdHeader: string,
 ): Promise<void> {
+  const bare = messageIdHeader.trim().replace(/^<|>$/g, "");
+  if (!bare) return;
+  const bracketed = `<${bare}>`;
+
   const db = await getDb();
+  const placeholderThreads = await db.select<{ thread_id: string }[]>(
+    `SELECT DISTINCT thread_id FROM messages
+     WHERE account_id = $1 AND imap_uid IS NULL
+       AND (message_id_header = $2 OR message_id_header = $3)`,
+    [accountId, bare, bracketed],
+  );
+
   await db.execute(
     `DELETE FROM messages
-     WHERE account_id = $1 AND imap_uid IS NULL AND message_id_header = $2`,
-    [accountId, messageIdHeader],
+     WHERE account_id = $1 AND imap_uid IS NULL
+       AND (message_id_header = $2 OR message_id_header = $3)`,
+    [accountId, bare, bracketed],
   );
+
+  for (const { thread_id: threadId } of placeholderThreads) {
+    await db.execute(
+      `DELETE FROM thread_labels
+       WHERE account_id = $1 AND thread_id = $2
+         AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.account_id = $1 AND m.thread_id = $2)`,
+      [accountId, threadId],
+    );
+    await db.execute(
+      `DELETE FROM threads
+       WHERE account_id = $1 AND id = $2
+         AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.account_id = $1 AND m.thread_id = $2)`,
+      [accountId, threadId],
+    );
+  }
 }
 
 /**

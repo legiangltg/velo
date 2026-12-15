@@ -12,15 +12,28 @@ vi.mock("@/services/db/attachments", () => ({
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({
   save: vi.fn(),
+  open: vi.fn(),
 }));
 
 vi.mock("@tauri-apps/plugin-fs", () => ({
   writeFile: vi.fn(),
+  mkdir: vi.fn().mockResolvedValue(undefined),
+  BaseDirectory: { AppData: 1 },
+}));
+
+vi.mock("@tauri-apps/api/path", () => ({
+  appDataDir: vi.fn().mockResolvedValue("C:\\Users\\Test\\AppData\\Roaming\\velo"),
+  join: vi.fn((...parts: string[]) => parts.join("\\")),
+}));
+
+vi.mock("@tauri-apps/plugin-opener", () => ({
+  openPath: vi.fn().mockResolvedValue(undefined),
 }));
 
 import { getEmailProvider } from "@/services/email/providerFactory";
-import { save } from "@tauri-apps/plugin-dialog";
+import { save, open } from "@tauri-apps/plugin-dialog";
 import { writeFile } from "@tauri-apps/plugin-fs";
+import { openPath } from "@tauri-apps/plugin-opener";
 
 const makeAttachment = (overrides: Partial<DbAttachment> = {}): DbAttachment => ({
   id: "att-1",
@@ -306,6 +319,97 @@ describe("AttachmentList", () => {
     // Should not throw — the component normalizes - to + and _ to /
     await waitFor(() => {
       expect(mockFetchAttachment).toHaveBeenCalled();
+    });
+  });
+
+  it("supports controlled previewAttachment and strips base64 whitespace for PDF iframe preview", async () => {
+    const pdfAtt = makeAttachment({
+      id: "att-pdf",
+      filename: "contract.pdf",
+      mime_type: "application/pdf",
+      gmail_attachment_id: "part-pdf",
+    });
+    const paddedBase64 = `${btoa("%PDF-1.4\n")}\n\r `;
+    mockFetchAttachment.mockResolvedValue({
+      data: paddedBase64,
+      size: 9,
+    });
+    const onPreviewChange = vi.fn();
+
+    render(
+      <AttachmentList
+        accountId="acc-1"
+        messageId="msg-1"
+        attachments={[pdfAtt]}
+        previewAttachment={pdfAtt}
+        onPreviewChange={onPreviewChange}
+      />,
+    );
+
+    await waitFor(() => {
+      const iframe = screen.getByTitle("contract.pdf");
+      expect(iframe.tagName).toBe("IFRAME");
+      expect(iframe.getAttribute("src")).toMatch(/^blob:/);
+    });
+
+    fireEvent.click(screen.getByText("×"));
+    expect(onPreviewChange).toHaveBeenCalledWith(null);
+  });
+
+  it("renders Download all button for multiple attachments and saves them to picked directory", async () => {
+    const attachments = [
+      makeAttachment({ id: "att-1", gmail_attachment_id: "gid-1", filename: "a.png" }),
+      makeAttachment({ id: "att-2", gmail_attachment_id: "gid-2", filename: "b.pdf", mime_type: "application/pdf" }),
+    ];
+    mockFetchAttachment
+      .mockResolvedValueOnce({ data: btoa("file-a"), size: 6 })
+      .mockResolvedValueOnce({ data: btoa("file-b"), size: 6 });
+    vi.mocked(open).mockResolvedValueOnce("C:\\Downloads\\Batch");
+    vi.mocked(writeFile).mockResolvedValue(undefined as never);
+
+    render(
+      <AttachmentList
+        accountId="acc-1"
+        messageId="msg-1"
+        attachments={attachments}
+      />,
+    );
+
+    fireEvent.click(screen.getByText("Download all"));
+
+    await waitFor(() => {
+      expect(open).toHaveBeenCalledWith({ directory: true, multiple: false });
+      expect(writeFile).toHaveBeenCalledWith("C:\\Downloads\\Batch\\a.png", expect.any(Uint8Array));
+      expect(writeFile).toHaveBeenCalledWith("C:\\Downloads\\Batch\\b.pdf", expect.any(Uint8Array));
+    });
+  });
+
+  it("opens attachment with default Windows app from preview modal", async () => {
+    mockFetchAttachment.mockResolvedValueOnce({ data: btoa("doc-data"), size: 8 });
+    vi.mocked(writeFile).mockResolvedValue(undefined as never);
+
+    render(
+      <AttachmentList
+        accountId="acc-1"
+        messageId="msg-1"
+        attachments={[
+          makeAttachment({
+            id: "att-doc",
+            gmail_attachment_id: "gid-doc",
+            filename: "notes.docx",
+            mime_type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          }),
+        ]}
+      />,
+    );
+
+    fireEvent.click(screen.getByText("notes.docx"));
+    fireEvent.click(await screen.findByText("Open with default app"));
+
+    await waitFor(() => {
+      expect(openPath).toHaveBeenCalledWith(
+        "C:\\Users\\Test\\AppData\\Roaming\\velo\\shared_preview\\notes.docx",
+      );
     });
   });
 });

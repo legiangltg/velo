@@ -311,6 +311,19 @@ export function startBackgroundSync(accountIds: string[], skipImmediateSync = fa
   syncTimer = setInterval(() => {
     runSync(accountIds);
   }, SYNC_INTERVAL_MS);
+
+  // Instant push for IMAP INBOX via RFC 2177 IDLE
+  import("../imap/imapIdleManager")
+    .then(({ startImapIdleListeners }) =>
+      startImapIdleListeners(accountIds, (accountId) => {
+        void syncAccount(accountId).catch((err) => {
+          console.warn(`[syncManager] IDLE-triggered sync failed for ${accountId}:`, err);
+        });
+      }),
+    )
+    .catch((err) => {
+      console.debug("[syncManager] IMAP IDLE listeners unavailable:", err);
+    });
 }
 
 /**
@@ -321,42 +334,14 @@ export function stopBackgroundSync(): void {
     clearInterval(syncTimer);
     syncTimer = null;
   }
+
+  import("../imap/imapIdleManager")
+    .then(({ stopImapIdleListeners }) => stopImapIdleListeners())
+    .catch(() => {});
 }
 
-export interface SyncPeriodRange {
-  startDate: Date;
-  endExclusiveDate: Date;
-  label: string;
-}
-
-/**
- * Convert UI year/month filters into an exact `[startDate, endExclusiveDate)` range.
- * Returns `null` if neither year nor month is selected.
- */
-export function resolveSyncPeriodRange(
-  yearFilter: number | null,
-  monthFilter: number | null,
-  now = new Date(),
-): SyncPeriodRange | null {
-  if (yearFilter === null && monthFilter === null) return null;
-
-  const year = yearFilter ?? now.getFullYear();
-  if (monthFilter !== null) {
-    const startDate = new Date(year, monthFilter - 1, 1, 0, 0, 0, 0);
-    const endExclusiveDate = new Date(year, monthFilter, 1, 0, 0, 0, 0);
-    return {
-      startDate,
-      endExclusiveDate,
-      label: `${year}-${String(monthFilter).padStart(2, "0")}`,
-    };
-  }
-
-  return {
-    startDate: new Date(year, 0, 1, 0, 0, 0, 0),
-    endExclusiveDate: new Date(year + 1, 0, 1, 0, 0, 0, 0),
-    label: String(year),
-  };
-}
+import { resolveSyncPeriodRange, type SyncPeriodRange } from "../sync/syncPeriod";
+export { resolveSyncPeriodRange, type SyncPeriodRange };
 
 async function runSerializedAccountTask(
   accountId: string,

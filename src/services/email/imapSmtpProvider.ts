@@ -39,20 +39,30 @@ function base64UrlDecode(input: string): string {
   return new TextDecoder().decode(bytes);
 }
 
+function splitHeadersAndBody(raw: string): { headerSection: string; body: string } {
+  const crlfIdx = raw.indexOf("\r\n\r\n");
+  if (crlfIdx !== -1) {
+    return { headerSection: raw.slice(0, crlfIdx), body: raw.slice(crlfIdx + 4) };
+  }
+  const lfIdx = raw.indexOf("\n\n");
+  if (lfIdx !== -1) {
+    return { headerSection: raw.slice(0, lfIdx), body: raw.slice(lfIdx + 2) };
+  }
+  return { headerSection: raw, body: "" };
+}
+
 /**
- * Parse basic RFC 2822 headers from a raw email string.
- * Returns a map of header name (lowercase) → header value.
+ * Parse basic RFC 2822 headers from a raw header or message string.
+ * Returns a map of header name (lowercase) -> header value.
  */
-function parseBasicHeaders(raw: string): Map<string, string> {
+function parseBasicHeaders(rawHeaderOrMsg: string): Map<string, string> {
   const headers = new Map<string, string>();
-  // Headers end at the first blank line
-  const headerEnd = raw.indexOf("\r\n\r\n");
-  const headerSection = headerEnd !== -1 ? raw.slice(0, headerEnd) : raw;
+  const { headerSection } = splitHeadersAndBody(rawHeaderOrMsg);
 
   // Unfold continuation lines (lines starting with space/tab are continuations)
-  const unfolded = headerSection.replace(/\r\n([ \t])/g, " ");
+  const unfolded = headerSection.replace(/\r?\n([ \t])/g, " ");
 
-  for (const line of unfolded.split("\r\n")) {
+  for (const line of unfolded.split(/\r?\n/)) {
     const colonIdx = line.indexOf(":");
     if (colonIdx === -1) continue;
     const name = line.slice(0, colonIdx).trim().toLowerCase();
@@ -63,39 +73,110 @@ function parseBasicHeaders(raw: string): Map<string, string> {
   return headers;
 }
 
+function decodeBase64ToUtf8(b64: string): string {
+  try {
+    const binary = atob(b64.replace(/\s+/g, ""));
+    const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return b64;
+  }
+}
+
+interface ExtractedMimeContent {
+  bodyHtml: string | null;
+  bodyText: string;
+  snippet: string;
+  hasAttachments: boolean;
+}
+
 /**
- * Extract a plain-text snippet from a raw RFC 2822 email body.
+ * Recursively extract HTML body, plain text body, snippet, and attachment flag
+ * from an RFC 2822 / multipart MIME message.
  */
-function extractSnippet(raw: string, maxLen = 200): string {
-  const bodyStart = raw.indexOf("\r\n\r\n");
-  if (bodyStart === -1) return "";
+function extractMimeContent(raw: string, maxSnippetLen = 200): ExtractedMimeContent {
+  const state: {
+    bodyHtml: string | null;
+    bodyText: string;
+    hasAttachments: boolean;
+  } = {
+    bodyHtml: null,
+    bodyText: "",
+    hasAttachments: false,
+  };
+  const inlineImages = new Map<string, string>();
 
-  let body = raw.slice(bodyStart + 4);
+  const walk = (partRaw: string): void => {
+    const { headerSection, body } = splitHeadersAndBody(partRaw);
+    const headers = parseBasicHeaders(headerSection);
+    const contentType = headers.get("content-type") ?? "text/plain";
+    const lowerCt = contentType.toLowerCase();
+    const disposition = (headers.get("content-disposition") ?? "").toLowerCase();
+    const encoding = (headers.get("content-transfer-encoding") ?? "").trim().toLowerCase();
 
-  // For multipart messages, try to find the text/plain part
-  const contentType = parseBasicHeaders(raw).get("content-type") ?? "";
-  const boundaryMatch = contentType.match(/boundary="?([^";\s]+)"?/);
-  if (boundaryMatch) {
-    const boundary = boundaryMatch[1]!;
-    const parts = body.split(`--${boundary}`);
-    for (const part of parts) {
-      if (part.toLowerCase().includes("content-type: text/plain")) {
-        const partBodyStart = part.indexOf("\r\n\r\n");
-        if (partBodyStart !== -1) {
-          body = part.slice(partBodyStart + 4);
-          break;
-        }
+    const boundaryMatch = contentType.match(/boundary=(?:"([^"]+)"|([^;\s\r\n]+))/i);
+    if (lowerCt.includes("multipart/") && boundaryMatch) {
+      const boundary = boundaryMatch[1] ?? boundaryMatch[2];
+      if (!boundary) return;
+      const chunks = body.split(`--${boundary}`);
+      // Index 0 is the MIME preamble before the first boundary
+      for (let i = 1; i < chunks.length; i++) {
+        const chunk = chunks[i]!;
+        if (chunk.startsWith("--")) break; // closing boundary
+        const trimmedStart = chunk.replace(/^\r?\n/, "");
+        if (trimmedStart) walk(trimmedStart);
       }
+      return;
     }
+
+    if (disposition.startsWith("attachment")) {
+      state.hasAttachments = true;
+      return;
+    }
+
+    const contentId = headers.get("content-id")?.trim().replace(/^<|>$/g, "");
+    if (contentId && lowerCt.startsWith("image/")) {
+      const mimeType = contentType.split(";")[0]?.trim() || "image/png";
+      inlineImages.set(contentId, `data:${mimeType};base64,${body.replace(/\s+/g, "")}`);
+      return;
+    }
+
+    const decodedBody = encoding === "base64" ? decodeBase64ToUtf8(body) : body;
+    if (lowerCt.includes("text/html") && state.bodyHtml === null) {
+      state.bodyHtml = decodedBody.trim();
+    } else if (lowerCt.includes("text/plain") && !state.bodyText) {
+      state.bodyText = decodedBody.trim();
+    }
+  };
+
+  walk(raw);
+
+  if (state.bodyHtml && inlineImages.size > 0) {
+    state.bodyHtml = state.bodyHtml.replace(/src=["']cid:([^"']+)["']/gi, (match: string, cid: string) => {
+      const dataUrl = inlineImages.get(cid);
+      return dataUrl ? `src="${dataUrl}"` : match;
+    });
   }
 
-  // Strip HTML tags if present, trim, and truncate
-  return body
-    .replace(/<[^>]+>/g, "")
-    .replace(/&nbsp;/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, maxLen);
+  const plainForSnippet =
+    state.bodyText ||
+    (state.bodyHtml
+      ? state.bodyHtml
+          .replace(/<[^>]+>/g, " ")
+          .replace(/&nbsp;/gi, " ")
+          .replace(/&amp;/gi, "&")
+          .replace(/&lt;/gi, "<")
+          .replace(/&gt;/gi, ">")
+      : "");
+
+  const snippet = plainForSnippet.replace(/\s+/g, " ").trim().slice(0, maxSnippetLen);
+
+  return {
+    bodyHtml: state.bodyHtml,
+    bodyText: state.bodyText || snippet,
+    snippet,
+    hasAttachments: state.hasAttachments,
+  };
 }
 
 /**
@@ -455,13 +536,14 @@ export class ImapSmtpProvider implements EmailProvider {
   ): Promise<void> {
     const raw = base64UrlDecode(rawBase64Url);
     const headers = parseBasicHeaders(raw);
-    const snippet = extractSnippet(raw);
+    const { bodyHtml, bodyText, snippet, hasAttachments } = extractMimeContent(raw);
 
     const from = headers.get("from") ?? "";
     const to = headers.get("to") ?? "";
     const cc = headers.get("cc") ?? null;
     const subject = headers.get("subject") ?? null;
-    const messageIdHeader = headers.get("message-id") ?? null;
+    const rawMsgIdHeader = headers.get("message-id") ?? null;
+    const messageIdHeader = rawMsgIdHeader ? rawMsgIdHeader.replace(/^<|>$/g, "").trim() : null;
     const inReplyTo = headers.get("in-reply-to") ?? null;
     const references = headers.get("references") ?? null;
     const now = Date.now();
@@ -488,7 +570,7 @@ export class ImapSmtpProvider implements EmailProvider {
         isRead: true,
         isStarred: false,
         isImportant: false,
-        hasAttachments: false,
+        hasAttachments,
       });
       await setThreadLabels(this.accountId, effectiveThreadId, ["SENT"]);
     }
@@ -497,10 +579,6 @@ export class ImapSmtpProvider implements EmailProvider {
     const fromNameMatch = from.match(/^([^<]*)<[^>]+>/);
     const fromName = fromNameMatch ? fromNameMatch[1]!.trim() : null;
     const fromAddress = from.replace(/.*<([^>]+)>.*/, "$1").trim();
-
-    // Parse body for HTML and text
-    const bodyStart = raw.indexOf("\r\n\r\n");
-    const bodyHtml = bodyStart !== -1 ? raw.slice(bodyStart + 4) : null;
 
     await upsertMessage({
       id: messageId,
@@ -517,8 +595,8 @@ export class ImapSmtpProvider implements EmailProvider {
       date: now,
       isRead: true,
       isStarred: false,
-      bodyHtml: bodyHtml ? bodyHtml.slice(0, 50000) : null, // Limit stored body size
-      bodyText: snippet,
+      bodyHtml: bodyHtml ? bodyHtml.slice(0, 500000) : null,
+      bodyText,
       rawSize: raw.length,
       internalDate: now,
       messageIdHeader,

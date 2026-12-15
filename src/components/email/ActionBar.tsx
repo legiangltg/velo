@@ -14,6 +14,7 @@ import { Archive, Trash2, RotateCcw, MailOpen, Mail, Star, Clock, Ban, Pin, Mail
 import type { DbMessage } from "@/services/db/messages";
 import { insertFollowUpReminder, getFollowUpForThread, cancelFollowUpForThread } from "@/services/db/followUpReminders";
 import { Button } from "@/components/ui/Button";
+import { useTranslation } from "@/i18n";
 
 interface ActionBarProps {
   thread: Thread;
@@ -37,6 +38,7 @@ function Separator() {
 }
 
 export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply", contactSidebarVisible, taskSidebarVisible, onReply, onReplyAll, onForward, onPrint, onExport, onPopOut, onToggleContactSidebar, onToggleTaskSidebar }: ActionBarProps) {
+  const { t } = useTranslation();
   const updateThread = useThreadStore((s) => s.updateThread);
   const removeThread = useThreadStore((s) => s.removeThread);
   const activeAccountId = useAccountStore((s) => s.activeAccountId);
@@ -225,7 +227,7 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
               icon={defaultReplyMode === "replyAll" ? <ReplyAll size={15} /> : <Reply size={15} />}
               onClick={defaultReplyMode === "replyAll" ? onReplyAll : onReply}
               disabled={noReply}
-              title={noReply ? "This sender does not accept replies" : defaultReplyMode === "replyAll" ? "Reply All (r)" : "Reply (r)"}
+              title={noReply ? t("action.noReply") : defaultReplyMode === "replyAll" ? `${t("action.replyAll")} (r)` : `${t("action.reply")} (r)`}
               className="disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-text-secondary"
             />
             <Button
@@ -234,7 +236,7 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
               icon={defaultReplyMode === "replyAll" ? <Reply size={15} /> : <ReplyAll size={15} />}
               onClick={defaultReplyMode === "replyAll" ? onReply : onReplyAll}
               disabled={noReply}
-              title={noReply ? "This sender does not accept replies" : defaultReplyMode === "replyAll" ? "Reply (a)" : "Reply All (a)"}
+              title={noReply ? t("action.noReply") : defaultReplyMode === "replyAll" ? `${t("action.reply")} (a)` : `${t("action.replyAll")} (a)`}
               className="disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-text-secondary"
             />
             <Button
@@ -242,7 +244,7 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
               iconOnly
               icon={<Forward size={15} />}
               onClick={onForward}
-              title="Forward (f)"
+              title={`${t("action.forward")} (f)`}
             />
             <Separator />
           </>
@@ -255,19 +257,19 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
             size="xs"
             icon={<RotateCcw size={14} />}
             onClick={handleRestore}
-            title="Restore to Inbox"
+            title={t("action.restore")}
             className="text-accent hover:text-accent"
           >
-            Restore
+            {t("emailList.restore")}
           </Button>
         )}
-        <Button variant="secondary" iconOnly icon={<Archive size={15} />} onClick={handleArchive} title="Archive (e)" />
+        <Button variant="secondary" iconOnly icon={<Archive size={15} />} onClick={handleArchive} title={`${t("action.archive")} (e)`} />
         <Button
           variant="secondary"
           iconOnly
           icon={<Trash2 size={15} />}
           onClick={handleDelete}
-          title={isTrashView ? "Delete Permanently (#)" : "Delete (#)"}
+          title={isTrashView ? `${t("action.deletePermanent")} (#)` : `${t("action.delete")} (#)`}
           className={isTrashView ? "text-error hover:text-error" : ""}
         />
         <Button
@@ -275,23 +277,23 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
           iconOnly
           icon={thread.isRead ? <Mail size={15} /> : <MailOpen size={15} />}
           onClick={handleToggleRead}
-          title={thread.isRead ? "Mark unread" : "Mark read"}
+          title={thread.isRead ? t("action.markUnread") : t("action.markRead")}
         />
         <Button
           variant="secondary"
           iconOnly
           icon={<Star size={15} className={thread.isStarred ? "fill-current" : ""} />}
           onClick={handleToggleStar}
-          title={thread.isStarred ? "Unstar (s)" : "Star (s)"}
+          title={thread.isStarred ? `${t("action.unstar")} (s)` : `${t("action.star")} (s)`}
           className={thread.isStarred ? "text-warning" : ""}
         />
-        <Button variant="secondary" iconOnly icon={<Clock size={15} />} onClick={() => setShowSnooze(true)} title="Snooze (h)" />
+        <Button variant="secondary" iconOnly icon={<Clock size={15} />} onClick={() => setShowSnooze(true)} title={`${t("action.snooze")} (h)`} />
         <Button
           variant="secondary"
           iconOnly
           icon={<Ban size={15} />}
           onClick={handleSpam}
-          title={isSpamView ? "Not Spam (!)" : "Report Spam (!)"}
+          title={isSpamView ? `${t("action.notSpam")} (!)` : `${t("action.spam")} (!)`}
         />
         <Button
           variant="secondary"
@@ -301,14 +303,14 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
             if (!activeAccountId) return;
             window.dispatchEvent(new CustomEvent("velo-move-to-folder", { detail: { threadIds: [thread.id] } }));
           }}
-          title="Move to folder (v)"
+          title={`${t("action.moveTo")} (v)`}
         />
         <Button
           variant="secondary"
           iconOnly
           icon={<Pin size={15} className={thread.isPinned ? "fill-current" : ""} />}
           onClick={handleTogglePin}
-          title={thread.isPinned ? "Unpin (p)" : "Pin (p)"}
+          title={thread.isPinned ? `${t("action.unpin")} (p)` : `${t("action.pin")} (p)`}
           className={thread.isPinned ? "text-accent" : ""}
         />
         <Button
@@ -316,7 +318,7 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
           iconOnly
           icon={<VolumeX size={15} className={thread.isMuted ? "fill-current" : ""} />}
           onClick={handleToggleMute}
-          title={thread.isMuted ? "Unmute (m)" : "Mute (m)"}
+          title={thread.isMuted ? `${t("action.unmute")} (m)` : `${t("action.mute")} (m)`}
           className={thread.isMuted ? "text-warning" : ""}
         />
         {hasFollowUp ? (
@@ -325,7 +327,7 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
             iconOnly
             icon={<BellRing size={15} className="fill-current" />}
             onClick={handleCancelFollowUp}
-            title="Cancel follow-up reminder"
+            title={t("action.cancelFollowUp")}
             className="text-accent"
           />
         ) : (
@@ -334,7 +336,7 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
             iconOnly
             icon={<BellRing size={15} />}
             onClick={() => setShowFollowUp(true)}
-            title="Remind me if no reply"
+            title={t("action.remindFollowUp")}
           />
         )}
         {hasUnsubscribe && (
@@ -343,7 +345,7 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
             iconOnly
             icon={<MailMinus size={15} />}
             onClick={handleUnsubscribe}
-            title={unsubscribeStatus === "loading" ? "Unsubscribing..." : unsubscribeStatus === "done" ? "Unsubscribed" : "Unsubscribe (u)"}
+            title={unsubscribeStatus === "loading" ? t("action.unsubscribing") : unsubscribeStatus === "done" ? t("action.unsubscribed") : `${t("action.unsubscribe")} (u)`}
             className={unsubscribeStatus === "done" ? "text-success" : ""}
           />
         )}
@@ -352,22 +354,22 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
         <div className="ml-auto" />
 
         {/* Utility group */}
-        <Button variant="secondary" iconOnly icon={<Printer size={15} />} onClick={onPrint} title="Print" />
-        <Button variant="secondary" iconOnly icon={<Download size={15} />} onClick={onExport} title="Export as .eml" />
-        <Button variant="secondary" iconOnly icon={<ExternalLink size={15} />} onClick={onPopOut} title="Open in new window" />
+        <Button variant="secondary" iconOnly icon={<Printer size={15} />} onClick={onPrint} title={t("action.print")} />
+        <Button variant="secondary" iconOnly icon={<Download size={15} />} onClick={onExport} title={t("action.exportEml")} />
+        <Button variant="secondary" iconOnly icon={<ExternalLink size={15} />} onClick={onPopOut} title={t("action.popOut")} />
         <Button
           variant="secondary"
           iconOnly
           icon={<ListTodo size={15} className={taskSidebarVisible ? "text-accent" : ""} />}
           onClick={onToggleTaskSidebar}
-          title={taskSidebarVisible ? "Hide task panel" : "Show task panel"}
+          title={taskSidebarVisible ? t("action.hideTaskPanel") : t("action.showTaskPanel")}
         />
         <Button
           variant="secondary"
           iconOnly
           icon={contactSidebarVisible ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
           onClick={onToggleContactSidebar}
-          title={contactSidebarVisible ? "Hide contact sidebar" : "Show contact sidebar"}
+          title={contactSidebarVisible ? t("action.hideContactSidebar") : t("action.showContactSidebar")}
         />
       </div>
 

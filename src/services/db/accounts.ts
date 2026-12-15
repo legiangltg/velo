@@ -328,3 +328,32 @@ export async function insertOAuthImapAccount(account: {
     ],
   );
 }
+
+export async function updateAccountOAuthCredentials(
+  accountId: string,
+  fields: {
+    oauthProvider?: string | null;
+    oauthClientId: string | null;
+    oauthClientSecret: string | null;
+  },
+): Promise<void> {
+  const db = await getDb();
+  const encSecret = fields.oauthClientSecret
+    ? await encryptValue(fields.oauthClientSecret)
+    : null;
+  if (fields.oauthProvider !== undefined) {
+    await db.execute(
+      `UPDATE accounts
+       SET oauth_provider = $1, oauth_client_id = $2, oauth_client_secret = $3, updated_at = unixepoch()
+       WHERE id = $4`,
+      [fields.oauthProvider, fields.oauthClientId, encSecret, accountId],
+    );
+  } else {
+    await db.execute(
+      `UPDATE accounts
+       SET oauth_client_id = $1, oauth_client_secret = $2, updated_at = unixepoch()
+       WHERE id = $3`,
+      [fields.oauthClientId, encSecret, accountId],
+    );
+  }
+}

@@ -1979,6 +1979,245 @@ fn format_address_list(addr: Option<&mail_parser::Address>) -> Option<String> {
     }
 }
 
+fn build_renamed_folder_paths(old_raw_path: &str, new_name: &str) -> (String, String, String) {
+    let trimmed = new_name.trim();
+    let old_decoded = utf7_imap::decode_utf7_imap(old_raw_path.to_string());
+    let new_utf8_path = if trimmed.contains('/') || trimmed.contains('.') {
+        trimmed.to_string()
+    } else if let Some((parent, _)) = old_decoded.rsplit_once('/') {
+        format!("{parent}/{trimmed}")
+    } else if let Some((parent, _)) = old_decoded.rsplit_once('.') {
+        format!("{parent}.{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+
+    let leaf_name = new_utf8_path
+        .rsplit_once('/')
+        .or_else(|| new_utf8_path.rsplit_once('.'))
+        .map(|(_, last)| last.to_string())
+        .unwrap_or_else(|| new_utf8_path.clone());
+    let new_raw_path = utf7_imap::encode_utf7_imap(new_utf8_path.clone());
+    (new_utf8_path, new_raw_path, leaf_name)
+}
+
+/// Create a new IMAP mailbox/folder.
+pub async fn create_folder(
+    session: &mut ImapSession,
+    folder: &str,
+) -> Result<RenamedImapFolder, String> {
+    let trimmed = folder.trim();
+    if trimmed.is_empty() {
+        return Err("Folder name cannot be empty".to_string());
+    }
+    let raw_path = utf7_imap::encode_utf7_imap(trimmed.to_string());
+    tokio::time::timeout(IMAP_CMD_TIMEOUT, session.create(&raw_path))
+        .await
+        .map_err(|_| format!("CREATE {trimmed} timed out after {}s — check your server settings or network connection", IMAP_CMD_TIMEOUT.as_secs()))?
+        .map_err(|e| format!("CREATE {trimmed} failed: {e}"))?;
+
+    let leaf_name = trimmed
+        .rsplit_once('/')
+        .or_else(|| trimmed.rsplit_once('.'))
+        .map(|(_, last)| last.to_string())
+        .unwrap_or_else(|| trimmed.to_string());
+
+    Ok(RenamedImapFolder {
+        path: trimmed.to_string(),
+        raw_path,
+        name: leaf_name,
+    })
+}
+
+/// Rename an existing IMAP mailbox/folder.
+pub async fn rename_folder(
+    session: &mut ImapSession,
+    old_raw_path: &str,
+    new_name: &str,
+) -> Result<RenamedImapFolder, String> {
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() {
+        return Err("Folder name cannot be empty".to_string());
+    }
+    let (path, new_raw_path, leaf_name) = build_renamed_folder_paths(old_raw_path, trimmed);
+    if old_raw_path != new_raw_path {
+        tokio::time::timeout(IMAP_CMD_TIMEOUT, session.rename(old_raw_path, &new_raw_path))
+            .await
+            .map_err(|_| format!("RENAME {old_raw_path} timed out after {}s — check your server settings or network connection", IMAP_CMD_TIMEOUT.as_secs()))?
+            .map_err(|e| format!("RENAME {old_raw_path} failed: {e}"))?;
+    }
+    Ok(RenamedImapFolder {
+        path,
+        raw_path: new_raw_path,
+        name: leaf_name,
+    })
+}
+
+/// Delete an existing IMAP mailbox/folder.
+pub async fn delete_folder(
+    session: &mut ImapSession,
+    raw_path: &str,
+) -> Result<(), String> {
+    tokio::time::timeout(IMAP_CMD_TIMEOUT, session.delete(raw_path))
+        .await
+        .map_err(|_| format!("DELETE {raw_path} timed out after {}s — check your server settings or network connection", IMAP_CMD_TIMEOUT.as_secs()))?
+        .map_err(|e| format!("DELETE {raw_path} failed: {e}"))?;
+    Ok(())
+}
+
+/// Manages persistent IMAP IDLE background watchers keyed by account ID.
+pub struct ImapIdleManager {
+    watchers: tokio::sync::Mutex<std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>>,
+}
+
+impl ImapIdleManager {
+    pub fn new() -> Self {
+        Self {
+            watchers: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    pub async fn stop_watcher(&self, account_id: &str) {
+        let mut guard = self.watchers.lock().await;
+        if let Some(tx) = guard.remove(account_id) {
+            let _ = tx.send(true);
+        }
+    }
+
+    pub async fn start_watcher<F>(
+        &self,
+        account_id: String,
+        config: ImapConfig,
+        on_new_mail: F,
+    ) where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        {
+            let mut guard = self.watchers.lock().await;
+            if let Some(prev) = guard.insert(account_id.clone(), stop_tx) {
+                let _ = prev.send(true);
+            }
+        }
+
+        tokio::spawn(async move {
+            let mut backoff_secs = 5u64;
+            loop {
+                if *stop_rx.borrow() {
+                    break;
+                }
+
+                let mut session = match connect(&config).await {
+                    Ok(s) => {
+                        backoff_secs = 5;
+                        s
+                    }
+                    Err(e) => {
+                        log::warn!("[IMAP IDLE] Connect failed for {account_id}: {e}");
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {},
+                            _ = stop_rx.changed() => break,
+                        }
+                        backoff_secs = (backoff_secs * 2).min(60);
+                        continue;
+                    }
+                };
+
+                if let Err(e) = tokio::time::timeout(IMAP_CMD_TIMEOUT, session.select("INBOX"))
+                    .await
+                    .map_err(|_| "SELECT INBOX timed out".to_string())
+                    .and_then(|r| r.map_err(|e| format!("SELECT INBOX failed: {e}")))
+                {
+                    log::warn!("[IMAP IDLE] {e}");
+                    let _ = session.logout().await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {},
+                        _ = stop_rx.changed() => break,
+                    }
+                    backoff_secs = (backoff_secs * 2).min(60);
+                    continue;
+                }
+
+                // Inner IDLE loop on the live INBOX session (RFC 2177: refresh every 10 min)
+                loop {
+                    if *stop_rx.borrow() {
+                        let _ = session.logout().await;
+                        return;
+                    }
+
+                    let mut idle = session.idle();
+                    match tokio::time::timeout(IMAP_CMD_TIMEOUT, idle.init()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            log::warn!("[IMAP IDLE] IDLE unsupported or init error for {account_id}: {e}");
+                            break;
+                        }
+                        Err(e) => {
+                            log::warn!("[IMAP IDLE] IDLE init timed out for {account_id}: {e}");
+                            break;
+                        }
+                    }
+
+                    // Wait up to 10 minutes for server unilateral update or cancellation
+                    let outcome = {
+                        let (idle_fut, stop_src) =
+                            idle.wait_with_timeout(Duration::from_secs(10 * 60));
+                        tokio::select! {
+                            res = idle_fut => Some(res),
+                            _ = stop_rx.changed() => {
+                                drop(stop_src);
+                                None
+                            }
+                        }
+                    };
+
+                    match outcome {
+                        None => {
+                            // Cancelled cleanly
+                            let _ = idle.done().await;
+                            return;
+                        }
+                        Some(Ok(async_imap::extensions::idle::IdleResponse::NewData(_))) => {
+                            on_new_mail();
+                            match tokio::time::timeout(IMAP_CMD_TIMEOUT, idle.done()).await {
+                                Ok(Ok(s)) => {
+                                    session = s;
+                                }
+                                _ => break,
+                            }
+                        }
+                        Some(Ok(async_imap::extensions::idle::IdleResponse::Timeout)) => {
+                            match tokio::time::timeout(IMAP_CMD_TIMEOUT, idle.done()).await {
+                                Ok(Ok(s)) => {
+                                    session = s;
+                                }
+                                _ => break,
+                            }
+                        }
+                        Some(Ok(async_imap::extensions::idle::IdleResponse::ManualInterrupt)) => {
+                            let _ = idle.done().await;
+                            return;
+                        }
+                        Some(Err(e)) => {
+                            log::warn!("[IMAP IDLE] Wait error for {account_id}: {e}");
+                            break;
+                        }
+                    }
+                }
+
+                if *stop_rx.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {},
+                    _ = stop_rx.changed() => break,
+                }
+                backoff_secs = (backoff_secs * 2).min(60);
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2129,6 +2368,22 @@ mod tests {
         assert_eq!(
             build_date_search_query(Some("1-Jan-2025"), Some("1-Feb-2025")),
             "SINCE 1-Jan-2025 BEFORE 1-Feb-2025"
+        );
+    }
+
+    #[test]
+    fn test_build_renamed_folder_paths() {
+        assert_eq!(
+            build_renamed_folder_paths("Projects", "Clients"),
+            ("Clients".to_string(), "Clients".to_string(), "Clients".to_string())
+        );
+        assert_eq!(
+            build_renamed_folder_paths("Work/Old", "New"),
+            ("Work/New".to_string(), "Work/New".to_string(), "New".to_string())
+        );
+        assert_eq!(
+            build_renamed_folder_paths("INBOX.Old", "New"),
+            ("INBOX.New".to_string(), "INBOX.New".to_string(), "New".to_string())
         );
     }
 }

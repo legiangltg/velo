@@ -39,11 +39,14 @@ import {
   Zap,
   Code,
   RefreshCw,
+  Columns2,
 } from "lucide-react";
+import { openCompareWindow } from "@/utils/compareWindow";
 import { triggerSync } from "@/services/gmail/syncManager";
 import { useUIStore } from "@/stores/uiStore";
 import { setThreadCategory, ALL_CATEGORIES } from "@/services/db/threadCategories";
 import { buildForwardQuoteHtml, buildReplyQuoteHtml } from "@/components/composer/editorConfig";
+import { useTranslation, type TranslationKey } from "@/i18n";
 
 export function ContextMenuPortal() {
   const menuType = useContextMenuStore((s) => s.menuType);
@@ -114,6 +117,7 @@ function SidebarLabelMenu({
   data: Record<string, unknown>;
   onClose: () => void;
 }) {
+  const { t } = useTranslation();
   const onEdit = data["onEdit"] as (() => void) | undefined;
   const onDelete = data["onDelete"] as (() => void) | undefined;
   const activeAccountId = useAccountStore((s) => s.activeAccountId);
@@ -128,20 +132,20 @@ function SidebarLabelMenu({
   const items: ContextMenuItem[] = [
     {
       id: "sync-folder",
-      label: "Sync this folder",
+      label: t("contextMenu.syncFolder"),
       icon: RefreshCw,
       action: handleSync,
     },
     { id: "sep-sync", label: "", separator: true },
     {
       id: "edit-label",
-      label: "Edit label",
+      label: t("contextMenu.editLabel"),
       icon: Pencil,
       action: () => onEdit?.(),
     },
     {
       id: "delete-label",
-      label: "Delete label",
+      label: t("contextMenu.deleteLabel"),
       icon: Trash2,
       danger: true,
       action: () => onDelete?.(),
@@ -160,6 +164,7 @@ function SidebarNavMenu({
   data: Record<string, unknown>;
   onClose: () => void;
 }) {
+  const { t } = useTranslation();
   const activeAccountId = useAccountStore((s) => s.activeAccountId);
   const navId = data["navId"] as string;
 
@@ -172,7 +177,7 @@ function SidebarNavMenu({
   const items: ContextMenuItem[] = [
     {
       id: "sync-folder",
-      label: "Sync this folder",
+      label: t("contextMenu.syncFolder"),
       icon: RefreshCw,
       action: handleSync,
     },
@@ -192,6 +197,7 @@ function ThreadMenu({
   onClose: () => void;
   onSnooze: (target: { threadIds: string[]; accountId: string }) => void;
 }) {
+  const { t } = useTranslation();
   const threadId = data["threadId"] as string;
   const threads = useThreadStore((s) => s.threads);
   const selectedThreadIds = useThreadStore((s) => s.selectedThreadIds);
@@ -461,7 +467,7 @@ function ThreadMenu({
   const items: ContextMenuItem[] = [
     {
       id: "reply",
-      label: "Reply",
+      label: t("contextMenu.reply"),
       icon: Reply,
       shortcut: "r",
       disabled: isMulti,
@@ -469,7 +475,7 @@ function ThreadMenu({
     },
     {
       id: "reply-all",
-      label: "Reply All",
+      label: t("contextMenu.replyAll"),
       icon: ReplyAll,
       shortcut: "a",
       disabled: isMulti,
@@ -477,7 +483,7 @@ function ThreadMenu({
     },
     {
       id: "forward",
-      label: "Forward",
+      label: t("contextMenu.forward"),
       icon: Forward,
       shortcut: "f",
       disabled: isMulti,
@@ -487,21 +493,21 @@ function ThreadMenu({
     ...(isTrashed
       ? [{
           id: "restore",
-          label: "Restore to Inbox",
+          label: t("contextMenu.restore"),
           icon: RotateCcw,
           action: handleRestore,
         }]
       : []),
     {
       id: "archive",
-      label: "Archive",
+      label: t("contextMenu.archive"),
       icon: Archive,
       shortcut: "e",
       action: handleArchive,
     },
     {
       id: "delete",
-      label: isTrashView ? "Delete Permanently" : "Delete",
+      label: isTrashView ? t("action.deletePermanent") : t("action.delete"),
       icon: Trash2,
       shortcut: "#",
       danger: isTrashView,
@@ -510,7 +516,7 @@ function ThreadMenu({
     ...(!isTrashView
       ? [{
           id: "permanent-delete",
-          label: "Delete Permanently",
+          label: isDraftsView ? t("contextMenu.deleteDraft") : t("contextMenu.deletePermanently"),
           icon: Trash2,
           danger: true,
           action: handlePermanentDelete,
@@ -518,13 +524,13 @@ function ThreadMenu({
       : []),
     {
       id: "toggle-read",
-      label: isRead ? "Mark as Unread" : "Mark as Read",
+      label: isRead ? t("contextMenu.markUnread") : t("contextMenu.markRead"),
       icon: isRead ? Mail : MailOpen,
       action: handleToggleRead,
     },
     {
       id: "toggle-star",
-      label: isStarred ? "Unstar" : "Star",
+      label: isStarred ? t("contextMenu.unstar") : t("contextMenu.star"),
       icon: Star,
       shortcut: "s",
       action: handleToggleStar,
@@ -532,28 +538,28 @@ function ThreadMenu({
     { id: "sep-2", label: "", separator: true },
     {
       id: "snooze",
-      label: "Snooze...",
+      label: t("contextMenu.snooze"),
       icon: Clock,
       shortcut: "h",
       action: handleSnooze,
     },
     {
       id: "toggle-pin",
-      label: isPinned ? "Unpin" : "Pin",
+      label: isPinned ? t("contextMenu.unpin") : t("action.pin"),
       icon: Pin,
       shortcut: "p",
       action: handleTogglePin,
     },
     {
       id: "toggle-mute",
-      label: isMuted ? "Unmute" : "Mute",
+      label: isMuted ? t("action.unmute") : t("action.mute"),
       icon: VolumeX,
       shortcut: "m",
       action: handleToggleMute,
     },
     {
       id: "spam",
-      label: isSpamView ? "Not Spam" : "Report Spam",
+      label: isSpamView ? t("contextMenu.notSpam") : t("contextMenu.reportSpam"),
       icon: Ban,
       shortcut: "!",
       action: handleSpam,
@@ -562,14 +568,14 @@ function ThreadMenu({
     ...(labelItems.length > 0
       ? [{
         id: "apply-label",
-        label: "Apply Label",
+        label: t("contextMenu.labels"),
         icon: Tag,
         children: labelItems,
       }]
       : []),
     {
       id: "move-to-folder",
-      label: "Move to Folder",
+      label: t("action.moveTo"),
       icon: FolderInput,
       shortcut: "v",
       action: () => {
@@ -578,11 +584,11 @@ function ThreadMenu({
     },
     {
       id: "move-to-category",
-      label: "Move to Category",
+      label: t("contextMenu.category"),
       icon: Layers,
       children: ALL_CATEGORIES.map((cat) => ({
         id: `cat-${cat}`,
-        label: cat,
+        label: t(`category.${cat}` as TranslationKey),
         action: async () => {
           for (const id of targetIds) {
             await setThreadCategory(activeAccountId, id, cat, true);
@@ -596,7 +602,7 @@ function ThreadMenu({
         { id: "sep-4", label: "", separator: true },
         {
           id: "quick-steps",
-          label: "Quick Steps",
+          label: t("contextMenu.quickSteps"),
           icon: Zap,
           children: quickSteps.map((qs) => {
             let parsedActions: QuickStepAction[] = [];
@@ -629,11 +635,26 @@ function ThreadMenu({
       : []),
     {
       id: "pop-out",
-      label: "Open in New Window",
+      label: t("contextMenu.openInNewWindow"),
       icon: ExternalLink,
       disabled: isMulti,
       action: handlePopOut,
     },
+    ...(isMulti
+      ? [{
+          id: "compare",
+          label: t("contextMenu.compareEmails", { count: targetIds.length }),
+          icon: Columns2,
+          disabled: targetIds.length > 4,
+          action: () => {
+            openCompareWindow(
+              activeAccountId,
+              targetIds,
+              t("compare.windowTitle", { count: targetIds.length }),
+            );
+          },
+        }]
+      : []),
   ];
 
   return <ContextMenu items={items} position={position} onClose={onClose} />;
@@ -648,6 +669,7 @@ function MessageMenu({
   data: Record<string, unknown>;
   onClose: () => void;
 }) {
+  const { t } = useTranslation();
   const openComposer = useComposerStore((s) => s.openComposer);
 
   const messageId = data["messageId"] as string;
@@ -722,21 +744,21 @@ function MessageMenu({
   const items: ContextMenuItem[] = [
     {
       id: "reply",
-      label: "Reply",
+      label: t("contextMenu.reply"),
       icon: Reply,
       shortcut: "r",
       action: handleReply,
     },
     {
       id: "reply-all",
-      label: "Reply All",
+      label: t("contextMenu.replyAll"),
       icon: ReplyAll,
       shortcut: "a",
       action: handleReplyAll,
     },
     {
       id: "forward",
-      label: "Forward",
+      label: t("contextMenu.forward"),
       icon: Forward,
       shortcut: "f",
       action: handleForward,
@@ -744,7 +766,7 @@ function MessageMenu({
     { id: "sep-1", label: "", separator: true },
     {
       id: "copy-text",
-      label: "Copy Message Text",
+      label: t("contextMenu.copyText"),
       icon: Copy,
       action: handleCopy,
     },
@@ -753,7 +775,7 @@ function MessageMenu({
         { id: "sep-2", label: "", separator: true },
         {
           id: "view-source",
-          label: "View Source",
+          label: t("contextMenu.viewSourceAlt"),
           icon: Code,
           action: () => {
             window.dispatchEvent(

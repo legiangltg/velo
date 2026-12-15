@@ -3,17 +3,42 @@ import { render, screen, act } from "@testing-library/react";
 import { createRef } from "react";
 import { MessageItem } from "./MessageItem";
 import type { DbMessage } from "@/services/db/messages";
+import type { DbAttachment } from "@/services/db/attachments";
+import { getAttachmentsForMessage } from "./AttachmentList";
 
 vi.mock("./EmailRenderer", () => ({
   EmailRenderer: () => <div data-testid="email-renderer" />,
 }));
 
 vi.mock("./InlineAttachmentPreview", () => ({
-  InlineAttachmentPreview: () => null,
+  InlineAttachmentPreview: ({
+    attachments,
+    onAttachmentClick,
+  }: {
+    attachments: DbAttachment[];
+    onAttachmentClick: (att: DbAttachment) => void;
+  }) =>
+    attachments.length > 0 ? (
+      <button
+        type="button"
+        data-testid="inline-attachment-trigger"
+        onClick={() => onAttachmentClick(attachments[0])}
+      >
+        inline
+      </button>
+    ) : null,
 }));
 
 vi.mock("./AttachmentList", () => ({
-  AttachmentList: () => null,
+  AttachmentList: ({
+    previewAttachment,
+  }: {
+    previewAttachment?: DbAttachment | null;
+  }) => (
+    <div data-testid="attachment-list-preview">
+      {previewAttachment?.filename ?? "none"}
+    </div>
+  ),
   getAttachmentsForMessage: vi.fn().mockResolvedValue([]),
 }));
 
@@ -176,5 +201,38 @@ describe("MessageItem", () => {
       <MessageItem message={makeMessage()} isLast={true} defaultExpanded={false} blockImages={false} />,
     );
     expect(container.querySelector("[data-testid='email-renderer']")).toBeNull();
+  });
+
+  it("opens AttachmentList preview when an inline attachment card is clicked", async () => {
+    const pdfAttachment: DbAttachment = {
+      id: "att-pdf",
+      account_id: "a1",
+      message_id: "m1",
+      gmail_attachment_id: "part-1",
+      filename: "invoice.pdf",
+      mime_type: "application/pdf",
+      size: 2048,
+      content_id: null,
+      is_inline: 0,
+      local_path: null,
+    };
+    vi.mocked(getAttachmentsForMessage).mockResolvedValueOnce([pdfAttachment]);
+
+    render(
+      <MessageItem
+        message={makeMessage({ has_attachments: 1 })}
+        isLast={true}
+        blockImages={false}
+      />,
+    );
+
+    const trigger = await screen.findByTestId("inline-attachment-trigger");
+    expect(screen.getByTestId("attachment-list-preview")).toHaveTextContent("none");
+
+    await act(async () => {
+      trigger.click();
+    });
+
+    expect(screen.getByTestId("attachment-list-preview")).toHaveTextContent("invoice.pdf");
   });
 });

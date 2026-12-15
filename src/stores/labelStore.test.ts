@@ -1,18 +1,50 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { useLabelStore, isSystemLabel } from "./labelStore";
+import { useAccountStore } from "./accountStore";
 
 vi.mock("@/services/db/labels", () => ({
   getLabelsForAccount: vi.fn(),
   deleteLabel: vi.fn(),
   updateLabelSortOrder: vi.fn(),
   upsertLabel: vi.fn(),
+  renameImapLabel: vi.fn(),
 }));
 
 vi.mock("@/services/gmail/tokenManager", () => ({
   getGmailClient: vi.fn(),
 }));
 
-import { getLabelsForAccount, deleteLabel as dbDeleteLabel, updateLabelSortOrder, upsertLabel } from "@/services/db/labels";
+const mockImapCreateFolder = vi.fn();
+const mockImapRenameFolder = vi.fn();
+const mockImapDeleteFolder = vi.fn();
+const mockGetAccount = vi.fn();
+
+vi.mock("@/services/imap/tauriCommands", () => ({
+  imapCreateFolder: (...args: unknown[]) => mockImapCreateFolder(...args),
+  imapRenameFolder: (...args: unknown[]) => mockImapRenameFolder(...args),
+  imapDeleteFolder: (...args: unknown[]) => mockImapDeleteFolder(...args),
+}));
+
+vi.mock("@/services/db/accounts", () => ({
+  getAccount: (...args: unknown[]) => mockGetAccount(...args),
+}));
+
+vi.mock("@/services/oauth/oauthTokenManager", () => ({
+  ensureFreshToken: vi.fn().mockResolvedValue("oauth-token"),
+}));
+
+vi.mock("@/services/imap/imapConfigBuilder", () => ({
+  buildImapConfig: vi.fn(() => ({
+    host: "imap.example.com",
+    port: 993,
+    security: "tls",
+    username: "me@example.com",
+    password: "pw",
+    auth_method: "password",
+  })),
+}));
+
+import { getLabelsForAccount, deleteLabel as dbDeleteLabel, updateLabelSortOrder, upsertLabel, renameImapLabel } from "@/services/db/labels";
 import { getGmailClient } from "@/services/gmail/tokenManager";
 
 const mockGetLabels = vi.mocked(getLabelsForAccount);
@@ -25,6 +57,10 @@ import { createMockGmailClient } from "@/test/mocks";
 describe("labelStore", () => {
   beforeEach(() => {
     useLabelStore.setState({ labels: [], isLoading: false });
+    useAccountStore.setState({
+      accounts: [{ id: "acc1", email: "user@gmail.com", displayName: "User", avatarUrl: null, isActive: true, provider: "gmail" }],
+      activeAccountId: "acc1",
+    });
     vi.clearAllMocks();
   });
 
@@ -195,5 +231,121 @@ describe("isSystemLabel", () => {
     expect(isSystemLabel("Label_1")).toBe(false);
     expect(isSystemLabel("Label_2")).toBe(false);
     expect(isSystemLabel("Work")).toBe(false);
+  });
+
+  it("should treat any label with type='system' or extended system IDs as system labels", () => {
+    expect(isSystemLabel("YELLOW_STAR", "system")).toBe(true);
+    expect(isSystemLabel("SCHEDULED")).toBe(true);
+    expect(isSystemLabel("CHATS")).toBe(true);
+    expect(isSystemLabel("archive")).toBe(true);
+    expect(isSystemLabel("all-mail")).toBe(true);
+  });
+});
+
+describe("labelStore system and IMAP guards", () => {
+  beforeEach(() => {
+    useLabelStore.setState({ labels: [], isLoading: false });
+    useAccountStore.setState({
+      accounts: [{ id: "acc1", email: "user@gmail.com", displayName: "User", avatarUrl: null, isActive: true, provider: "gmail" }],
+      activeAccountId: "acc1",
+    });
+    vi.clearAllMocks();
+  });
+
+  it("loadLabels filters out labels whose type is system", async () => {
+    mockGetLabels.mockResolvedValue([
+      { id: "YELLOW_STAR", account_id: "acc1", name: "YELLOW_STAR", type: "system", color_bg: null, color_fg: null, visible: 1, sort_order: 0, imap_folder_path: null, imap_special_use: null },
+      { id: "archive", account_id: "acc1", name: "Archive", type: "system", color_bg: null, color_fg: null, visible: 1, sort_order: 1, imap_folder_path: "Archive", imap_special_use: "\\Archive" },
+      { id: "Label_1", account_id: "acc1", name: "Work", type: "user", color_bg: null, color_fg: null, visible: 1, sort_order: 2, imap_folder_path: null, imap_special_use: null },
+    ]);
+
+    await useLabelStore.getState().loadLabels("acc1");
+
+    const state = useLabelStore.getState();
+    expect(state.labels).toHaveLength(1);
+    expect(state.labels[0]?.id).toBe("Label_1");
+  });
+
+  it("rejects deleting or updating system labels without calling Gmail API", async () => {
+    useLabelStore.setState({
+      labels: [{ id: "CUSTOM_SYS", accountId: "acc1", name: "Sys", type: "system", colorBg: null, colorFg: null, sortOrder: 0 }],
+    });
+    await expect(useLabelStore.getState().deleteLabel("acc1", "CUSTOM_SYS")).rejects.toThrow("System labels cannot be deleted.");
+    await expect(useLabelStore.getState().updateLabel("acc1", "INBOX", { name: "Renamed" })).rejects.toThrow("System labels cannot be edited.");
+    expect(mockGetGmailClient).not.toHaveBeenCalled();
+  });
+
+  it("creates, renames, and deletes IMAP folder labels via IMAP commands without calling Gmail API", async () => {
+    useAccountStore.setState({
+      accounts: [{ id: "imap1", email: "me@example.com", displayName: "Me", avatarUrl: null, isActive: true, provider: "imap" }],
+      activeAccountId: "imap1",
+    });
+    mockGetAccount.mockResolvedValue({
+      id: "imap1",
+      email: "me@example.com",
+      provider: "imap",
+      auth_method: "password",
+    });
+    mockGetLabels.mockResolvedValue([]);
+
+    mockImapCreateFolder.mockResolvedValue({ path: "Projects", raw_path: "Projects", name: "Projects" });
+    await useLabelStore.getState().createLabel("imap1", "Projects", { textColor: "#ffffff", backgroundColor: "#fb4c2f" });
+    expect(mockImapCreateFolder).toHaveBeenCalledWith(expect.any(Object), "Projects");
+    expect(mockUpsertLabel).toHaveBeenCalledWith({
+      id: "folder-Projects",
+      accountId: "imap1",
+      name: "Projects",
+      type: "user",
+      colorBg: "#fb4c2f",
+      colorFg: "#ffffff",
+      imapFolderPath: "Projects",
+    });
+
+    useLabelStore.setState({
+      labels: [
+        {
+          id: "folder-Projects",
+          accountId: "imap1",
+          name: "Projects",
+          type: "user",
+          colorBg: null,
+          colorFg: null,
+          sortOrder: 0,
+          imapFolderPath: "Projects",
+        },
+      ],
+    });
+    mockImapRenameFolder.mockResolvedValue({ path: "Clients", raw_path: "Clients", name: "Clients" });
+    await useLabelStore.getState().updateLabel("imap1", "folder-Projects", { name: "Clients", color: null });
+    expect(mockImapRenameFolder).toHaveBeenCalledWith(expect.any(Object), "Projects", "Clients");
+    expect(renameImapLabel).toHaveBeenCalledWith({
+      accountId: "imap1",
+      oldLabelId: "folder-Projects",
+      newLabelId: "folder-Clients",
+      newName: "Clients",
+      oldRawPath: "Projects",
+      newRawPath: "Clients",
+      colorBg: null,
+      colorFg: null,
+    });
+
+    useLabelStore.setState({
+      labels: [
+        {
+          id: "folder-Clients",
+          accountId: "imap1",
+          name: "Clients",
+          type: "user",
+          colorBg: null,
+          colorFg: null,
+          sortOrder: 0,
+          imapFolderPath: "Clients",
+        },
+      ],
+    });
+    await useLabelStore.getState().deleteLabel("imap1", "folder-Clients");
+    expect(mockImapDeleteFolder).toHaveBeenCalledWith(expect.any(Object), "Clients");
+    expect(mockDbDeleteLabel).toHaveBeenCalledWith("imap1", "folder-Clients", "Clients");
+    expect(mockGetGmailClient).not.toHaveBeenCalled();
   });
 });

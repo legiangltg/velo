@@ -97,6 +97,9 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_os::init())
+        .manage(commands::ImapIdleState(std::sync::Arc::new(
+            imap::client::ImapIdleManager::new(),
+        )))
         .invoke_handler(tauri::generate_handler![
             oauth::start_oauth_server,
             oauth::start_oauth_webview,
@@ -129,6 +132,13 @@ pub fn run() {
             commands::imap_sync_folder,
             commands::imap_raw_fetch_diagnostic,
             commands::imap_delta_check,
+            commands::imap_create_folder,
+            commands::imap_rename_folder,
+            commands::imap_delete_folder,
+            commands::imap_start_idle,
+            commands::imap_stop_idle,
+            commands::check_windows_hello_available,
+            commands::verify_windows_hello,
             commands::smtp_send_email,
             commands::smtp_test_connection,
         ])

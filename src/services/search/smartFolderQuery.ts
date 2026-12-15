@@ -1,6 +1,6 @@
 import { parseSearchQuery } from "./searchParser";
 import { buildSearchQuery, type SearchDateFilter } from "./searchQueryBuilder";
-import { getThreadLabelIds, getThreadById } from "@/services/db/threads";
+import { getThreadLabelIds, getThreadById, type ThreadReadFilter } from "@/services/db/threads";
 import type { Thread } from "@/stores/threadStore";
 
 /**
@@ -50,10 +50,17 @@ export function getSmartFolderSearchQuery(
   limit?: number,
   dateFilter?: SearchDateFilter,
   offset?: number,
+  readFilter?: ThreadReadFilter,
 ): { sql: string; params: unknown[] } {
   const resolved = resolveQueryTokens(rawQuery);
   const parsed = parseSearchQuery(resolved);
-  return buildSearchQuery(parsed, accountId, limit ?? 50, dateFilter, offset ?? 0);
+  const adjusted =
+    readFilter === "unread" && !parsed.isRead
+      ? { ...parsed, isUnread: true }
+      : readFilter === "read" && !parsed.isUnread
+        ? { ...parsed, isRead: true }
+        : parsed;
+  return buildSearchQuery(adjusted, accountId, limit ?? 50, dateFilter, offset ?? 0);
 }
 
 /**

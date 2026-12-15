@@ -314,6 +314,43 @@ export async function imapSearchFolder(
   });
 }
 
+export interface RenamedImapFolder {
+  path: string;
+  raw_path: string;
+  name: string;
+}
+
+/**
+ * Create a new IMAP mailbox/folder on the server.
+ */
+export async function imapCreateFolder(
+  config: ImapConfig,
+  folder: string,
+): Promise<RenamedImapFolder> {
+  return invoke<RenamedImapFolder>('imap_create_folder', { config, folder });
+}
+
+/**
+ * Rename an existing IMAP mailbox/folder on the server.
+ */
+export async function imapRenameFolder(
+  config: ImapConfig,
+  oldFolder: string,
+  newName: string,
+): Promise<RenamedImapFolder> {
+  return invoke<RenamedImapFolder>('imap_rename_folder', { config, oldFolder, newName });
+}
+
+/**
+ * Delete an IMAP mailbox/folder on the server.
+ */
+export async function imapDeleteFolder(
+  config: ImapConfig,
+  folder: string,
+): Promise<void> {
+  return invoke<void>('imap_delete_folder', { config, folder });
+}
+
 /**
  * Raw IMAP diagnostic: bypasses async-imap to show raw server responses.
  */
@@ -323,6 +360,20 @@ export async function imapRawFetchDiagnostic(
   uidRange: string,
 ): Promise<string> {
   return invoke<string>('imap_raw_fetch_diagnostic', { config, folder, uidRange });
+}
+
+/**
+ * Start a persistent IMAP IDLE watcher for INBOX on an account.
+ */
+export async function imapStartIdle(accountId: string, config: ImapConfig): Promise<void> {
+  return invoke<void>('imap_start_idle', { accountId, config });
+}
+
+/**
+ * Stop the persistent IMAP IDLE watcher for an account.
+ */
+export async function imapStopIdle(accountId: string): Promise<void> {
+  return invoke<void>('imap_stop_idle', { accountId });
 }
 
 // ---------- SMTP commands ----------

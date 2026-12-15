@@ -165,6 +165,17 @@ describe("navigate", () => {
         search: { category: "Updates" },
       });
     });
+
+    it("decodes URL-encoded labelId so TanStack Router does not double-encode %40", () => {
+      mockState.location.pathname = "/label/folder-FTI.Support%40fpt.com.vn";
+      mockState.location.search = {};
+      navigateToThread("thread-xyz");
+      expect(mockNavigate).toHaveBeenCalledWith({
+        to: "/label/$labelId/thread/$threadId",
+        params: { labelId: "folder-FTI.Support@fpt.com.vn", threadId: "thread-xyz" },
+        search: {},
+      });
+    });
   });
 
   describe("navigateToSettings", () => {
@@ -228,6 +239,17 @@ describe("navigate", () => {
       });
     });
 
+    it("decodes URL-encoded labelId when navigating back from a thread", () => {
+      mockState.location.pathname = "/label/folder-FTI.Support%40fpt.com.vn/thread/t-1";
+      mockState.location.search = {};
+      navigateBack();
+      expect(mockNavigate).toHaveBeenCalledWith({
+        to: "/label/$labelId",
+        params: { labelId: "folder-FTI.Support@fpt.com.vn" },
+        search: {},
+      });
+    });
+
     it("should preserve search params when navigating back", () => {
       mockState.location.pathname = "/mail/inbox/thread/t-1";
       mockState.location.search = { category: "Social" };
@@ -260,6 +282,13 @@ describe("navigate", () => {
         { routeId: "/label/$labelId", params: { labelId: "Label_42" } },
       ];
       expect(getActiveLabel()).toBe("Label_42");
+    });
+
+    it("should decode percent-encoded labelId in getActiveLabel", () => {
+      mockState.matches = [
+        { routeId: "/label/$labelId", params: { labelId: "folder-FTI.Support%40fpt.com.vn" } },
+      ];
+      expect(getActiveLabel()).toBe("folder-FTI.Support@fpt.com.vn");
     });
 
     it("should return smart-folder: prefix from smart folder route", () => {

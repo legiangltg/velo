@@ -144,4 +144,22 @@ describe("messages service", () => {
       );
     });
   });
+
+  describe("deleteMovedPlaceholdersByMessageId", () => {
+    it("matches both bare and angle-bracketed Message-IDs and cleans up empty placeholder threads", async () => {
+      mockDb.select.mockResolvedValueOnce([{ thread_id: "imap-sent-123" }]);
+      const { deleteMovedPlaceholdersByMessageId } = await import("./messages");
+
+      await deleteMovedPlaceholdersByMessageId("acc-1", "abc123@example.com");
+
+      expect(mockDb.execute).toHaveBeenCalledWith(
+        expect.stringContaining("DELETE FROM messages"),
+        ["acc-1", "abc123@example.com", "<abc123@example.com>"],
+      );
+      expect(mockDb.execute).toHaveBeenCalledWith(
+        expect.stringContaining("DELETE FROM threads"),
+        ["acc-1", "imap-sent-123"],
+      );
+    });
+  });
 });

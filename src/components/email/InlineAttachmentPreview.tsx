@@ -1,8 +1,9 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import type { DbAttachment } from "@/services/db/attachments";
 import { getEmailProvider } from "@/services/email/providerFactory";
-import { FileText } from "lucide-react";
+import { Eye, FileText } from "lucide-react";
 import { formatFileSize, isImage, isPdf } from "@/utils/fileTypeHelpers";
+import { useTranslation } from "@/i18n";
 
 /** Dedup attachments by filename+size (content-based) */
 function dedup(attachments: DbAttachment[]): DbAttachment[] {
@@ -30,6 +31,7 @@ export function InlineAttachmentPreview({
   referencedCids,
   onAttachmentClick,
 }: InlineAttachmentPreviewProps) {
+  const { t } = useTranslation();
   // Filter to previewable non-inline attachments, dedup, exclude CID-referenced
   const previewableAttachments = dedup(attachments.filter((a) => {
     // Skip attachments whose CID is referenced in the email body
@@ -66,20 +68,27 @@ export function InlineAttachmentPreview({
           {pdfs.map((att) => (
             <button
               key={att.id}
+              type="button"
               onClick={() => onAttachmentClick(att)}
-              className="flex items-center gap-2 px-3 py-2 rounded-md bg-bg-tertiary/50 hover:bg-bg-hover transition-colors w-full text-left"
+              className="flex items-center justify-between gap-2 px-3 py-2 rounded-md bg-bg-tertiary/50 hover:bg-bg-hover transition-colors w-full text-left"
             >
-              <FileText size={16} className="text-danger shrink-0" />
-              <div className="min-w-0">
-                <div className="text-xs text-text-primary truncate">
-                  {att.filename ?? "Document.pdf"}
-                </div>
-                {att.size != null && (
-                  <div className="text-[0.625rem] text-text-tertiary">
-                    {formatFileSize(att.size)}
+              <div className="flex items-center gap-2 min-w-0">
+                <FileText size={16} className="text-danger shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-xs text-text-primary truncate">
+                    {att.filename ?? "Document.pdf"}
                   </div>
-                )}
+                  {att.size != null && (
+                    <div className="text-[0.625rem] text-text-tertiary">
+                      {formatFileSize(att.size)}
+                    </div>
+                  )}
+                </div>
               </div>
+              <span className="inline-flex items-center gap-1 text-[0.6875rem] text-text-secondary shrink-0">
+                <Eye size={12} />
+                {t("attachment.preview")}
+              </span>
             </button>
           ))}
         </div>

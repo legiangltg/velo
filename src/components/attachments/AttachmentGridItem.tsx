@@ -5,6 +5,7 @@ import type { AttachmentWithContext } from "@/services/db/attachments";
 interface AttachmentGridItemProps {
   attachment: AttachmentWithContext;
   onPreview: () => void;
+  onOpenDefault?: () => void;
   onDownload: () => void;
   onJumpToEmail: () => void;
 }
@@ -23,7 +24,7 @@ function formatRelativeDate(timestamp: number | null): string {
   return `${Math.floor(months / 12)}y ago`;
 }
 
-export function AttachmentGridItem({ attachment, onPreview, onDownload, onJumpToEmail }: AttachmentGridItemProps) {
+export function AttachmentGridItem({ attachment, onPreview, onOpenDefault, onDownload, onJumpToEmail }: AttachmentGridItemProps) {
   const previewable = canPreview(attachment.mime_type, attachment.filename);
   const senderName = attachment.from_name || attachment.from_address || "Unknown";
 
@@ -31,7 +32,7 @@ export function AttachmentGridItem({ attachment, onPreview, onDownload, onJumpTo
     <div className="group relative flex flex-col border border-border-primary rounded-lg hover:border-border-secondary hover:bg-bg-hover transition-colors overflow-hidden">
       {/* Icon area */}
       <button
-        onClick={previewable ? onPreview : onDownload}
+        onClick={previewable ? onPreview : (onOpenDefault ?? onDownload)}
         className="flex items-center justify-center h-24 bg-bg-secondary text-3xl"
       >
         {getFileIcon(attachment.mime_type)}

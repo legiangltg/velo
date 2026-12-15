@@ -120,11 +120,29 @@ export function buildSearchQuery(
     paramIdx++;
   }
 
+  // body: operator (searches both plain-text and HTML bodies)
+  if (parsed.body) {
+    whereClauses.push(
+      `(m.body_text LIKE '%' || $${paramIdx} || '%' OR m.body_html LIKE '%' || $${paramIdx} || '%')`,
+    );
+    params.push(parsed.body);
+    paramIdx++;
+  }
+
   // has:attachment
   if (parsed.hasAttachment) {
     whereClauses.push(
       `EXISTS (SELECT 1 FROM attachments a WHERE a.account_id = m.account_id AND a.message_id = m.id)`,
     );
+  }
+
+  // filename: operator
+  if (parsed.filename) {
+    whereClauses.push(
+      `EXISTS (SELECT 1 FROM attachments a WHERE a.account_id = m.account_id AND a.message_id = m.id AND a.filename LIKE '%' || $${paramIdx} || '%')`,
+    );
+    params.push(parsed.filename);
+    paramIdx++;
   }
 
   // is:unread

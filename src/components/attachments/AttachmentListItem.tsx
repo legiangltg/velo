@@ -1,10 +1,11 @@
-import { Download, Eye, ExternalLink } from "lucide-react";
+import { Download, Eye, ExternalLink, FolderOpen } from "lucide-react";
 import { formatFileSize, getFileIcon, canPreview } from "@/utils/fileTypeHelpers";
 import type { AttachmentWithContext } from "@/services/db/attachments";
 
 interface AttachmentListItemProps {
   attachment: AttachmentWithContext;
   onPreview: () => void;
+  onOpenDefault?: () => void;
   onDownload: () => void;
   onJumpToEmail: () => void;
 }
@@ -18,7 +19,7 @@ function formatShortDate(timestamp: number | null): string {
   });
 }
 
-export function AttachmentListItem({ attachment, onPreview, onDownload, onJumpToEmail }: AttachmentListItemProps) {
+export function AttachmentListItem({ attachment, onPreview, onOpenDefault, onDownload, onJumpToEmail }: AttachmentListItemProps) {
   const previewable = canPreview(attachment.mime_type, attachment.filename);
   const senderName = attachment.from_name || attachment.from_address || "Unknown";
 
@@ -49,13 +50,21 @@ export function AttachmentListItem({ attachment, onPreview, onDownload, onJumpTo
 
       {/* Actions */}
       <div className="flex gap-1 shrink-0 opacity-0 group-hover:opacity-100 transition-opacity">
-        {previewable && (
+        {previewable ? (
           <button
             onClick={onPreview}
             className="p-1.5 rounded-md text-text-secondary hover:text-text-primary hover:bg-bg-secondary transition-colors"
             title="Preview"
           >
             <Eye size={14} />
+          </button>
+        ) : onOpenDefault && (
+          <button
+            onClick={onOpenDefault}
+            className="p-1.5 rounded-md text-text-secondary hover:text-text-primary hover:bg-bg-secondary transition-colors"
+            title="Open with default app"
+          >
+            <FolderOpen size={14} />
           </button>
         )}
         <button

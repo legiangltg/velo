@@ -14,13 +14,35 @@ export function isPdf(mimeType: string | null, filename?: string | null): boolea
   return filename?.toLowerCase().endsWith(".pdf") ?? false;
 }
 
-export function isText(mimeType: string | null): boolean {
-  if (!mimeType) return false;
-  return mimeType.startsWith("text/") || mimeType === "application/json" || mimeType === "application/xml";
+const TEXT_EXTENSIONS = [
+  ".txt",
+  ".log",
+  ".csv",
+  ".json",
+  ".xml",
+  ".md",
+  ".markdown",
+  ".yaml",
+  ".yml",
+  ".ini",
+  ".conf",
+  ".html",
+  ".htm",
+  ".css",
+  ".js",
+  ".ts",
+];
+
+export function isText(mimeType: string | null, filename?: string | null): boolean {
+  if (mimeType && (mimeType.startsWith("text/") || mimeType === "application/json" || mimeType === "application/xml")) {
+    return true;
+  }
+  const lower = filename?.toLowerCase() ?? "";
+  return TEXT_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }
 
 export function canPreview(mimeType: string | null, filename: string | null): boolean {
-  return isImage(mimeType) || isPdf(mimeType, filename) || isText(mimeType);
+  return isImage(mimeType) || isPdf(mimeType, filename) || isText(mimeType, filename);
 }
 
 export function isDocument(mimeType: string | null, filename?: string | null): boolean {

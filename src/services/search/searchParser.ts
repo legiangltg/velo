@@ -1,6 +1,6 @@
 /**
  * Parses search query strings with operator support.
- * Supported operators: from:, to:, cc:, bcc:, subject:, has:attachment, is:unread, is:read,
+ * Supported operators: from:, to:, cc:, bcc:, subject:, body:, filename:, has:attachment, is:unread, is:read,
  * is:starred, before:, after:, label:
  */
 
@@ -11,6 +11,8 @@ export interface ParsedSearchQuery {
   cc?: string;
   bcc?: string;
   subject?: string;
+  body?: string;
+  filename?: string;
   hasAttachment?: boolean;
   isUnread?: boolean;
   isRead?: boolean;
@@ -20,7 +22,7 @@ export interface ParsedSearchQuery {
   label?: string;
 }
 
-const OPERATOR_REGEX = /(?:^|\s)(from|to|cc|bcc|subject|has|is|before|after|label):\s*(?:"([^"]+)"|(\S+))/gi;
+const OPERATOR_REGEX = /(?:^|\s)(from|to|cc|bcc|subject|body|filename|has|is|before|after|label):\s*(?:"([^"]+)"|(\S+))/gi;
 
 /**
  * Parse a date string like YYYY/MM/DD or YYYY-MM-DD into a unix timestamp (seconds).
@@ -72,6 +74,12 @@ export function parseSearchQuery(input: string): ParsedSearchQuery {
         break;
       case "subject":
         result.subject = value;
+        break;
+      case "body":
+        result.body = value;
+        break;
+      case "filename":
+        result.filename = value;
         break;
       case "has":
         if (value.toLowerCase() === "attachment") {

@@ -104,6 +104,14 @@ export interface ThreadDateFilter {
   month?: number | null; // 1..12
 }
 
+export type ThreadReadFilter = "all" | "read" | "unread";
+
+function appendReadFilterClause(readFilter?: ThreadReadFilter): string {
+  if (readFilter === "unread") return " AND t.is_read = 0";
+  if (readFilter === "read") return " AND t.is_read = 1";
+  return "";
+}
+
 const SYSTEM_FOLDER_LABELS = new Set(["TRASH", "SPAM", "STARRED", "SNOOZED"]);
 const MSG_DATE_MS_EXPR = "(CASE WHEN m_df.date > 100000000000 THEN m_df.date ELSE m_df.date * 1000 END)";
 
@@ -169,8 +177,10 @@ export async function getThreadsForAccount(
   limit = 50,
   offset = 0,
   dateFilter?: ThreadDateFilter,
+  readFilter?: ThreadReadFilter,
 ): Promise<DbThread[]> {
   const db = await getDb();
+  const readClause = appendReadFilterClause(readFilter);
   if (labelId) {
     const scope: ThreadQueryScope =
       labelId === "INBOX"
@@ -187,7 +197,7 @@ export async function getThreadsForAccount(
     const sql = buildScopedThreadQuery(
       `FROM threads t
        INNER JOIN thread_labels tl ON tl.account_id = t.account_id AND tl.thread_id = t.id
-       WHERE t.account_id = $1 AND tl.label_id = $2${dateClause}
+       WHERE t.account_id = $1 AND tl.label_id = $2${dateClause}${readClause}
          AND EXISTS (SELECT 1 FROM messages m_has WHERE m_has.account_id = t.account_id AND m_has.thread_id = t.id)
        GROUP BY t.account_id, t.id`,
       "$3",
@@ -208,7 +218,7 @@ export async function getThreadsForAccount(
          WHERE tl.account_id = t.account_id AND tl.thread_id = t.id
            AND tl.label_id IN ('TRASH', 'SPAM')
        )
-       AND EXISTS (SELECT 1 FROM messages m_has WHERE m_has.account_id = t.account_id AND m_has.thread_id = t.id)${dateClause}`,
+       AND EXISTS (SELECT 1 FROM messages m_has WHERE m_has.account_id = t.account_id AND m_has.thread_id = t.id)${dateClause}${readClause}`,
     "$2",
     "$3",
     "all",
@@ -222,8 +232,10 @@ export async function getThreadsForCategory(
   limit = 50,
   offset = 0,
   dateFilter?: ThreadDateFilter,
+  readFilter?: ThreadReadFilter,
 ): Promise<DbThread[]> {
   const db = await getDb();
+  const readClause = appendReadFilterClause(readFilter);
   if (category === "Primary") {
     // Primary includes threads with NULL category (uncategorized)
     const params: unknown[] = [accountId, limit, offset];
@@ -233,7 +245,7 @@ export async function getThreadsForCategory(
        INNER JOIN thread_labels tl ON tl.account_id = t.account_id AND tl.thread_id = t.id
        LEFT JOIN thread_categories tc ON tc.account_id = t.account_id AND tc.thread_id = t.id
        WHERE t.account_id = $1 AND tl.label_id = 'INBOX' AND (tc.category IS NULL OR tc.category = 'Primary')
-         AND EXISTS (SELECT 1 FROM messages m_has WHERE m_has.account_id = t.account_id AND m_has.thread_id = t.id)${dateClause}
+         AND EXISTS (SELECT 1 FROM messages m_has WHERE m_has.account_id = t.account_id AND m_has.thread_id = t.id)${dateClause}${readClause}
        GROUP BY t.account_id, t.id`,
       "$2",
       "$3",
@@ -248,7 +260,7 @@ export async function getThreadsForCategory(
      INNER JOIN thread_labels tl ON tl.account_id = t.account_id AND tl.thread_id = t.id
      INNER JOIN thread_categories tc ON tc.account_id = t.account_id AND tc.thread_id = t.id
      WHERE t.account_id = $1 AND tl.label_id = 'INBOX' AND tc.category = $2
-       AND EXISTS (SELECT 1 FROM messages m_has WHERE m_has.account_id = t.account_id AND m_has.thread_id = t.id)${dateClause}
+       AND EXISTS (SELECT 1 FROM messages m_has WHERE m_has.account_id = t.account_id AND m_has.thread_id = t.id)${dateClause}${readClause}
      GROUP BY t.account_id, t.id`,
     "$3",
     "$4",

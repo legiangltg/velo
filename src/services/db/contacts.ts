@@ -12,6 +12,10 @@ export interface DbContact {
 }
 
 export interface ContactAttachment {
+  id?: string;
+  account_id?: string;
+  message_id?: string;
+  gmail_attachment_id?: string | null;
   filename: string;
   mime_type: string | null;
   size: number | null;
@@ -183,7 +187,7 @@ export async function getAttachmentsFromContact(
 ): Promise<ContactAttachment[]> {
   const db = await getDb();
   return db.select<ContactAttachment[]>(
-    `SELECT a.filename, a.mime_type, a.size, m.date
+    `SELECT a.id, a.account_id, a.message_id, a.gmail_attachment_id, a.filename, a.mime_type, a.size, m.date
      FROM attachments a
      INNER JOIN messages m ON m.account_id = a.account_id AND m.id = a.message_id
      WHERE m.from_address = $1 AND a.is_inline = 0 AND a.filename IS NOT NULL

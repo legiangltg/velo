@@ -1,5 +1,13 @@
 import { router } from "./index";
 
+function safeDecodeParam(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 /** Known system labels that map to /mail/$label */
 const SYSTEM_LABELS = new Set([
   "inbox", "starred", "snoozed", "sent", "drafts", "trash", "spam", "all",
@@ -100,7 +108,7 @@ export function navigateToThread(threadId: string): void {
   if (mailMatch) {
     router.navigate({
       to: "/mail/$label/thread/$threadId",
-      params: { label: mailMatch[1]!, threadId },
+      params: { label: safeDecodeParam(mailMatch[1]!), threadId },
       search: location.search as Record<string, string>,
     });
     return;
@@ -111,7 +119,7 @@ export function navigateToThread(threadId: string): void {
   if (labelMatch) {
     router.navigate({
       to: "/label/$labelId/thread/$threadId",
-      params: { labelId: labelMatch[1]!, threadId },
+      params: { labelId: safeDecodeParam(labelMatch[1]!), threadId },
       search: location.search as Record<string, string>,
     });
     return;
@@ -122,7 +130,7 @@ export function navigateToThread(threadId: string): void {
   if (sfMatch) {
     router.navigate({
       to: "/smart-folder/$folderId/thread/$threadId",
-      params: { folderId: sfMatch[1]!, threadId },
+      params: { folderId: safeDecodeParam(sfMatch[1]!), threadId },
       search: location.search as Record<string, string>,
     });
     return;
@@ -161,7 +169,7 @@ export function navigateBack(): void {
   if (mailThreadMatch) {
     router.navigate({
       to: "/mail/$label",
-      params: { label: mailThreadMatch[1]! },
+      params: { label: safeDecodeParam(mailThreadMatch[1]!) },
       search: location.search as Record<string, string>,
     });
     return;
@@ -171,7 +179,7 @@ export function navigateBack(): void {
   if (labelThreadMatch) {
     router.navigate({
       to: "/label/$labelId",
-      params: { labelId: labelThreadMatch[1]! },
+      params: { labelId: safeDecodeParam(labelThreadMatch[1]!) },
       search: location.search as Record<string, string>,
     });
     return;
@@ -181,7 +189,7 @@ export function navigateBack(): void {
   if (sfThreadMatch) {
     router.navigate({
       to: "/smart-folder/$folderId",
-      params: { folderId: sfThreadMatch[1]! },
+      params: { folderId: safeDecodeParam(sfThreadMatch[1]!) },
       search: location.search as Record<string, string>,
     });
     return;
@@ -201,10 +209,10 @@ export function getActiveLabel(): string {
       return (match.params as { label: string }).label;
     }
     if (match.routeId === "/label/$labelId" || match.routeId === "/label/$labelId/thread/$threadId") {
-      return (match.params as { labelId: string }).labelId;
+      return safeDecodeParam((match.params as { labelId: string }).labelId);
     }
     if (match.routeId === "/smart-folder/$folderId" || match.routeId === "/smart-folder/$folderId/thread/$threadId") {
-      return `smart-folder:${(match.params as { folderId: string }).folderId}`;
+      return `smart-folder:${safeDecodeParam((match.params as { folderId: string }).folderId)}`;
     }
     if (match.routeId === "/settings/$tab" || match.routeId === "/settings") {
       return "settings";

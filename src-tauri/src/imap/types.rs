@@ -104,3 +104,10 @@ pub struct DeltaCheckResult {
     pub uidvalidity_changed: bool,
     pub exists: Option<u32>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenamedImapFolder {
+    pub path: String,
+    pub raw_path: String,
+    pub name: String,
+}

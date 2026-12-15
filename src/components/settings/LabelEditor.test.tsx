@@ -205,4 +205,23 @@ describe("LabelEditor", () => {
     // The "+ Add label" button should not be visible while editing
     expect(screen.queryByText("+ Add label")).not.toBeInTheDocument();
   });
+
+  it("shows add, edit, and delete controls for user-created IMAP folder labels", () => {
+    useAccountStore.setState({
+      accounts: [{ id: "imap1", email: "user@example.com", displayName: "IMAP", avatarUrl: null, isActive: true, provider: "imap" }],
+      activeAccountId: "imap1",
+    });
+    setStoreWithLabels([
+      { id: "folder-Projects", accountId: "imap1", name: "Projects", type: "user", colorBg: null, colorFg: null, sortOrder: 0 },
+      { id: "folder-Clients", accountId: "imap1", name: "Clients", type: "user", colorBg: null, colorFg: null, sortOrder: 1 },
+    ]);
+
+    render(<LabelEditor />);
+
+    expect(screen.getByText("Projects")).toBeInTheDocument();
+    expect(screen.getAllByTitle("Edit")).toHaveLength(2);
+    expect(screen.getAllByTitle("Delete")).toHaveLength(2);
+    expect(screen.getByText("+ Add label")).toBeInTheDocument();
+    expect(screen.getAllByTitle("Move up")).toHaveLength(2);
+  });
 });

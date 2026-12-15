@@ -844,6 +844,10 @@ export async function imapInitialSync(
         if (chunkParsed.length > 0) {
           await withTransaction(async () => {
             for (const { parsed, msg } of chunkParsed) {
+              if (msg.message_id && typeof deleteMovedPlaceholdersByMessageId === "function") {
+                await deleteMovedPlaceholdersByMessageId(accountId, msg.message_id);
+              }
+
               // Create placeholder thread first to satisfy FK constraint
               await upsertThread({
                 id: parsed.id,
@@ -1453,6 +1457,61 @@ export async function imapDeltaSync(accountId: string, daysBack = 365): Promise<
     labelsByRfcId,
   );
   await deleteEmptyThreadsForAccount(accountId);
+
+  if (storedMessages.length > 0) {
+    try {
+      const { applyFiltersToMessages } = await import("../filters/filterEngine");
+      await applyFiltersToMessages(accountId, storedMessages);
+    } catch (err) {
+      console.error("[imapSync] Failed to apply filters to new IMAP messages:", err);
+    }
+
+    // Notify for newly synced unread INBOX messages (respecting mute, VIP, and smart category rules)
+    try {
+      const inboxUnread = storedMessages.filter(
+        (m) => m.labelIds.includes("INBOX") && !m.isRead,
+      );
+      if (inboxUnread.length > 0) {
+        const [{ getMutedThreadIds }, { getSetting }, { getVipSenders }, { getThreadCategory }, { shouldNotifyForMessage, queueNewEmailNotification }] =
+          await Promise.all([
+            import("../db/threads"),
+            import("../db/settings"),
+            import("../db/notificationVips"),
+            import("../db/threadCategories"),
+            import("../notifications/notificationManager"),
+          ]);
+        const mutedThreadIds = await getMutedThreadIds(accountId);
+        const smartNotifications = (await getSetting("smart_notifications")) !== "false";
+        const notifyCategories = new Set(
+          ((await getSetting("notify_categories")) ?? "Primary")
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean),
+        );
+        const vipSenders = smartNotifications
+          ? await getVipSenders(accountId)
+          : new Set<string>();
+
+        for (const msg of inboxUnread) {
+          if (mutedThreadIds.has(msg.threadId)) continue;
+          const fromAddr = msg.fromAddress ?? undefined;
+          const category = await getThreadCategory(accountId, msg.threadId);
+          if (shouldNotifyForMessage(smartNotifications, notifyCategories, vipSenders, category, fromAddr)) {
+            const sender = msg.fromName ?? msg.fromAddress ?? "Unknown";
+            queueNewEmailNotification(
+              sender,
+              msg.subject ?? "",
+              msg.threadId,
+              accountId,
+              fromAddr,
+            );
+          }
+        }
+      }
+    } catch (notifyErr) {
+      console.warn("[imapSync] Failed to dispatch IMAP notifications:", notifyErr);
+    }
+  }
 
   // Update sync state timestamp
   await updateAccountSyncState(accountId, `imap-synced-${Date.now()}`);

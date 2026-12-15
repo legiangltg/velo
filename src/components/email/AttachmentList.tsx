@@ -1,11 +1,16 @@
 import { useState, useCallback, useRef, useEffect } from "react";
-import { save } from "@tauri-apps/plugin-dialog";
-import { writeFile } from "@tauri-apps/plugin-fs";
 import { getAttachmentsForMessage, type DbAttachment } from "@/services/db/attachments";
-import { getEmailProvider } from "@/services/email/providerFactory";
 import { Modal } from "@/components/ui/Modal";
-import { Download, Eye } from "lucide-react";
-import { formatFileSize, isImage, isPdf, isText, canPreview, getFileIcon } from "@/utils/fileTypeHelpers";
+import { AttachmentPreviewContent } from "@/components/ui/AttachmentPreviewContent";
+import {
+  fetchAttachmentBytes,
+  saveAttachmentBytes,
+  openAttachmentBytesWithDefaultApp,
+  saveMultipleAttachmentsToDirectory,
+} from "@/utils/attachmentDownload";
+import { Download, ExternalLink, Loader2 } from "lucide-react";
+import { formatFileSize, isPdf, isText, canPreview, getFileIcon } from "@/utils/fileTypeHelpers";
+import { useTranslation } from "@/i18n";
 
 /** Dedup attachments by filename+size (content-based) */
 function dedup(attachments: DbAttachment[]): DbAttachment[] {
@@ -23,10 +28,23 @@ interface AttachmentListProps {
   messageId: string;
   attachments: DbAttachment[];
   referencedCids?: Set<string>;
+  previewAttachment?: DbAttachment | null;
+  onPreviewChange?: (attachment: DbAttachment | null) => void;
 }
 
-export function AttachmentList({ accountId, messageId, attachments, referencedCids }: AttachmentListProps) {
-  const [preview, setPreview] = useState<DbAttachment | null>(null);
+export function AttachmentList({
+  accountId,
+  messageId,
+  attachments,
+  referencedCids,
+  previewAttachment,
+  onPreviewChange,
+}: AttachmentListProps) {
+  const { t } = useTranslation();
+  const [internalPreview, setInternalPreview] = useState<DbAttachment | null>(null);
+  const preview = previewAttachment !== undefined ? previewAttachment : internalPreview;
+  const setPreview = onPreviewChange ?? setInternalPreview;
+  const [downloadingAll, setDownloadingAll] = useState(false);
 
   // Filter out CID images rendered in the email body and true inline parts, then dedup
   const fileAttachments = dedup(attachments.filter((a) => {
@@ -39,16 +57,53 @@ export function AttachmentList({ accountId, messageId, attachments, referencedCi
 
   if (fileAttachments.length === 0) return null;
 
+  const downloadableAttachments = fileAttachments
+    .filter((a): a is DbAttachment & { gmail_attachment_id: string } => Boolean(a.gmail_attachment_id));
+
+  const handleDownloadAll = async () => {
+    if (downloadingAll || downloadableAttachments.length === 0) return;
+    setDownloadingAll(true);
+    try {
+      await saveMultipleAttachmentsToDirectory(accountId, messageId, downloadableAttachments);
+    } catch (err) {
+      console.error("Failed to download all attachments:", err);
+    } finally {
+      setDownloadingAll(false);
+    }
+  };
+
   return (
     <>
       <div className="mt-3 pt-3 border-t border-border-secondary">
-        <div className="text-xs text-text-tertiary mb-2">
-          {fileAttachments.length} attachment{fileAttachments.length !== 1 ? "s" : ""}
+        <div className="flex items-center justify-between gap-2 mb-2">
+          <div className="text-xs text-text-tertiary">
+            {fileAttachments.length === 1
+              ? t("attachment.countOne", { count: fileAttachments.length })
+              : t("attachment.countMany", { count: fileAttachments.length })}
+          </div>
+          {fileAttachments.length > 1 && downloadableAttachments.length > 0 && (
+            <button
+              type="button"
+              onClick={handleDownloadAll}
+              disabled={downloadingAll}
+              className="inline-flex items-center gap-1 text-xs text-accent hover:text-accent-hover transition-colors disabled:opacity-50"
+            >
+              {downloadingAll ? (
+                <Loader2 size={12} className="animate-spin" />
+              ) : (
+                <Download size={12} />
+              )}
+              <span>
+                {downloadingAll ? t("attachment.downloadingAll") : t("attachment.downloadAll")}
+              </span>
+            </button>
+          )}
         </div>
         <div className="flex flex-wrap gap-2">
           {fileAttachments.map((att) => (
             <button
               key={att.id}
+              type="button"
               onClick={() => setPreview(att)}
               className="flex items-center gap-2 px-3 py-1.5 text-xs rounded-md border border-border-primary hover:bg-bg-hover transition-colors"
             >
@@ -89,8 +144,10 @@ export function AttachmentPreview({
   messageId: string;
   onClose: () => void;
 }) {
+  const { t } = useTranslation();
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [openingDefault, setOpeningDefault] = useState(false);
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const bytesRef = useRef<Uint8Array | null>(null);
@@ -99,17 +156,7 @@ export function AttachmentPreview({
 
   const fetchData = useCallback(async (): Promise<Uint8Array> => {
     if (bytesRef.current) return bytesRef.current;
-
-    const provider = await getEmailProvider(accountId);
-    const response = await provider.fetchAttachment(messageId, attachment.gmail_attachment_id!);
-
-    // Normalize URL-safe base64 (Gmail API) to standard base64
-    const base64 = response.data.replace(/-/g, "+").replace(/_/g, "/");
-    const binaryStr = atob(base64);
-    const bytes = new Uint8Array(binaryStr.length);
-    for (let i = 0; i < binaryStr.length; i++) {
-      bytes[i] = binaryStr.charCodeAt(i);
-    }
+    const bytes = await fetchAttachmentBytes(accountId, messageId, attachment.gmail_attachment_id!);
     bytesRef.current = bytes;
     return bytes;
   }, [accountId, messageId, attachment.gmail_attachment_id]);
@@ -122,16 +169,20 @@ export function AttachmentPreview({
       const bytes = await fetchData();
       const effectiveMime = isPdf(attachment.mime_type, attachment.filename)
         ? "application/pdf"
-        : (attachment.mime_type ?? "application/octet-stream");
+        : isText(attachment.mime_type, attachment.filename)
+          ? (attachment.mime_type && attachment.mime_type !== "application/octet-stream"
+              ? attachment.mime_type
+              : "text/plain")
+          : (attachment.mime_type ?? "application/octet-stream");
       const blob = new Blob([bytes.buffer as ArrayBuffer], { type: effectiveMime });
       setBlobUrl(URL.createObjectURL(blob));
     } catch (err) {
       console.error("Failed to load preview:", err);
-      setError("Failed to load preview");
+      setError(t("attachment.failedPreview"));
     } finally {
       setLoading(false);
     }
-  }, [attachment, isPreviewable, blobUrl, fetchData]);
+  }, [attachment, isPreviewable, blobUrl, fetchData, t]);
 
   // Trigger preview load for previewable types
   useEffect(() => {
@@ -145,22 +196,28 @@ export function AttachmentPreview({
 
     setSaving(true);
     try {
-      const filePath = await save({
-        defaultPath: attachment.filename ?? "attachment",
-        filters: [{ name: "All Files", extensions: ["*"] }],
-      });
-
-      if (!filePath) {
-        setSaving(false);
-        return;
-      }
-
       const bytes = await fetchData();
-      await writeFile(filePath, bytes);
+      await saveAttachmentBytes(bytes, attachment.filename ?? "attachment");
     } catch (err) {
       console.error("Failed to save attachment:", err);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleOpenDefault = async () => {
+    if (!attachment.gmail_attachment_id || openingDefault) return;
+
+    setOpeningDefault(true);
+    setError(null);
+    try {
+      const bytes = await fetchData();
+      await openAttachmentBytesWithDefaultApp(bytes, attachment.filename ?? "attachment");
+    } catch (err) {
+      console.error("Failed to open attachment with default app:", err);
+      setError(t("attachment.openDefaultError"));
+    } finally {
+      setOpeningDefault(false);
     }
   };
 
@@ -184,12 +241,20 @@ export function AttachmentPreview({
       </div>
       <div className="flex items-center gap-2 shrink-0 ml-4">
         <button
+          onClick={handleOpenDefault}
+          disabled={openingDefault}
+          className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-text-primary bg-bg-tertiary hover:bg-bg-hover border border-border-primary rounded-md transition-colors disabled:opacity-50"
+        >
+          {openingDefault ? <Loader2 size={13} className="animate-spin" /> : <ExternalLink size={13} />}
+          {openingDefault ? t("attachment.openingDefault") : t("attachment.openWithDefault")}
+        </button>
+        <button
           onClick={handleDownload}
           disabled={saving}
           className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-accent hover:bg-accent-hover rounded-md transition-colors disabled:opacity-50"
         >
           <Download size={13} />
-          {saving ? "Saving..." : "Download"}
+          {saving ? t("attachment.saving") : t("attachment.download")}
         </button>
         <button
           onClick={handleClose}
@@ -211,53 +276,15 @@ export function AttachmentPreview({
       renderHeader={header}
     >
       {/* Allow native right-click in preview (save image, copy, etc.) */}
-      <div className="flex-1 overflow-auto min-h-[200px] flex items-center justify-center p-4" data-native-context-menu>
-        {loading && (
-          <p className="text-sm text-text-tertiary">Loading preview...</p>
-        )}
-        {error && (
-          <p className="text-sm text-text-tertiary">{error}</p>
-        )}
-        {!loading && !error && blobUrl && isImage(attachment.mime_type) && (
-          <img
-            src={blobUrl}
-            alt={attachment.filename ?? "Attachment"}
-            className="max-w-full max-h-[70vh] object-contain rounded"
-          />
-        )}
-        {!loading && !error && blobUrl && isPdf(attachment.mime_type, attachment.filename) && (
-          <iframe
-            src={blobUrl}
-            title={attachment.filename ?? "PDF preview"}
-            className="w-full h-[70vh] border-0 rounded"
-          />
-        )}
-        {!loading && !error && blobUrl && isText(attachment.mime_type) && (
-          <TextPreview url={blobUrl} />
-        )}
-        {!isPreviewable && !loading && (
-          <div className="flex flex-col items-center gap-3 text-text-tertiary">
-            <Eye size={40} strokeWidth={1} />
-            <p className="text-sm">Preview not available for this file type</p>
-            <p className="text-xs">{attachment.mime_type ?? "Unknown type"}</p>
-          </div>
-        )}
-      </div>
+      <AttachmentPreviewContent
+        blobUrl={blobUrl}
+        mimeType={attachment.mime_type}
+        filename={attachment.filename}
+        isPreviewable={isPreviewable}
+        loading={loading}
+        error={error}
+      />
     </Modal>
-  );
-}
-
-function TextPreview({ url }: { url: string }) {
-  const [text, setText] = useState<string | null>(null);
-
-  useEffect(() => {
-    fetch(url).then((r) => r.text()).then(setText).catch(() => setText("Failed to load text"));
-  }, [url]);
-
-  return (
-    <pre className="text-xs text-text-secondary whitespace-pre-wrap font-mono w-full max-h-[70vh] overflow-auto bg-bg-tertiary rounded p-4">
-      {text ?? "Loading..."}
-    </pre>
   );
 }
 

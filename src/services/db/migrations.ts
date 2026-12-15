@@ -1268,8 +1268,24 @@ export async function runMigrations(): Promise<void> {
     );
   }
 
+  // Startup cleanup: remove local sent/moved placeholders (imap_uid IS NULL) when
+  // the real server-synced copy with the same Message-ID is already present.
+  await db.execute(
+    `DELETE FROM messages
+     WHERE imap_uid IS NULL
+       AND message_id_header IS NOT NULL
+       AND EXISTS (
+         SELECT 1 FROM messages srv
+         WHERE srv.account_id = messages.account_id
+           AND srv.imap_uid IS NOT NULL
+           AND srv.message_id_header IS NOT NULL
+           AND REPLACE(REPLACE(srv.message_id_header, '<', ''), '>', '') =
+               REPLACE(REPLACE(messages.message_id_header, '<', ''), '>', '')
+       )`,
+  );
+
   // Startup cleanup: remove any orphan empty threads (0 messages) left behind
-  // by an interrupted initial sync so they never surface as "Unknown".
+  // by an interrupted initial sync or placeholder cleanup so they never surface as "Unknown".
   await db.execute(
     `DELETE FROM threads
      WHERE NOT EXISTS (

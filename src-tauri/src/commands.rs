@@ -2,9 +2,20 @@ use crate::imap::client as imap_client;
 use crate::imap::types::{
     DeltaCheckRequest, DeltaCheckResult, ImapConfig, ImapFetchResult, ImapFolder,
     ImapFolderSearchResult, ImapFolderStatus, ImapFolderSyncResult, ImapMessage,
+    RenamedImapFolder,
 };
 use crate::smtp::client as smtp_client;
 use crate::smtp::types::{SmtpConfig, SmtpSendResult};
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, State};
+
+pub struct ImapIdleState(pub Arc<imap_client::ImapIdleManager>);
+
+#[derive(Clone, serde::Serialize)]
+struct ImapIdleEventPayload {
+    account_id: String,
+    folder: String,
+}
 
 // ---------- IMAP commands ----------
 
@@ -287,6 +298,40 @@ pub async fn imap_delta_check(
     Ok(results)
 }
 
+#[tauri::command]
+pub async fn imap_create_folder(
+    config: ImapConfig,
+    folder: String,
+) -> Result<RenamedImapFolder, String> {
+    let mut session = imap_client::connect(&config).await?;
+    let result = imap_client::create_folder(&mut session, &folder).await;
+    let _ = session.logout().await;
+    result
+}
+
+#[tauri::command]
+pub async fn imap_rename_folder(
+    config: ImapConfig,
+    old_folder: String,
+    new_name: String,
+) -> Result<RenamedImapFolder, String> {
+    let mut session = imap_client::connect(&config).await?;
+    let result = imap_client::rename_folder(&mut session, &old_folder, &new_name).await;
+    let _ = session.logout().await;
+    result
+}
+
+#[tauri::command]
+pub async fn imap_delete_folder(
+    config: ImapConfig,
+    folder: String,
+) -> Result<(), String> {
+    let mut session = imap_client::connect(&config).await?;
+    let result = imap_client::delete_folder(&mut session, &folder).await;
+    let _ = session.logout().await;
+    result
+}
+
 // ---------- SMTP commands ----------
 
 #[tauri::command]
@@ -300,4 +345,113 @@ pub async fn smtp_send_email(
 #[tauri::command]
 pub async fn smtp_test_connection(config: SmtpConfig) -> Result<SmtpSendResult, String> {
     smtp_client::test_connection(&config).await
+}
+
+#[tauri::command]
+pub async fn imap_start_idle(
+    app: AppHandle,
+    state: State<'_, ImapIdleState>,
+    account_id: String,
+    config: ImapConfig,
+) -> Result<(), String> {
+    let emitted_account_id = account_id.clone();
+    state
+        .0
+        .start_watcher(account_id, config, move || {
+            let _ = app.emit(
+                "imap-idle-new-mail",
+                ImapIdleEventPayload {
+                    account_id: emitted_account_id.clone(),
+                    folder: "INBOX".to_string(),
+                },
+            );
+        })
+        .await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn imap_stop_idle(
+    state: State<'_, ImapIdleState>,
+    account_id: String,
+) -> Result<(), String> {
+    state.0.stop_watcher(&account_id).await;
+    Ok(())
+}
+
+// ---------- Windows Hello / App Lock commands ----------
+
+#[tauri::command]
+pub async fn check_windows_hello_available() -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        tokio::task::spawn_blocking(|| {
+            use windows::Security::Credentials::UI::{
+                UserConsentVerifier, UserConsentVerifierAvailability,
+            };
+            let op = UserConsentVerifier::CheckAvailabilityAsync()
+                .map_err(|e| format!("Windows Hello check failed: {e}"))?;
+            let avail = op
+                .get()
+                .map_err(|e| format!("Windows Hello check failed: {e}"))?;
+            Ok(avail == UserConsentVerifierAvailability::Available)
+        })
+        .await
+        .map_err(|e| format!("Windows Hello task failed: {e}"))?
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub async fn verify_windows_hello(
+    window: tauri::WebviewWindow,
+    reason: String,
+) -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let hwnd_raw = window
+            .hwnd()
+            .map_err(|e| format!("Failed to get window handle: {e}"))?
+            .0 as isize;
+        tokio::task::spawn_blocking(move || {
+            use windows::core::{factory, HSTRING};
+            use windows::Foundation::IAsyncOperation;
+            use windows::Security::Credentials::UI::{
+                UserConsentVerificationResult, UserConsentVerifier,
+            };
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
+
+            let message = HSTRING::from(reason);
+            let op: IAsyncOperation<UserConsentVerificationResult> = match factory::<
+                UserConsentVerifier,
+                IUserConsentVerifierInterop,
+            >() {
+                Ok(interop) => unsafe {
+                    interop
+                        .RequestVerificationForWindowAsync(
+                            HWND(hwnd_raw as *mut core::ffi::c_void),
+                            &message,
+                        )
+                        .map_err(|e| format!("Windows Hello verification failed: {e}"))?
+                },
+                Err(_) => UserConsentVerifier::RequestVerificationAsync(&message)
+                    .map_err(|e| format!("Windows Hello verification failed: {e}"))?,
+            };
+            let result = op
+                .get()
+                .map_err(|e| format!("Windows Hello verification failed: {e}"))?;
+            Ok(result == UserConsentVerificationResult::Verified)
+        })
+        .await
+        .map_err(|e| format!("Windows Hello task failed: {e}"))?
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, reason);
+        Ok(false)
+    }
 }

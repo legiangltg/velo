@@ -212,6 +212,7 @@ describe("InlineAttachmentPreview", () => {
       />,
     );
 
+    expect(screen.getByText("Preview")).toBeInTheDocument();
     screen.getByText("report.pdf").click();
 
     expect(onAttachmentClick).toHaveBeenCalledWith(att);

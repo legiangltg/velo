@@ -551,6 +551,42 @@ describe("ImapSmtpProvider", () => {
       expect(upsertMessage).toHaveBeenCalled();
       spy.mockRestore();
     });
+
+    it("parses nested multipart MIME cleanly into bodyHtml/snippet without raw boundaries", async () => {
+      const { buildRawEmail } = await import("@/utils/emailBuilder");
+      const multipartRaw = buildRawEmail({
+        from: "gianglt@hilo.com.vn",
+        to: ["thangls@hilo.com.vn"],
+        subject: "Thông tin VPN DC",
+        htmlBody: '<p>Hi Thắng, Anh gửi thông tin nhé</p><img src="data:image/png;base64,iVBORw0KGgo=" />',
+        attachments: [
+          {
+            filename: "vpn.txt",
+            mimeType: "text/plain",
+            content: btoa("secret"),
+          },
+        ],
+      });
+
+      vi.mocked(smtpSendEmail).mockResolvedValue({ success: true, message: "OK" });
+      vi.mocked(findSpecialFolder).mockResolvedValue("Sent");
+      vi.mocked(imapAppendMessage).mockResolvedValue(undefined);
+
+      await provider.sendMessage(multipartRaw);
+
+      expect(upsertThread).toHaveBeenCalledWith(
+        expect.objectContaining({
+          hasAttachments: true,
+          snippet: expect.stringContaining("Hi Thắng, Anh gửi thông tin nhé"),
+        }),
+      );
+      const savedMsg = vi.mocked(upsertMessage).mock.calls[0]![0];
+      expect(savedMsg.snippet).not.toContain("------=_");
+      expect(savedMsg.bodyHtml).not.toContain("------=_");
+      expect(savedMsg.bodyHtml).toContain("<p>Hi Thắng, Anh gửi thông tin nhé</p>");
+      expect(savedMsg.bodyHtml).toContain('src="data:image/png;base64,iVBORw0KGgo="');
+      expect(savedMsg.messageIdHeader).not.toMatch(/^<|>$/);
+    });
   });
 
   describe("createDraft", () => {

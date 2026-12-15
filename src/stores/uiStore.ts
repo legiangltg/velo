@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { setSetting } from "@/services/db/settings";
 import type { ColorThemeId } from "@/constants/themes";
+import { setI18nLanguage, type AppLanguage } from "@/i18n";
 
 type Theme = "light" | "dark" | "system";
 type ReadingPanePosition = "right" | "bottom" | "hidden";
@@ -30,6 +31,7 @@ interface UIState {
   markAsReadBehavior: MarkAsReadBehavior;
   fontScale: FontScale;
   colorTheme: ColorThemeId;
+  language: AppLanguage;
   sendAndArchive: boolean;
   inboxViewMode: InboxViewMode;
   taskSidebarVisible: boolean;
@@ -53,6 +55,7 @@ interface UIState {
   setMarkAsReadBehavior: (behavior: MarkAsReadBehavior) => void;
   setFontScale: (scale: FontScale) => void;
   setColorTheme: (theme: ColorThemeId) => void;
+  setLanguage: (language: AppLanguage) => void;
   setSendAndArchive: (enabled: boolean) => void;
   setInboxViewMode: (mode: InboxViewMode) => void;
   toggleTaskSidebar: () => void;
@@ -79,6 +82,7 @@ export const useUIStore = create<UIState>((set) => ({
   markAsReadBehavior: "instant",
   fontScale: "default",
   colorTheme: "indigo",
+  language: "en",
   sendAndArchive: false,
   inboxViewMode: "unified",
   taskSidebarVisible: false,
@@ -136,6 +140,14 @@ export const useUIStore = create<UIState>((set) => ({
   setColorTheme: (colorTheme) => {
     setSetting("color_theme", colorTheme).catch(() => {});
     set({ colorTheme });
+  },
+  setLanguage: (language) => {
+    Promise.resolve(setSetting("language", language)).catch(() => {});
+    if (typeof document !== "undefined") {
+      document.documentElement.lang = language;
+    }
+    setI18nLanguage(language);
+    set({ language });
   },
   setSendAndArchive: (sendAndArchive) => {
     setSetting("send_and_archive", String(sendAndArchive)).catch(() => {});

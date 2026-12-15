@@ -24,6 +24,21 @@ describe("parseSearchQuery", () => {
     expect(result.subject).toBe("meeting");
   });
 
+  it("parses body: operator including quoted phrases", () => {
+    expect(parseSearchQuery("body:invoice").body).toBe("invoice");
+    const quoted = parseSearchQuery('from:alice body:"vpn dc"');
+    expect(quoted.from).toBe("alice");
+    expect(quoted.body).toBe("vpn dc");
+    expect(quoted.freeText).toBe("");
+  });
+
+  it("parses filename: operator including quoted names", () => {
+    expect(parseSearchQuery("filename:invoice.pdf").filename).toBe("invoice.pdf");
+    const quoted = parseSearchQuery('filename:"Q4 report.xlsx"');
+    expect(quoted.filename).toBe("Q4 report.xlsx");
+    expect(quoted.freeText).toBe("");
+  });
+
   it("parses has:attachment", () => {
     const result = parseSearchQuery("has:attachment");
     expect(result.hasAttachment).toBe(true);
@@ -129,6 +144,8 @@ describe("hasSearchOperators", () => {
     expect(hasSearchOperators("from:test")).toBe(true);
     expect(hasSearchOperators("cc:alice@example.com")).toBe(true);
     expect(hasSearchOperators("bcc:bob@example.com")).toBe(true);
+    expect(hasSearchOperators("body:invoice")).toBe(true);
+    expect(hasSearchOperators("filename:report.pdf")).toBe(true);
     expect(hasSearchOperators("is:unread hello")).toBe(true);
     expect(hasSearchOperators("has:attachment")).toBe(true);
   });

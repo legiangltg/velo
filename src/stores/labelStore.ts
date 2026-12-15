@@ -1,7 +1,26 @@
 import { create } from "zustand";
-import { getLabelsForAccount, deleteLabel as dbDeleteLabel, updateLabelSortOrder } from "@/services/db/labels";
-import { upsertLabel } from "@/services/db/labels";
+import {
+  getLabelsForAccount,
+  deleteLabel as dbDeleteLabel,
+  updateLabelSortOrder,
+  upsertLabel,
+  renameImapLabel,
+} from "@/services/db/labels";
 import { getGmailClient } from "@/services/gmail/tokenManager";
+import { useAccountStore } from "./accountStore";
+
+async function getImapConfigForAccount(accountId: string) {
+  const [{ getAccount }, { ensureFreshToken }, { buildImapConfig }] = await Promise.all([
+    import("@/services/db/accounts"),
+    import("@/services/oauth/oauthTokenManager"),
+    import("@/services/imap/imapConfigBuilder"),
+  ]);
+  const account = await getAccount(accountId);
+  if (!account) throw new Error(`Account ${accountId} not found`);
+  const accessToken =
+    account.auth_method === "oauth2" ? await ensureFreshToken(account) : undefined;
+  return buildImapConfig(account, accessToken);
+}
 
 export interface Label {
   id: string;
@@ -11,9 +30,10 @@ export interface Label {
   colorBg: string | null;
   colorFg: string | null;
   sortOrder: number;
+  imapFolderPath?: string | null;
 }
 
-// System labels that are already shown as nav items in the sidebar
+// System labels that are built-in / managed by the mail provider and cannot be edited or deleted
 const SYSTEM_LABEL_IDS = new Set([
   "INBOX",
   "SENT",
@@ -24,13 +44,27 @@ const SYSTEM_LABEL_IDS = new Set([
   "UNREAD",
   "IMPORTANT",
   "SNOOZED",
+  "SCHEDULED",
   "CHAT",
+  "CHATS",
+  "archive",
+  "all-mail",
 ]);
 
 const CATEGORY_PREFIX = "CATEGORY_";
 
-export function isSystemLabel(id: string): boolean {
-  return SYSTEM_LABEL_IDS.has(id) || id.startsWith(CATEGORY_PREFIX);
+export function isSystemLabel(id: string, type?: string): boolean {
+  return type === "system" || SYSTEM_LABEL_IDS.has(id) || id.startsWith(CATEGORY_PREFIX);
+}
+
+export function isImapFolderLabel(
+  accountId: string,
+  labelId?: string,
+  imapFolderPath?: string | null,
+): boolean {
+  if (labelId?.startsWith("folder-") || Boolean(imapFolderPath)) return true;
+  const account = useAccountStore.getState().accounts.find((a) => a.id === accountId);
+  return account?.provider === "imap";
 }
 
 interface LabelState {
@@ -53,7 +87,7 @@ export const useLabelStore = create<LabelState>((set, get) => ({
     try {
       const dbLabels = await getLabelsForAccount(accountId);
       const labels: Label[] = dbLabels
-        .filter((l) => !isSystemLabel(l.id))
+        .filter((l) => !isSystemLabel(l.id, l.type))
         .map((l) => ({
           id: l.id,
           accountId: l.account_id,
@@ -62,6 +96,7 @@ export const useLabelStore = create<LabelState>((set, get) => ({
           colorBg: l.color_bg,
           colorFg: l.color_fg,
           sortOrder: l.sort_order,
+          ...(l.imap_folder_path ? { imapFolderPath: l.imap_folder_path } : {}),
         }));
       set({ labels, isLoading: false });
     } catch (err) {
@@ -73,8 +108,27 @@ export const useLabelStore = create<LabelState>((set, get) => ({
   clearLabels: () => set({ labels: [], isLoading: false }),
 
   createLabel: async (accountId: string, name: string, color?: { textColor: string; backgroundColor: string }) => {
+    const trimmedName = name.trim();
+    if (isImapFolderLabel(accountId)) {
+      const [{ imapCreateFolder }, config] = await Promise.all([
+        import("@/services/imap/tauriCommands"),
+        getImapConfigForAccount(accountId),
+      ]);
+      const created = await imapCreateFolder(config, trimmedName);
+      await upsertLabel({
+        id: `folder-${created.path}`,
+        accountId,
+        name: created.name,
+        type: "user",
+        colorBg: color?.backgroundColor ?? null,
+        colorFg: color?.textColor ?? null,
+        imapFolderPath: created.raw_path,
+      });
+      await get().loadLabels(accountId);
+      return;
+    }
     const client = await getGmailClient(accountId);
-    const gmailLabel = await client.createLabel(name, color);
+    const gmailLabel = await client.createLabel(trimmedName, color);
     await upsertLabel({
       id: gmailLabel.id,
       accountId,
@@ -87,8 +141,63 @@ export const useLabelStore = create<LabelState>((set, get) => ({
   },
 
   updateLabel: async (accountId: string, labelId: string, updates: { name?: string; color?: { textColor: string; backgroundColor: string } | null }) => {
+    const existing = get().labels.find((l) => l.id === labelId);
+    if (isSystemLabel(labelId, existing?.type)) {
+      throw new Error("System labels cannot be edited.");
+    }
+    if (isImapFolderLabel(accountId, labelId, existing?.imapFolderPath)) {
+      const dbRow = existing
+        ? null
+        : (await getLabelsForAccount(accountId)).find((l) => l.id === labelId);
+      const currentName = existing?.name ?? dbRow?.name ?? labelId.replace(/^folder-/, "");
+      const oldRawPath =
+        existing?.imapFolderPath ?? dbRow?.imap_folder_path ?? labelId.replace(/^folder-/, "");
+      const nextName = updates.name?.trim() || currentName;
+      const nextColorBg =
+        updates.color === undefined
+          ? (existing?.colorBg ?? dbRow?.color_bg ?? null)
+          : (updates.color?.backgroundColor ?? null);
+      const nextColorFg =
+        updates.color === undefined
+          ? (existing?.colorFg ?? dbRow?.color_fg ?? null)
+          : (updates.color?.textColor ?? null);
+
+      if (nextName !== currentName) {
+        const [{ imapRenameFolder }, config] = await Promise.all([
+          import("@/services/imap/tauriCommands"),
+          getImapConfigForAccount(accountId),
+        ]);
+        const renamed = await imapRenameFolder(config, oldRawPath, nextName);
+        await renameImapLabel({
+          accountId,
+          oldLabelId: labelId,
+          newLabelId: `folder-${renamed.path}`,
+          newName: renamed.name,
+          oldRawPath,
+          newRawPath: renamed.raw_path,
+          colorBg: nextColorBg,
+          colorFg: nextColorFg,
+        });
+      } else {
+        await upsertLabel({
+          id: labelId,
+          accountId,
+          name: currentName,
+          type: existing?.type ?? dbRow?.type ?? "user",
+          colorBg: nextColorBg,
+          colorFg: nextColorFg,
+          imapFolderPath: oldRawPath,
+        });
+      }
+      await get().loadLabels(accountId);
+      return;
+    }
     const client = await getGmailClient(accountId);
-    const gmailLabel = await client.updateLabel(labelId, updates);
+    const gmailUpdates =
+      updates.color === null && existing && !existing.colorBg
+        ? { ...(updates.name !== undefined ? { name: updates.name } : {}) }
+        : updates;
+    const gmailLabel = await client.updateLabel(labelId, gmailUpdates);
     await upsertLabel({
       id: gmailLabel.id,
       accountId,
@@ -101,6 +210,25 @@ export const useLabelStore = create<LabelState>((set, get) => ({
   },
 
   deleteLabel: async (accountId: string, labelId: string) => {
+    const existing = get().labels.find((l) => l.id === labelId);
+    if (isSystemLabel(labelId, existing?.type)) {
+      throw new Error("System labels cannot be deleted.");
+    }
+    if (isImapFolderLabel(accountId, labelId, existing?.imapFolderPath)) {
+      const dbRow = existing
+        ? null
+        : (await getLabelsForAccount(accountId)).find((l) => l.id === labelId);
+      const rawPath =
+        existing?.imapFolderPath ?? dbRow?.imap_folder_path ?? labelId.replace(/^folder-/, "");
+      const [{ imapDeleteFolder }, config] = await Promise.all([
+        import("@/services/imap/tauriCommands"),
+        getImapConfigForAccount(accountId),
+      ]);
+      await imapDeleteFolder(config, rawPath);
+      await dbDeleteLabel(accountId, labelId, rawPath);
+      await get().loadLabels(accountId);
+      return;
+    }
     const client = await getGmailClient(accountId);
     await client.deleteLabel(labelId);
     await dbDeleteLabel(accountId, labelId);

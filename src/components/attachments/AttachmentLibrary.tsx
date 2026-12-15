@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeFile } from "@tauri-apps/plugin-fs";
-import { Paperclip, Search, LayoutGrid, List } from "lucide-react";
+import { Paperclip, Search, LayoutGrid, List, Loader2 } from "lucide-react";
 import { useAccountStore } from "@/stores/accountStore";
 import {
   getAttachmentsForAccount,
@@ -14,6 +14,10 @@ import { AttachmentPreview } from "@/components/email/AttachmentList";
 import { AttachmentGridItem } from "./AttachmentGridItem";
 import { AttachmentListItem } from "./AttachmentListItem";
 import { EmptyState } from "@/components/ui/EmptyState";
+import { Modal } from "@/components/ui/Modal";
+import { Button } from "@/components/ui/Button";
+import { fetchAttachmentBytes, openAttachmentBytesWithDefaultApp } from "@/utils/attachmentDownload";
+import { useTranslation } from "@/i18n";
 import { isImage, isPdf, isDocument, isSpreadsheet, isArchive } from "@/utils/fileTypeHelpers";
 import { navigateToLabel } from "@/router/navigate";
 
@@ -85,6 +89,7 @@ function matchesSize(att: AttachmentWithContext, filter: SizeFilter): boolean {
 }
 
 export function AttachmentLibrary() {
+  const { t } = useTranslation();
   const accounts = useAccountStore((s) => s.accounts);
   const activeAccount = accounts.find((a) => a.isActive);
   const accountId = activeAccount?.id ?? null;
@@ -100,6 +105,11 @@ export function AttachmentLibrary() {
   const [sizeFilter, setSizeFilter] = useState<SizeFilter>("all");
   const [viewMode, setViewMode] = useState<ViewMode>("grid");
   const [previewAttachment, setPreviewAttachment] = useState<AttachmentWithContext | null>(null);
+  const [openDefaultPrompt, setOpenDefaultPrompt] = useState<{
+    att: AttachmentWithContext;
+    opening: boolean;
+    error: string | null;
+  } | null>(null);
 
   const loadData = useCallback(async (acctId: string) => {
     setLoading(true);
@@ -182,6 +192,26 @@ export function AttachmentLibrary() {
       navigateToLabel("all", { threadId: att.thread_id });
     }
   }, []);
+
+  const handleConfirmOpenDefault = useCallback(async () => {
+    if (!openDefaultPrompt || openDefaultPrompt.opening || !accountId) return;
+    const { att } = openDefaultPrompt;
+    if (!att.gmail_attachment_id) return;
+
+    setOpenDefaultPrompt({ att, opening: true, error: null });
+    try {
+      const bytes = await fetchAttachmentBytes(accountId, att.message_id, att.gmail_attachment_id);
+      await openAttachmentBytesWithDefaultApp(bytes, att.filename || "attachment");
+      setOpenDefaultPrompt(null);
+    } catch (err) {
+      console.error("Failed to open attachment with default app:", err);
+      setOpenDefaultPrompt({
+        att,
+        opening: false,
+        error: t("attachment.openDefaultError"),
+      });
+    }
+  }, [accountId, openDefaultPrompt, t]);
 
   // Track search input ref to avoid autofocus stealing
   const searchRef = useRef<HTMLInputElement>(null);
@@ -295,6 +325,7 @@ export function AttachmentLibrary() {
                 key={att.id}
                 attachment={att}
                 onPreview={() => setPreviewAttachment(att)}
+                onOpenDefault={() => setOpenDefaultPrompt({ att, opening: false, error: null })}
                 onDownload={() => handleDownload(att)}
                 onJumpToEmail={() => handleJumpToEmail(att)}
               />
@@ -307,6 +338,7 @@ export function AttachmentLibrary() {
                 key={att.id}
                 attachment={att}
                 onPreview={() => setPreviewAttachment(att)}
+                onOpenDefault={() => setOpenDefaultPrompt({ att, opening: false, error: null })}
                 onDownload={() => handleDownload(att)}
                 onJumpToEmail={() => handleJumpToEmail(att)}
               />
@@ -324,6 +356,57 @@ export function AttachmentLibrary() {
           onClose={() => setPreviewAttachment(null)}
         />
       )}
+
+      {/* Confirmation dialog to open non-previewable files with Windows default app */}
+      <Modal
+        isOpen={Boolean(openDefaultPrompt)}
+        onClose={() => setOpenDefaultPrompt(null)}
+        title={t("contact.openWithDefaultPromptTitle")}
+        width="w-96"
+      >
+        <div className="p-4 space-y-4">
+          <p className="text-xs text-text-secondary">
+            {t("contact.openWithDefaultPromptMessage", {
+              filename: openDefaultPrompt?.att.filename ?? "",
+            })}
+          </p>
+          {openDefaultPrompt?.error && (
+            <p className="text-xs text-danger">{openDefaultPrompt.error}</p>
+          )}
+          <div className="flex items-center justify-end gap-2">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setOpenDefaultPrompt(null)}
+              disabled={openDefaultPrompt?.opening}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={openDefaultPrompt?.opening}
+              onClick={() => {
+                if (!openDefaultPrompt) return;
+                const target = openDefaultPrompt.att;
+                setOpenDefaultPrompt(null);
+                handleDownload(target);
+              }}
+            >
+              {t("attachment.download")}
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={handleConfirmOpenDefault}
+              disabled={openDefaultPrompt?.opening}
+            >
+              {openDefaultPrompt?.opening && <Loader2 size={13} className="animate-spin mr-1" />}
+              {t("contact.openWithDefaultAction")}
+            </Button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }

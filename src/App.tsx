@@ -70,6 +70,12 @@ import { MoveToFolderDialog } from "./components/email/MoveToFolderDialog";
 import { OfflineBanner } from "./components/ui/OfflineBanner";
 import { UpdateToast } from "./components/ui/UpdateToast";
 import { ErrorBoundary } from "./components/ui/ErrorBoundary";
+import { AppLockScreen } from "./components/security/AppLockScreen";
+import {
+  getAppLockConfig,
+  shouldLockAfterHidden,
+  type AppLockConfig,
+} from "./services/security/appLock";
 import { formatSyncError } from "./utils/networkErrors";
 import { getThemeById, COLOR_THEMES } from "./constants/themes";
 import type { ColorThemeId } from "./constants/themes";
@@ -102,11 +108,14 @@ export default function App() {
   const sidebarCollapsed = useUIStore((s) => s.sidebarCollapsed);
   const [showAddAccount, setShowAddAccount] = useState(false);
   const [initialized, setInitialized] = useState(false);
-  const [syncStatus, setSyncStatus] = useState<string | null>(null);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
   const [showShortcutsHelp, setShowShortcutsHelp] = useState(false);
   const [showAskInbox, setShowAskInbox] = useState(false);
   const [moveToFolderState, setMoveToFolderState] = useState<{ open: boolean; threadIds: string[] }>({ open: false, threadIds: [] });
+  const [isAppLocked, setIsAppLocked] = useState(false);
+  const [appLockConfig, setAppLockConfig] = useState<AppLockConfig | null>(null);
+  const appLockConfigRef = useRef<AppLockConfig | null>(null);
+  const hiddenAtRef = useRef<number | null>(null);
   const deepLinkCleanupRef = useRef<(() => void) | undefined>(undefined);
 
   // Sync bridge: router state → Zustand stores (temporary)
@@ -265,6 +274,12 @@ export default function App() {
           ui.setColorTheme(savedColorTheme as ColorThemeId);
         }
 
+        // Restore UI language
+        const savedLanguage = await getSetting("language");
+        if (savedLanguage === "en" || savedLanguage === "vi") {
+          ui.setLanguage(savedLanguage);
+        }
+
         // Restore inbox view mode
         const savedViewMode = await getSetting("inbox_view_mode");
         if (savedViewMode === "unified" || savedViewMode === "split") {
@@ -295,6 +310,14 @@ export default function App() {
         // Load custom keyboard shortcuts
         await useShortcutStore.getState().loadKeyMap();
 
+        // Check App Lock setting on startup
+        const lockCfg = await getAppLockConfig();
+        appLockConfigRef.current = lockCfg;
+        setAppLockConfig(lockCfg);
+        if (lockCfg.enabled && lockCfg.hasPin) {
+          setIsAppLocked(true);
+        }
+
         const dbAccounts = await getAllAccounts();
         const mapped = dbAccounts.map((a) => ({
           id: a.id,
@@ -304,8 +327,12 @@ export default function App() {
           isActive: a.is_active === 1,
           provider: a.provider,
         }));
-        const savedAccountId = await getSetting("active_account_id");
-        useAccountStore.getState().setAccounts(mapped, savedAccountId);
+        const [savedAccountId, savedTabOrder] = await Promise.all([
+          getSetting("active_account_id"),
+          getSetting("account_tab_order"),
+        ]);
+        const { sortAccountsByOrder } = await import("./stores/accountStore");
+        useAccountStore.getState().setAccounts(sortAccountsByOrder(mapped, savedTabOrder), savedAccountId);
 
         // Initialize Gmail clients for existing accounts
         await initializeClients();
@@ -360,7 +387,7 @@ export default function App() {
         console.error("Failed to initialize:", err);
       }
       setInitialized(true);
-      invoke("close_splashscreen").catch(() => {});
+      invoke("close_splashscreen").catch(() => { });
     }
 
     init();
@@ -380,53 +407,195 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- store setters are stable references
   }, []);
 
-  // Listen for sync status updates
-  const backfillDoneRef = useRef(false);
+  // App Lock: listen for config changes, manual lock requests, and minimize/tray inactivity
   useEffect(() => {
-    let lastLiveRefreshAt = 0;
+    const refreshLockConfig = async () => {
+      try {
+        const cfg = await getAppLockConfig();
+        appLockConfigRef.current = cfg;
+        setAppLockConfig(cfg);
+        return cfg;
+      } catch {
+        return null;
+      }
+    };
+
+    const handleManualLock = async () => {
+      const cfg = await refreshLockConfig();
+      if (cfg?.enabled && cfg.hasPin) {
+        hiddenAtRef.current = null;
+        setIsAppLocked(true);
+      }
+    };
+
+    const evaluateRestoreLock = () => {
+      const cfg = appLockConfigRef.current;
+      if (!cfg) return;
+      if (shouldLockAfterHidden(hiddenAtRef.current, Date.now(), cfg)) {
+        setIsAppLocked(true);
+      }
+      hiddenAtRef.current = null;
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        hiddenAtRef.current ??= Date.now();
+      } else {
+        evaluateRestoreLock();
+      }
+    };
+
+    window.addEventListener("velo-app-lock-updated", refreshLockConfig);
+    window.addEventListener("velo-lock-app", handleManualLock);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    let unlistenResize: (() => void) | undefined;
+    let unlistenFocus: (() => void) | undefined;
+
+    (async () => {
+      try {
+        const { getCurrentWindow } = await import("@tauri-apps/api/window");
+        const win = getCurrentWindow();
+        unlistenResize = await win.onResized(async () => {
+          try {
+            const [minimized, visible] = await Promise.all([
+              win.isMinimized(),
+              win.isVisible(),
+            ]);
+            if (minimized || !visible) {
+              hiddenAtRef.current ??= Date.now();
+            } else if (hiddenAtRef.current !== null) {
+              evaluateRestoreLock();
+            }
+          } catch {
+            // ignore window inspection failures
+          }
+        });
+        unlistenFocus = await win.onFocusChanged(async ({ payload: focused }) => {
+          if (!focused) return;
+          try {
+            const minimized = await win.isMinimized();
+            if (!minimized && hiddenAtRef.current !== null) {
+              evaluateRestoreLock();
+            }
+          } catch {
+            // ignore window inspection failures
+          }
+        });
+      } catch {
+        // Non-Tauri environment
+      }
+    })();
+
+    return () => {
+      window.removeEventListener("velo-app-lock-updated", refreshLockConfig);
+      window.removeEventListener("velo-lock-app", handleManualLock);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      unlistenResize?.();
+      unlistenFocus?.();
+    };
+  }, []);
+
+  // Listen for sync status updates (tracked per account for account tabs)
+  const backfillDoneRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const lastLiveRefreshByAccount = new Map<string, number>();
+    const clearTimersByAccount = new Map<string, ReturnType<typeof setTimeout>>();
+
+    const clearTimerFor = (accountId: string) => {
+      const existing = clearTimersByAccount.get(accountId);
+      if (existing) {
+        clearTimeout(existing);
+        clearTimersByAccount.delete(accountId);
+      }
+    };
+
+    const scheduleClearFor = (accountId: string, delayMs: number) => {
+      clearTimerFor(accountId);
+      const timer = setTimeout(() => {
+        clearTimersByAccount.delete(accountId);
+        useAccountStore.getState().setAccountSyncStatus(accountId, null);
+      }, delayMs);
+      clearTimersByAccount.set(accountId, timer);
+    };
+
     const unsub = onSyncStatus((accountId, status, progress, error) => {
+      const { setAccountSyncStatus } = useAccountStore.getState();
+
       if (status === "syncing") {
+        clearTimerFor(accountId);
         if (progress) {
           if (progress.phase === "messages") {
-            setSyncStatus(
-              `Syncing ${progress.current}/${progress.total}`,
-            );
+            setAccountSyncStatus(accountId, {
+              status: "syncing",
+              text: `${progress.current}/${progress.total}`,
+              detail: `Syncing ${progress.current}/${progress.total}`,
+            });
             // Stream newly stored messages into the UI periodically during long syncs
             const now = Date.now();
-            if (now - lastLiveRefreshAt >= 2500) {
-              lastLiveRefreshAt = now;
+            const prev = lastLiveRefreshByAccount.get(accountId) ?? 0;
+            if (now - prev >= 2500) {
+              lastLiveRefreshByAccount.set(accountId, now);
               window.dispatchEvent(new Event("velo-sync-done"));
             }
           } else if (progress.phase === "labels") {
-            setSyncStatus("Syncing labels...");
+            setAccountSyncStatus(accountId, {
+              status: "syncing",
+              text: "Labels...",
+              detail: "Syncing labels...",
+            });
           } else if (progress.phase === "threads") {
-            setSyncStatus(`Threading ${progress.current}/${progress.total}`);
+            setAccountSyncStatus(accountId, {
+              status: "syncing",
+              text: `${progress.current}/${progress.total}`,
+              detail: `Threading ${progress.current}/${progress.total}`,
+            });
           }
         } else {
-          setSyncStatus("Syncing...");
+          setAccountSyncStatus(accountId, {
+            status: "syncing",
+            text: "Syncing...",
+            detail: "Syncing...",
+          });
         }
       } else if (status === "done") {
-        setSyncStatus("Sync complete");
-        setTimeout(() => setSyncStatus(null), 2_000);
+        setAccountSyncStatus(accountId, {
+          status: "done",
+          text: "Synced",
+          detail: "Sync complete",
+        });
+        scheduleClearFor(accountId, 2_000);
         window.dispatchEvent(new Event("velo-sync-done"));
         updateBadgeCount();
 
         // Backfill uncategorized threads after first successful sync
-        if (!backfillDoneRef.current) {
-          backfillDoneRef.current = true;
+        if (!backfillDoneRef.current.has(accountId)) {
+          backfillDoneRef.current.add(accountId);
           import("./services/categorization/backfillService")
             .then(({ backfillUncategorizedThreads }) => backfillUncategorizedThreads(accountId))
             .catch((err) => console.error("Backfill error:", err));
         }
       } else if (status === "error") {
-        setSyncStatus(error ? `Sync failed: ${formatSyncError(error)}` : "Sync failed");
+        const detail = error ? `Sync failed: ${formatSyncError(error)}` : "Sync failed";
+        setAccountSyncStatus(accountId, {
+          status: "error",
+          text: "Error",
+          detail,
+        });
         // Still dispatch sync-done so the UI refreshes with any partially stored data
         window.dispatchEvent(new Event("velo-sync-done"));
         // Auto-clear the error after 8 seconds
-        setTimeout(() => setSyncStatus(null), 8_000);
+        scheduleClearFor(accountId, 8_000);
       }
     });
-    return unsub;
+
+    return () => {
+      unsub();
+      for (const timer of clearTimersByAccount.values()) {
+        clearTimeout(timer);
+      }
+      clearTimersByAccount.clear();
+    };
   }, []);
 
   // Sync theme class to <html> element
@@ -507,7 +676,9 @@ export default function App() {
       isActive: a.is_active === 1,
       provider: a.provider,
     }));
-    useAccountStore.getState().setAccounts(mapped);
+    const savedTabOrder = await getSetting("account_tab_order");
+    const { sortAccountsByOrder } = await import("./stores/accountStore");
+    useAccountStore.getState().setAccounts(sortAccountsByOrder(mapped, savedTabOrder));
 
     // Re-initialize clients for the new account
     await initializeClients();
@@ -557,14 +728,16 @@ export default function App() {
         <div className="blob" />
         <div className="blob" />
       </div>
-      <TitleBar syncStatus={syncStatus} onDismissSyncStatus={() => setSyncStatus(null)} />
+      <TitleBar
+        onAddAccount={() => setShowAddAccount(true)}
+        onDismissAccountSync={(accountId) =>
+          useAccountStore.getState().setAccountSyncStatus(accountId, null)
+        }
+      />
       <div className="flex flex-1 min-w-0 overflow-hidden">
         <DndProvider>
           <ErrorBoundary name="Sidebar">
-            <Sidebar
-              collapsed={sidebarCollapsed}
-              onAddAccount={() => setShowAddAccount(true)}
-            />
+            <Sidebar collapsed={sidebarCollapsed} />
           </ErrorBoundary>
           <Outlet />
         </DndProvider>
@@ -604,6 +777,15 @@ export default function App() {
         threadIds={moveToFolderState.threadIds}
         onClose={() => setMoveToFolderState({ open: false, threadIds: [] })}
       />
+      {isAppLocked && appLockConfig && (
+        <AppLockScreen
+          windowsHelloEnabled={appLockConfig.windowsHelloEnabled}
+          onUnlock={() => {
+            hiddenAtRef.current = null;
+            setIsAppLocked(false);
+          }}
+        />
+      )}
     </div>
   );
 }
