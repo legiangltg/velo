@@ -224,6 +224,56 @@ describe("providerManager", () => {
       await getActiveProvider();
       expect(createOllamaProvider).toHaveBeenCalledTimes(1);
     });
+
+    it("passes custom baseUrl to openai and invalidates cache when baseUrl changes", async () => {
+      mockGetSetting.mockImplementation(async (key: string) => {
+        if (key === "ai_provider") return "openai";
+        if (key === "openai_api_key") return "sk-or-test";
+        if (key === "openai_model") return "deepseek/deepseek-chat";
+        if (key === "openai_base_url") return "https://openrouter.ai/api/v1";
+        return null;
+      });
+
+      await getActiveProvider();
+      expect(createOpenAIProvider).toHaveBeenCalledWith(
+        "sk-or-test",
+        "deepseek/deepseek-chat",
+        "https://openrouter.ai/api/v1",
+      );
+
+      mockGetSetting.mockImplementation(async (key: string) => {
+        if (key === "ai_provider") return "openai";
+        if (key === "openai_api_key") return "sk-or-test";
+        if (key === "openai_model") return "deepseek/deepseek-chat";
+        if (key === "openai_base_url") return "https://api.deepseek.com/v1";
+        return null;
+      });
+
+      await getActiveProvider();
+      expect(createOpenAIProvider).toHaveBeenCalledTimes(2);
+      expect(createOpenAIProvider).toHaveBeenLastCalledWith(
+        "sk-or-test",
+        "deepseek/deepseek-chat",
+        "https://api.deepseek.com/v1",
+      );
+    });
+
+    it("passes optional apiKey to ollama provider when configured", async () => {
+      mockGetSetting.mockImplementation(async (key: string) => {
+        if (key === "ai_provider") return "ollama";
+        if (key === "ollama_server_url") return "http://127.0.0.1:8000";
+        if (key === "ollama_model") return "qwen2.5:14b";
+        if (key === "ollama_api_key") return "local-secret";
+        return null;
+      });
+
+      await getActiveProvider();
+      expect(createOllamaProvider).toHaveBeenCalledWith(
+        "http://127.0.0.1:8000",
+        "qwen2.5:14b",
+        "local-secret",
+      );
+    });
   });
 
   describe("isAiAvailable", () => {

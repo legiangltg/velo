@@ -258,8 +258,26 @@ export class GmailClient {
    * Used when deleting from Trash.
    */
   async deleteThread(threadId: string): Promise<void> {
+    await this.deleteResource(`/threads/${threadId}`);
+  }
+
+  /**
+   * Move a single message to Trash (leaves other messages in the thread intact).
+   */
+  async trashMessage(messageId: string): Promise<GmailMessage> {
+    return this.request(`/messages/${messageId}/trash`, { method: "POST" });
+  }
+
+  /**
+   * Permanently delete a single message (cannot be undone).
+   */
+  async deleteMessage(messageId: string): Promise<void> {
+    await this.deleteResource(`/messages/${messageId}`);
+  }
+
+  private async deleteResource(path: string): Promise<void> {
     const token = await this.getValidToken();
-    const url = `${GMAIL_API_BASE}/users/me/threads/${threadId}`;
+    const url = `${GMAIL_API_BASE}/users/me${path}`;
     const response = await fetch(url, {
       method: "DELETE",
       headers: { Authorization: `Bearer ${token}` },

@@ -1,19 +1,32 @@
 import OpenAI from "openai";
 import type { AiProviderClient, AiCompletionRequest } from "../types";
-import { createProviderFactory } from "../providerFactory";
 
-const factory = createProviderFactory(
-  (apiKey) =>
-    new OpenAI({
+const DEFAULT_COPILOT_BASE_URL = "https://models.github.ai/inference";
+
+let instance: OpenAI | null = null;
+let cachedKey: string | null = null;
+
+function getClient(apiKey: string, baseUrl?: string): OpenAI {
+  const normalizedBase = baseUrl?.trim().replace(/\/+$/, "") || DEFAULT_COPILOT_BASE_URL;
+  const cacheKey = `${apiKey}\0${normalizedBase}`;
+  if (!instance || cachedKey !== cacheKey) {
+    instance = new OpenAI({
       apiKey,
-      baseURL: "https://models.github.ai/inference",
+      baseURL: normalizedBase,
       defaultHeaders: { "X-GitHub-Api-Version": "2022-11-28" },
       dangerouslyAllowBrowser: true,
-    }),
-);
+    });
+    cachedKey = cacheKey;
+  }
+  return instance;
+}
 
-export function createCopilotProvider(apiKey: string, model: string): AiProviderClient {
-  const client = factory.getClient(apiKey);
+export function createCopilotProvider(
+  apiKey: string,
+  model: string,
+  baseUrl?: string,
+): AiProviderClient {
+  const client = getClient(apiKey, baseUrl);
 
   return {
     async complete(req: AiCompletionRequest): Promise<string> {
@@ -45,5 +58,6 @@ export function createCopilotProvider(apiKey: string, model: string): AiProvider
 }
 
 export function clearCopilotProvider(): void {
-  factory.clear();
+  instance = null;
+  cachedKey = null;
 }

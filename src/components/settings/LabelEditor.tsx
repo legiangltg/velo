@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from "react";
-import { Trash2, Pencil, ChevronUp, ChevronDown, X } from "lucide-react";
+import { Trash2, Pencil, ChevronUp, ChevronDown, X, GripVertical } from "lucide-react";
 import { useAccountStore } from "@/stores/accountStore";
 import { useLabelStore, isSystemLabel, type Label } from "@/stores/labelStore";
 import { LabelForm } from "@/components/labels/LabelForm";
@@ -13,6 +13,8 @@ export function LabelEditor() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [showForm, setShowForm] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [draggedLabelId, setDraggedLabelId] = useState<string | null>(null);
+  const [dragOverLabelId, setDragOverLabelId] = useState<string | null>(null);
 
   useEffect(() => {
     if (activeAccountId) {
@@ -64,6 +66,57 @@ export function LabelEditor() {
     await reorderLabels(activeAccountId, newOrder);
   }, [activeAccountId, labels, reorderLabels]);
 
+  const handleDragStart = useCallback(
+    (e: React.DragEvent, labelId: string) => {
+      setDraggedLabelId(labelId);
+      setDragOverLabelId(null);
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", labelId);
+      }
+    },
+    [],
+  );
+
+  const handleDragOver = useCallback(
+    (e: React.DragEvent, targetLabelId: string) => {
+      e.preventDefault();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = "move";
+      }
+      if (draggedLabelId && draggedLabelId !== targetLabelId) {
+        setDragOverLabelId(targetLabelId);
+      }
+    },
+    [draggedLabelId],
+  );
+
+  const handleDrop = useCallback(
+    async (e: React.DragEvent, targetLabelId: string) => {
+      e.preventDefault();
+      const sourceId = draggedLabelId ?? e.dataTransfer?.getData("text/plain") ?? "";
+      setDraggedLabelId(null);
+      setDragOverLabelId(null);
+      if (!activeAccountId || !sourceId || sourceId === targetLabelId) return;
+
+      const currentOrder = labels.map((l) => l.id);
+      const fromIdx = currentOrder.indexOf(sourceId);
+      const toIdx = currentOrder.indexOf(targetLabelId);
+      if (fromIdx === -1 || toIdx === -1) return;
+
+      const nextOrder = [...currentOrder];
+      const [moved] = nextOrder.splice(fromIdx, 1);
+      nextOrder.splice(toIdx, 0, moved!);
+      await reorderLabels(activeAccountId, nextOrder);
+    },
+    [activeAccountId, draggedLabelId, labels, reorderLabels],
+  );
+
+  const handleDragEnd = useCallback(() => {
+    setDraggedLabelId(null);
+    setDragOverLabelId(null);
+  }, []);
+
   const editingLabel = editingId ? labels.find((l) => l.id === editingId) ?? null : null;
 
   return (
@@ -83,10 +136,32 @@ export function LabelEditor() {
 
       {labels.map((label, index) => {
         const canModify = !isSystemLabel(label.id, label.type);
+        const isDragging = draggedLabelId === label.id;
+        const isDragOver = dragOverLabelId === label.id;
         return (
           <div key={label.id}>
-            <div className="flex items-center justify-between py-2 px-3 bg-bg-secondary rounded-md">
+            <div
+              draggable={labels.length > 1}
+              onDragStart={(e) => handleDragStart(e, label.id)}
+              onDragOver={(e) => handleDragOver(e, label.id)}
+              onDrop={(e) => handleDrop(e, label.id)}
+              onDragEnd={handleDragEnd}
+              className={`flex items-center justify-between py-2 px-3 bg-bg-secondary rounded-md transition-all ${
+                labels.length > 1 ? "cursor-grab active:cursor-grabbing" : ""
+              } ${isDragging ? "opacity-50" : ""} ${
+                isDragOver ? "ring-2 ring-accent bg-accent/5" : ""
+              }`}
+            >
               <div className="flex items-center gap-2 flex-1 min-w-0">
+                {labels.length > 1 && (
+                  <span
+                    className="text-text-tertiary shrink-0"
+                    title={t("settings.rules.dragToReorder")}
+                    aria-label={t("settings.rules.dragToReorder")}
+                  >
+                    <GripVertical size={13} />
+                  </span>
+                )}
                 {label.colorBg ? (
                   <span
                     className="w-3 h-3 rounded-full shrink-0"

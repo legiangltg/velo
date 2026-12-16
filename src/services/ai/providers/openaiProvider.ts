@@ -1,13 +1,29 @@
 import OpenAI from "openai";
 import type { AiProviderClient, AiCompletionRequest } from "../types";
-import { createProviderFactory } from "../providerFactory";
 
-const factory = createProviderFactory(
-  (apiKey) => new OpenAI({ apiKey, dangerouslyAllowBrowser: true }),
-);
+let instance: OpenAI | null = null;
+let cachedKey: string | null = null;
 
-export function createOpenAIProvider(apiKey: string, model: string): AiProviderClient {
-  const client = factory.getClient(apiKey);
+function getClient(apiKey: string, baseUrl?: string): OpenAI {
+  const normalizedBase = baseUrl?.trim().replace(/\/+$/, "") || undefined;
+  const cacheKey = `${apiKey}\0${normalizedBase ?? ""}`;
+  if (!instance || cachedKey !== cacheKey) {
+    instance = new OpenAI({
+      apiKey,
+      ...(normalizedBase ? { baseURL: normalizedBase } : {}),
+      dangerouslyAllowBrowser: true,
+    });
+    cachedKey = cacheKey;
+  }
+  return instance;
+}
+
+export function createOpenAIProvider(
+  apiKey: string,
+  model: string,
+  baseUrl?: string,
+): AiProviderClient {
+  const client = getClient(apiKey, baseUrl);
 
   return {
     async complete(req: AiCompletionRequest): Promise<string> {
@@ -39,5 +55,6 @@ export function createOpenAIProvider(apiKey: string, model: string): AiProviderC
 }
 
 export function clearOpenAIProvider(): void {
-  factory.clear();
+  instance = null;
+  cachedKey = null;
 }

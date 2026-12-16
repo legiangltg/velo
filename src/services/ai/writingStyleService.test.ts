@@ -158,12 +158,12 @@ describe("writingStyleService", () => {
     it("generates and caches new draft", async () => {
       const result = await generateAutoDraft("t1", "acc1", msgs, "reply");
       expect(result).toBe("Mocked AI response");
-      expect(setAiCache).toHaveBeenCalledWith("acc1", "t1", "auto_draft_reply", "Mocked AI response");
+      expect(setAiCache).toHaveBeenCalledWith("acc1", "t1", "auto_draft_reply_en", "Mocked AI response");
     });
 
     it("uses correct cache type for replyAll", async () => {
       await generateAutoDraft("t1", "acc1", msgs, "replyAll");
-      expect(getAiCache).toHaveBeenCalledWith("acc1", "t1", "auto_draft_replyAll");
+      expect(getAiCache).toHaveBeenCalledWith("acc1", "t1", "auto_draft_replyAll_en");
     });
   });
 
@@ -171,18 +171,29 @@ describe("writingStyleService", () => {
     it("clears cache before generating", async () => {
       const msgs = [makeSentMessage()];
       await regenerateAutoDraft("t1", "acc1", msgs, "reply");
-      expect(deleteAiCache).toHaveBeenCalledWith("acc1", "t1", "auto_draft_reply");
+      expect(deleteAiCache).toHaveBeenCalledWith("acc1", "t1", "auto_draft_reply_en");
     });
   });
 
   describe("isAutoDraftEnabled", () => {
+    it("returns false when ai_enabled is disabled", async () => {
+      vi.mocked(getSetting).mockImplementation(async (key: string) =>
+        key === "ai_enabled" ? "false" : "true",
+      );
+      const result = await isAutoDraftEnabled();
+      expect(result).toBe(false);
+    });
+
     it("returns false when setting is disabled", async () => {
-      vi.mocked(getSetting).mockResolvedValue("false");
+      vi.mocked(getSetting).mockImplementation(async (key: string) =>
+        key === "ai_auto_draft_enabled" ? "false" : "true",
+      );
       const result = await isAutoDraftEnabled();
       expect(result).toBe(false);
     });
 
     it("returns true when AI is configured and enabled", async () => {
+      vi.mocked(getSetting).mockResolvedValue("true");
       const result = await isAutoDraftEnabled();
       expect(result).toBe(true);
     });

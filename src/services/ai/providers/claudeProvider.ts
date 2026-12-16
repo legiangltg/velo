@@ -1,13 +1,29 @@
 import Anthropic from "@anthropic-ai/sdk";
 import type { AiProviderClient, AiCompletionRequest } from "../types";
-import { createProviderFactory } from "../providerFactory";
 
-const factory = createProviderFactory(
-  (apiKey) => new Anthropic({ apiKey, dangerouslyAllowBrowser: true }),
-);
+let instance: Anthropic | null = null;
+let cachedKey: string | null = null;
 
-export function createClaudeProvider(apiKey: string, model: string): AiProviderClient {
-  const client = factory.getClient(apiKey);
+function getClient(apiKey: string, baseUrl?: string): Anthropic {
+  const normalizedBase = baseUrl?.trim().replace(/\/+$/, "") || undefined;
+  const cacheKey = `${apiKey}\0${normalizedBase ?? ""}`;
+  if (!instance || cachedKey !== cacheKey) {
+    instance = new Anthropic({
+      apiKey,
+      ...(normalizedBase ? { baseURL: normalizedBase } : {}),
+      dangerouslyAllowBrowser: true,
+    });
+    cachedKey = cacheKey;
+  }
+  return instance;
+}
+
+export function createClaudeProvider(
+  apiKey: string,
+  model: string,
+  baseUrl?: string,
+): AiProviderClient {
+  const client = getClient(apiKey, baseUrl);
 
   return {
     async complete(req: AiCompletionRequest): Promise<string> {
@@ -38,5 +54,6 @@ export function createClaudeProvider(apiKey: string, model: string): AiProviderC
 }
 
 export function clearClaudeProvider(): void {
-  factory.clear();
+  instance = null;
+  cachedKey = null;
 }

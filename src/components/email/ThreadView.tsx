@@ -7,7 +7,7 @@ import { useUIStore } from "@/stores/uiStore";
 import { useThreadStore, type Thread } from "@/stores/threadStore";
 import { useComposerStore } from "@/stores/composerStore";
 import { useContextMenuStore } from "@/stores/contextMenuStore";
-import { markThreadRead } from "@/services/emailActions";
+import { markThreadRead, ungroupMessageFromThread, deleteSingleMessage } from "@/services/emailActions";
 import { getSetting } from "@/services/db/settings";
 import { getAllowlistedSenders } from "@/services/db/imageAllowlist";
 import { VolumeX } from "lucide-react";
@@ -80,6 +80,13 @@ export function ThreadView({ thread }: ThreadViewProps) {
   useEffect(() => {
     getSetting("block_remote_images").then((val) => setBlockImages(val !== "false"));
   }, []);
+
+  const reloadMessages = useCallback(() => {
+    if (!activeAccountId) return;
+    getMessagesForThread(activeAccountId, thread.id)
+      .then(setMessages)
+      .catch(console.error);
+  }, [activeAccountId, thread.id]);
 
   // Load messages
   useEffect(() => {
@@ -381,6 +388,23 @@ export function ThreadView({ thread }: ThreadViewProps) {
     }
   }, [messages, thread.subject]);
 
+  const handleUngroupMessage = useCallback(async (messageId: string) => {
+    if (!activeAccountId) return;
+    const res = await ungroupMessageFromThread(activeAccountId, thread.id, messageId);
+    if (res.success) {
+      setMessages((prev) => prev.filter((m) => m.id !== messageId));
+    }
+  }, [activeAccountId, thread.id]);
+
+  const handleDeleteSingleMessage = useCallback(async (messageId: string) => {
+    if (!activeAccountId) return;
+    const isTrash = thread.labelIds.includes("TRASH");
+    const res = await deleteSingleMessage(activeAccountId, thread.id, messageId, isTrash);
+    if (res.success) {
+      setMessages((prev) => prev.filter((m) => m.id !== messageId));
+    }
+  }, [activeAccountId, thread.id, thread.labelIds]);
+
   if (loading) {
     return (
       <div className="flex flex-col h-full">
@@ -417,6 +441,7 @@ export function ThreadView({ thread }: ThreadViewProps) {
           onPopOut={() => handlePopOut(thread)}
           onToggleContactSidebar={toggleContactSidebar}
           onToggleTaskSidebar={() => useUIStore.getState().toggleTaskSidebar()}
+          onSplit={reloadMessages}
         />
 
         {/* Thread subject */}
@@ -459,7 +484,11 @@ export function ThreadView({ thread }: ThreadViewProps) {
                 blockImages={blockImages}
                 senderAllowlisted={msg.from_address ? allowlistedSenders.has(msg.from_address) : false}
                 isSpam={thread.labelIds.includes("SPAM")}
+                isTrashView={thread.labelIds.includes("TRASH")}
+                totalMessages={messages.length}
                 onContextMenu={(e) => handleMessageContextMenu(e, msg)}
+                onUngroup={handleUngroupMessage}
+                onDeleteMessage={handleDeleteSingleMessage}
               />
             ))}
           </ErrorBoundary>

@@ -50,6 +50,7 @@ export function AddAccount({ onClose, onSuccess }: AddAccountProps) {
   }>({});
 
   const addAccount = useAccountStore((s) => s.addAccount);
+  const setActiveAccount = useAccountStore((s) => s.setActiveAccount);
 
   const handleAddGmailAccount = async () => {
     setStatus("checking");
@@ -82,6 +83,7 @@ export function AddAccount({ onClose, onSuccess }: AddAccountProps) {
         avatarUrl: userInfo.picture,
         isActive: true,
       });
+      setActiveAccount(accountId);
 
       onSuccess();
     } catch (err) {
@@ -191,6 +193,7 @@ export function AddAccount({ onClose, onSuccess }: AddAccountProps) {
         isActive: true,
         provider: "imap",
       });
+      setActiveAccount(accountId);
 
       onSuccess();
     } catch (err) {

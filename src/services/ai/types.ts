@@ -50,9 +50,26 @@ export const PROVIDER_MODELS: Record<Exclude<AiProvider, "ollama">, ModelOption[
   ],
 };
 
-export const MODEL_SETTINGS: Record<Exclude<AiProvider, "ollama">, string> = {
+export const MODEL_SETTINGS: Record<AiProvider, string> = {
   claude: "claude_model",
   openai: "openai_model",
   gemini: "gemini_model",
+  ollama: "ollama_model",
   copilot: "copilot_model",
+};
+
+export const BASE_URL_SETTINGS: Record<AiProvider, string> = {
+  claude: "claude_base_url",
+  openai: "openai_base_url",
+  gemini: "gemini_base_url",
+  ollama: "ollama_server_url",
+  copilot: "copilot_base_url",
+};
+
+export const DEFAULT_BASE_URLS: Record<AiProvider, string> = {
+  claude: "https://api.anthropic.com",
+  openai: "https://api.openai.com/v1",
+  gemini: "https://generativelanguage.googleapis.com",
+  ollama: "http://localhost:11434",
+  copilot: "https://models.github.ai/inference",
 };

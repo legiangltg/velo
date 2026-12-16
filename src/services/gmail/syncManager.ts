@@ -30,8 +30,32 @@ function mapImapPhase(phase: string): "labels" | "threads" | "messages" | "done"
 }
 
 let syncTimer: ReturnType<typeof setInterval> | null = null;
-let syncPromise: Promise<void> | null = null;
-let pendingAccountIds: string[] | null = null;
+const accountSyncChains = new Map<string, Promise<void>>();
+const activeSyncAccounts = new Set<string>();
+
+function enqueueAccountTask(
+  accountId: string,
+  fn: () => Promise<void>,
+): Promise<void> {
+  const prev = accountSyncChains.get(accountId) ?? Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      activeSyncAccounts.add(accountId);
+      try {
+        await fn();
+      } finally {
+        activeSyncAccounts.delete(accountId);
+      }
+    });
+
+  accountSyncChains.set(accountId, next);
+  return next.finally(() => {
+    if (accountSyncChains.get(accountId) === next) {
+      accountSyncChains.delete(accountId);
+    }
+  });
+}
 
 export type SyncStatusCallback = (
   accountId: string,
@@ -49,6 +73,15 @@ export function onSyncStatus(cb: SyncStatusCallback): () => void {
   };
 }
 
+async function getAccountSyncDays(accountId: string): Promise<number> {
+  const perAccount = await getSetting(`sync_period_days_${accountId}`);
+  if (perAccount !== null && perAccount !== undefined) {
+    return parseSyncPeriodDays(perAccount);
+  }
+  const globalPeriod = await getSetting("sync_period_days");
+  return parseSyncPeriodDays(globalPeriod);
+}
+
 /**
  * Run a sync for a single Gmail API account (initial or delta).
  */
@@ -60,8 +93,7 @@ async function syncGmailAccount(accountId: string): Promise<void> {
     throw new Error("Account not found");
   }
 
-  const syncPeriodStr = await getSetting("sync_period_days");
-  const syncDays = parseSyncPeriodDays(syncPeriodStr);
+  const syncDays = await getAccountSyncDays(accountId);
 
   if (account.history_id) {
     // Delta sync
@@ -101,8 +133,9 @@ async function syncImapAccount(accountId: string): Promise<void> {
     await ensureFreshToken(account);
   }
 
-  const syncPeriodStr = await getSetting("sync_period_days");
-  const syncDays = parseSyncPeriodDays(syncPeriodStr);
+  const syncDays = await getAccountSyncDays(accountId);
+
+  const hadHistoryId = Boolean(account.history_id);
 
   if (account.history_id) {
     // Delta sync — IMAP uses folder-level UID tracking
@@ -135,6 +168,20 @@ async function syncImapAccount(accountId: string): Promise<void> {
         total: progress.total,
       });
     });
+  }
+
+  // Activate IDLE now that initial sync completed
+  if (!hadHistoryId) {
+    import("../imap/imapIdleManager")
+      .then(({ startImapIdleForAccount }) =>
+        startImapIdleForAccount(accountId, (idleAcctId) => {
+          if (activeSyncAccounts.has(idleAcctId)) return;
+          void syncAccount(idleAcctId).catch((err) => {
+            console.warn(`[syncManager] IDLE-triggered sync failed for ${idleAcctId}:`, err);
+          });
+        }),
+      )
+      .catch(() => {});
   }
 }
 
@@ -258,39 +305,17 @@ async function syncAccountInternal(accountId: string): Promise<void> {
 }
 
 async function runSync(accountIds: string[]): Promise<void> {
-  if (syncPromise) {
-    // Queue these accounts, merging with any already-pending IDs
-    const existing = new Set(pendingAccountIds ?? []);
-    for (const id of accountIds) existing.add(id);
-    pendingAccountIds = [...existing];
-    return syncPromise;
+  for (const id of accountIds) {
+    await enqueueAccountTask(id, () => syncAccountInternal(id));
   }
-
-  syncPromise = (async () => {
-    try {
-      for (const id of accountIds) {
-        await syncAccountInternal(id);
-      }
-    } finally {
-      syncPromise = null;
-    }
-
-    // Drain the queue — if something was queued while we were syncing, run it now
-    if (pendingAccountIds) {
-      const queued = pendingAccountIds;
-      pendingAccountIds = null;
-      await runSync(queued);
-    }
-  })();
-
-  return syncPromise;
 }
 
 /**
- * Run sync for a single account, queuing if already running.
+ * Run sync for a single account, serialized per account so other accounts
+ * syncing large mailboxes never block this account.
  */
-export async function syncAccount(accountId: string): Promise<void> {
-  return runSync([accountId]);
+export async function syncAccount(accountId: string, _prioritize = false): Promise<void> {
+  return enqueueAccountTask(accountId, () => syncAccountInternal(accountId));
 }
 
 /**
@@ -307,15 +332,19 @@ export function startBackgroundSync(accountIds: string[], skipImmediateSync = fa
     runSync(accountIds);
   }
 
-  // Periodic sync
+  // Periodic sync (skip accounts currently mid-sync so long initial syncs don't stack)
   syncTimer = setInterval(() => {
-    runSync(accountIds);
+    const idleIds = accountIds.filter((id) => !activeSyncAccounts.has(id));
+    if (idleIds.length > 0) {
+      runSync(idleIds);
+    }
   }, SYNC_INTERVAL_MS);
 
   // Instant push for IMAP INBOX via RFC 2177 IDLE
   import("../imap/imapIdleManager")
     .then(({ startImapIdleListeners }) =>
       startImapIdleListeners(accountIds, (accountId) => {
+        if (activeSyncAccounts.has(accountId)) return;
         void syncAccount(accountId).catch((err) => {
           console.warn(`[syncManager] IDLE-triggered sync failed for ${accountId}:`, err);
         });
@@ -343,47 +372,40 @@ export function stopBackgroundSync(): void {
 import { resolveSyncPeriodRange, type SyncPeriodRange } from "../sync/syncPeriod";
 export { resolveSyncPeriodRange, type SyncPeriodRange };
 
+async function runDirectAccountTask(
+  accountId: string,
+  label: string,
+  task: (account: NonNullable<Awaited<ReturnType<typeof getAccount>>>) => Promise<void>,
+): Promise<void> {
+  try {
+    const account = await getAccount(accountId);
+    if (!account) {
+      throw new Error("Account not found");
+    }
+
+    statusCallback?.(accountId, "syncing");
+
+    if (account.provider === "caldav") {
+      await syncCalendarForAccount(accountId);
+      statusCallback?.(accountId, "done");
+      return;
+    }
+
+    await task(account);
+    statusCallback?.(accountId, "done");
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err ?? "Unknown error");
+    console.error(`[syncManager] ${label} failed for ${accountId}:`, message);
+    statusCallback?.(accountId, "error", undefined, message);
+  }
+}
+
 async function runSerializedAccountTask(
   accountId: string,
   label: string,
   task: (account: NonNullable<Awaited<ReturnType<typeof getAccount>>>) => Promise<void>,
 ): Promise<void> {
-  while (syncPromise) {
-    await syncPromise.catch(() => { });
-  }
-
-  const run = (async () => {
-    try {
-      const account = await getAccount(accountId);
-      if (!account) {
-        throw new Error("Account not found");
-      }
-
-      statusCallback?.(accountId, "syncing");
-
-      if (account.provider === "caldav") {
-        await syncCalendarForAccount(accountId);
-        statusCallback?.(accountId, "done");
-        return;
-      }
-
-      await task(account);
-      statusCallback?.(accountId, "done");
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err ?? "Unknown error");
-      console.error(`[syncManager] ${label} failed for ${accountId}:`, message);
-      statusCallback?.(accountId, "error", undefined, message);
-    }
-  })();
-
-  syncPromise = run;
-  try {
-    await run;
-  } finally {
-    if (syncPromise === run) {
-      syncPromise = null;
-    }
-  }
+  return enqueueAccountTask(accountId, () => runDirectAccountTask(accountId, label, task));
 }
 
 /**
@@ -429,7 +451,7 @@ export async function syncMissingForFolder(
   accountId: string,
   folderKey: string,
 ): Promise<void> {
-  return runSerializedAccountTask(accountId, `Sync missing (${folderKey})`, async (account) => {
+  return runDirectAccountTask(accountId, `Sync missing (${folderKey})`, async (account) => {
     if (account.provider === "imap") {
       if (account.auth_method === "oauth2") {
         await ensureFreshToken(account);

@@ -100,6 +100,9 @@ pub fn run() {
         .manage(commands::ImapIdleState(std::sync::Arc::new(
             imap::client::ImapIdleManager::new(),
         )))
+        .manage(commands::ImapSessionPoolState(std::sync::Arc::new(
+            imap::client::ImapSessionPool::new(),
+        )))
         .invoke_handler(tauri::generate_handler![
             oauth::start_oauth_server,
             oauth::start_oauth_webview,
@@ -132,6 +135,7 @@ pub fn run() {
             commands::imap_sync_folder,
             commands::imap_raw_fetch_diagnostic,
             commands::imap_delta_check,
+            commands::imap_close_session,
             commands::imap_create_folder,
             commands::imap_rename_folder,
             commands::imap_delete_folder,

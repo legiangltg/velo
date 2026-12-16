@@ -2,15 +2,16 @@ import {
   getPendingScheduledEmails,
   updateScheduledEmailStatus,
 } from "../db/scheduledEmails";
-import { getGmailClient } from "../gmail/tokenManager";
+import { getEmailProvider } from "../email/providerFactory";
 import { buildRawEmail, type EmailAttachment } from "@/utils/emailBuilder";
 import { getAccount } from "../db/accounts";
 import { createBackgroundChecker } from "../backgroundCheckers";
 
 /**
- * Check for scheduled emails that are ready to be sent.
+ * Check for scheduled emails that are ready to be sent across any configured provider
+ * (Gmail API or IMAP/SMTP including Microsoft 365).
  */
-async function checkScheduledEmails(): Promise<void> {
+export async function checkScheduledEmails(): Promise<void> {
   const pending = await getPendingScheduledEmails();
 
   for (const email of pending) {
@@ -24,7 +25,7 @@ async function checkScheduledEmails(): Promise<void> {
       // Mark as "sending" BEFORE attempting send to prevent duplicate sends
       await updateScheduledEmailStatus(email.id, "sending");
 
-      const client = await getGmailClient(email.account_id);
+      const provider = await getEmailProvider(email.account_id);
 
       // Parse attachments from JSON if present
       let attachments: EmailAttachment[] | undefined;
@@ -38,12 +39,12 @@ async function checkScheduledEmails(): Promise<void> {
 
       const raw = buildRawEmail({
         from: account.email,
-        to: email.to_addresses.split(",").map((a) => a.trim()),
+        to: email.to_addresses.split(",").map((a) => a.trim()).filter(Boolean),
         cc: email.cc_addresses
-          ? email.cc_addresses.split(",").map((a) => a.trim())
+          ? email.cc_addresses.split(",").map((a) => a.trim()).filter(Boolean)
           : undefined,
         bcc: email.bcc_addresses
-          ? email.bcc_addresses.split(",").map((a) => a.trim())
+          ? email.bcc_addresses.split(",").map((a) => a.trim()).filter(Boolean)
           : undefined,
         subject: email.subject ?? "",
         htmlBody: email.body_html,
@@ -51,13 +52,16 @@ async function checkScheduledEmails(): Promise<void> {
         attachments,
       });
 
-      await client.sendMessage(raw, email.thread_id ?? undefined);
+      await provider.sendMessage(raw, email.thread_id ?? undefined);
       await updateScheduledEmailStatus(email.id, "sent");
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("velo-sync-done"));
+      }
     } catch (err) {
       console.error(`Failed to send scheduled email ${email.id}:`, err);
       // Distinguish transient vs permanent errors
       const message = err instanceof Error ? err.message : String(err);
-      const isTransient = message.includes("5") && /\b5\d{2}\b/.test(message)
+      const isTransient = (message.includes("5") && /\b5\d{2}\b/.test(message))
         || message.toLowerCase().includes("network")
         || message.toLowerCase().includes("timeout")
         || message.toLowerCase().includes("econnrefused");

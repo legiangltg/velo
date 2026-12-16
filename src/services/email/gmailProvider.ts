@@ -163,6 +163,14 @@ export class GmailApiProvider implements EmailProvider {
     await this.client.deleteThread(threadId);
   }
 
+  async trashMessage(messageId: string): Promise<void> {
+    await this.client.trashMessage(messageId);
+  }
+
+  async permanentDeleteMessage(messageId: string): Promise<void> {
+    await this.client.deleteMessage(messageId);
+  }
+
   async markRead(
     threadId: string,
     _messageIds: string[],

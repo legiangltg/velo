@@ -4,7 +4,22 @@ import { useUIStore } from "@/stores/uiStore";
 import { navigateToLabel, navigateToSettings } from "@/router/navigate";
 import { useAccountStore } from "@/stores/accountStore";
 import { getSetting, setSetting, getSecureSetting, setSecureSetting } from "@/services/db/settings";
-import { PROVIDER_MODELS } from "@/services/ai/types";
+import {
+  BASE_URL_SETTINGS,
+  DEFAULT_BASE_URLS,
+  DEFAULT_MODELS,
+  MODEL_SETTINGS,
+  PROVIDER_MODELS,
+  type AiProvider,
+} from "@/services/ai/types";
+
+const AI_API_KEY_SETTINGS: Record<AiProvider, string> = {
+  claude: "claude_api_key",
+  openai: "openai_api_key",
+  gemini: "gemini_api_key",
+  ollama: "ollama_api_key",
+  copilot: "copilot_api_key",
+};
 import {
   deleteAccount,
   getAccount,
@@ -184,17 +199,28 @@ export function SettingsPage() {
   const [phishingDetectionEnabled, setPhishingDetectionEnabled] = useState(true);
   const [phishingSensitivity, setPhishingSensitivity] = useState<"low" | "default" | "high">("default");
   const [autostartEnabled, setAutostartEnabled] = useState(false);
-  const [aiProvider, setAiProvider] = useState<"claude" | "openai" | "gemini" | "ollama" | "copilot">("claude");
-  const [claudeApiKey, setClaudeApiKey] = useState("");
-  const [openaiApiKey, setOpenaiApiKey] = useState("");
-  const [geminiApiKey, setGeminiApiKey] = useState("");
-  const [copilotApiKey, setCopilotApiKey] = useState("");
-  const [ollamaServerUrl, setOllamaServerUrl] = useState("http://localhost:11434");
-  const [ollamaModel, setOllamaModel] = useState("llama3.2");
-  const [claudeModel, setClaudeModel] = useState("claude-haiku-4-5-20251001");
-  const [openaiModel, setOpenaiModel] = useState("gpt-4o-mini");
-  const [geminiModel, setGeminiModel] = useState("gemini-2.5-flash-preview-05-20");
-  const [copilotModel, setCopilotModel] = useState("openai/gpt-4o-mini");
+  const [aiProvider, setAiProvider] = useState<AiProvider>("claude");
+  const [aiApiKeys, setAiApiKeys] = useState<Record<AiProvider, string>>({
+    claude: "",
+    openai: "",
+    gemini: "",
+    ollama: "",
+    copilot: "",
+  });
+  const [aiBaseUrls, setAiBaseUrls] = useState<Record<AiProvider, string>>({
+    claude: "",
+    openai: "",
+    gemini: "",
+    ollama: "http://localhost:11434",
+    copilot: "",
+  });
+  const [aiModels, setAiModels] = useState<Record<AiProvider, string>>({
+    claude: DEFAULT_MODELS.claude,
+    openai: DEFAULT_MODELS.openai,
+    gemini: DEFAULT_MODELS.gemini,
+    ollama: DEFAULT_MODELS.ollama,
+    copilot: DEFAULT_MODELS.copilot,
+  });
   const [aiEnabled, setAiEnabled] = useState(true);
   const [aiAutoCategorize, setAiAutoCategorize] = useState(true);
   const [aiAutoSummarize, setAiAutoSummarize] = useState(true);
@@ -239,8 +265,6 @@ export function SettingsPage() {
       setPhishingDetectionEnabled(phishingEnabled !== "false");
       const phishingSens = await getSetting("phishing_sensitivity");
       if (phishingSens === "low" || phishingSens === "high") setPhishingSensitivity(phishingSens);
-      const syncDays = await getSetting("sync_period_days");
-      setSyncPeriodDays(syncDays ?? "365");
 
       // Load autostart state
       try {
@@ -253,26 +277,33 @@ export function SettingsPage() {
       // Load AI settings
       const provider = await getSetting("ai_provider");
       if (provider === "openai" || provider === "gemini" || provider === "ollama" || provider === "copilot") setAiProvider(provider);
-      const ollamaUrl = await getSetting("ollama_server_url");
-      if (ollamaUrl) setOllamaServerUrl(ollamaUrl);
-      const ollamaModelVal = await getSetting("ollama_model");
-      if (ollamaModelVal) setOllamaModel(ollamaModelVal);
-      const claudeModelVal = await getSetting("claude_model");
-      if (claudeModelVal) setClaudeModel(claudeModelVal);
-      const openaiModelVal = await getSetting("openai_model");
-      if (openaiModelVal) setOpenaiModel(openaiModelVal);
-      const geminiModelVal = await getSetting("gemini_model");
-      if (geminiModelVal) setGeminiModel(geminiModelVal);
-      const aiKey = await getSecureSetting("claude_api_key");
-      setClaudeApiKey(aiKey ?? "");
-      const oaiKey = await getSecureSetting("openai_api_key");
-      setOpenaiApiKey(oaiKey ?? "");
-      const gemKey = await getSecureSetting("gemini_api_key");
-      setGeminiApiKey(gemKey ?? "");
-      const copKey = await getSecureSetting("copilot_api_key");
-      setCopilotApiKey(copKey ?? "");
-      const copilotModelVal = await getSetting("copilot_model");
-      if (copilotModelVal) setCopilotModel(copilotModelVal);
+      const providers: AiProvider[] = ["claude", "openai", "gemini", "ollama", "copilot"];
+      const [loadedModels, loadedUrls, loadedKeys] = await Promise.all([
+        Promise.all(providers.map((p) => getSetting(MODEL_SETTINGS[p]))),
+        Promise.all(providers.map((p) => getSetting(BASE_URL_SETTINGS[p]))),
+        Promise.all(providers.map((p) => getSecureSetting(AI_API_KEY_SETTINGS[p]))),
+      ]);
+      setAiModels((prev) => {
+        const next = { ...prev };
+        providers.forEach((p, idx) => {
+          if (loadedModels[idx]) next[p] = loadedModels[idx]!;
+        });
+        return next;
+      });
+      setAiBaseUrls((prev) => {
+        const next = { ...prev };
+        providers.forEach((p, idx) => {
+          if (loadedUrls[idx] !== null) next[p] = loadedUrls[idx]!;
+        });
+        return next;
+      });
+      setAiApiKeys((prev) => {
+        const next = { ...prev };
+        providers.forEach((p, idx) => {
+          next[p] = loadedKeys[idx] ?? "";
+        });
+        return next;
+      });
       const aiEn = await getSetting("ai_enabled");
       setAiEnabled(aiEn !== "false");
       const aiCat = await getSetting("ai_auto_categorize");
@@ -349,8 +380,11 @@ export function SettingsPage() {
     await setSetting("undo_send_delay_seconds", value);
   }, []);
 
-  // Load OAuth credentials scoped to the selected account
+  // Load OAuth credentials and sync period scoped to the selected account
   const selectedAccountId = activeAccountId ?? accounts[0]?.id ?? null;
+  const selectedAccountSummary = accounts.find((a) => a.id === selectedAccountId) ?? null;
+  const selectedAccountEmail = selectedDbAccount?.email ?? selectedAccountSummary?.email ?? null;
+  const selectedAccountProvider = selectedDbAccount?.provider ?? selectedAccountSummary?.provider ?? null;
   const selectedOAuthKind = getAccountOAuthKind(selectedDbAccount);
 
   useEffect(() => {
@@ -371,9 +405,14 @@ export function SettingsPage() {
       }
 
       setSelectedDbAccount((prev) => (prev?.id === selectedAccountId ? prev : null));
-      const dbAcct = await getAccount(selectedAccountId).catch(() => null);
+      const [dbAcct, perAccountSyncDays, globalSyncDays] = await Promise.all([
+        getAccount(selectedAccountId).catch(() => null),
+        getSetting(`sync_period_days_${selectedAccountId}`).catch(() => null),
+        getSetting("sync_period_days").catch(() => null),
+      ]);
       if (cancelled) return;
       setSelectedDbAccount(dbAcct);
+      setSyncPeriodDays(perAccountSyncDays ?? globalSyncDays ?? "365");
 
       const kind = getAccountOAuthKind(dbAcct);
       if (kind === "google") {
@@ -462,27 +501,34 @@ export function SettingsPage() {
     setTimeout(() => setYahooSettingsSaved(false), 2000);
   }, [selectedDbAccount, selectedOAuthKind, yahooClientId, yahooClientSecret]);
 
+  const getSyncTargetIds = useCallback(() => {
+    if (selectedAccountId && selectedAccountProvider !== "caldav") {
+      return [selectedAccountId];
+    }
+    return accounts.filter((a) => a.isActive && a.provider !== "caldav").map((a) => a.id);
+  }, [accounts, selectedAccountId, selectedAccountProvider]);
+
   const handleManualSync = useCallback(async () => {
-    const activeIds = accounts.filter((a) => a.isActive).map((a) => a.id);
-    if (activeIds.length === 0) return;
+    const targetIds = getSyncTargetIds();
+    if (targetIds.length === 0) return;
     setIsSyncing(true);
     try {
-      await triggerSync(activeIds);
+      await triggerSync(targetIds);
     } finally {
       setIsSyncing(false);
     }
-  }, [accounts]);
+  }, [getSyncTargetIds]);
 
   const handleForceFullSync = useCallback(async () => {
-    const activeIds = accounts.filter((a) => a.isActive).map((a) => a.id);
-    if (activeIds.length === 0) return;
+    const targetIds = getSyncTargetIds();
+    if (targetIds.length === 0) return;
     setIsSyncing(true);
     try {
-      await forceFullSync(activeIds);
+      await forceFullSync(targetIds);
     } finally {
       setIsSyncing(false);
     }
-  }, [accounts]);
+  }, [getSyncTargetIds]);
 
   const handleAutostartToggle = useCallback(async () => {
     try {
@@ -1483,70 +1529,93 @@ export function SettingsPage() {
                     </Section>
                   )}
 
-                  <Section title={t("settings.accounts.sync")}>
-                    <div className="flex items-center justify-between">
-                      <span className="text-sm text-text-secondary">
-                        {t("settings.accounts.checkNewMail")}
-                      </span>
-                      <Button
-                        variant="primary"
-                        size="md"
-                        icon={<RefreshCw size={14} className={isSyncing ? "animate-spin" : ""} />}
-                        onClick={handleManualSync}
-                        disabled={isSyncing || accounts.length === 0}
+                  {selectedAccountProvider !== "caldav" && (
+                    <>
+                      <Section
+                        title={
+                          selectedAccountEmail
+                            ? `${t("settings.accounts.sync")} — ${selectedAccountEmail}`
+                            : t("settings.accounts.sync")
+                        }
                       >
-                        {isSyncing ? t("syncModal.syncing") : t("settings.accounts.syncNow")}
-                      </Button>
-                    </div>
-                    <div className="flex items-center justify-between">
-                      <div>
-                        <span className="text-sm text-text-secondary">
-                          {t("settings.accounts.fullResync")}
-                        </span>
-                        <p className="text-xs text-text-tertiary mt-0.5">
-                          {t("settings.accounts.fullResyncDesc")}
+                        <div className="flex items-center justify-between">
+                          <span className="text-sm text-text-secondary">
+                            {t("settings.accounts.checkNewMail")}
+                          </span>
+                          <Button
+                            variant="primary"
+                            size="md"
+                            icon={<RefreshCw size={14} className={isSyncing ? "animate-spin" : ""} />}
+                            onClick={handleManualSync}
+                            disabled={isSyncing || accounts.length === 0}
+                          >
+                            {isSyncing ? t("syncModal.syncing") : t("settings.accounts.syncNow")}
+                          </Button>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <div>
+                            <span className="text-sm text-text-secondary">
+                              {t("settings.accounts.fullResync")}
+                            </span>
+                            <p className="text-xs text-text-tertiary mt-0.5">
+                              {t("settings.accounts.fullResyncDesc")}
+                            </p>
+                          </div>
+                          <Button
+                            variant="secondary"
+                            size="md"
+                            icon={<RefreshCw size={14} className={isSyncing ? "animate-spin" : ""} />}
+                            onClick={handleForceFullSync}
+                            disabled={isSyncing || accounts.length === 0}
+                            className="bg-bg-tertiary text-text-primary border border-border-primary"
+                          >
+                            {isSyncing ? t("syncModal.syncing") : t("settings.accounts.fullResync")}
+                          </Button>
+                        </div>
+                      </Section>
+
+                      <Section
+                        title={
+                          selectedAccountEmail
+                            ? `${t("settings.accounts.syncPeriodTitle")} — ${selectedAccountEmail}`
+                            : t("settings.accounts.syncPeriodTitle")
+                        }
+                      >
+                        <SettingRow label={t("settings.accounts.syncEmailsFrom")}>
+                          <select
+                            aria-label={t("settings.accounts.syncEmailsFrom")}
+                            value={syncPeriodDays}
+                            onChange={async (e) => {
+                              const val = e.target.value;
+                              setSyncPeriodDays(val);
+                              const key = selectedAccountId
+                                ? `sync_period_days_${selectedAccountId}`
+                                : "sync_period_days";
+                              await setSetting(key, val);
+                            }}
+                            className="w-48 bg-bg-tertiary text-text-primary text-sm px-3 py-1.5 rounded-md border border-border-primary focus:border-accent outline-none"
+                          >
+                            <option value="30">{t("settings.accounts.syncLast30Days")}</option>
+                            <option value="90">{t("settings.accounts.syncLast90Days")}</option>
+                            <option value="180">{t("settings.accounts.syncLast180Days")}</option>
+                            <option value="365">{t("settings.accounts.syncLast1Year")}</option>
+                            <option value="730">{t("settings.accounts.syncLast2Years")}</option>
+                            <option value="0">{t("settings.accounts.syncAllTime")}</option>
+                          </select>
+                        </SettingRow>
+                        <p className="text-xs text-text-tertiary">
+                          {t("settings.accounts.syncPeriodNote")}
                         </p>
-                      </div>
-                      <Button
-                        variant="secondary"
-                        size="md"
-                        icon={<RefreshCw size={14} className={isSyncing ? "animate-spin" : ""} />}
-                        onClick={handleForceFullSync}
-                        disabled={isSyncing || accounts.length === 0}
-                        className="bg-bg-tertiary text-text-primary border border-border-primary"
-                      >
-                        {isSyncing ? t("syncModal.syncing") : t("settings.accounts.fullResync")}
-                      </Button>
-                    </div>
-                  </Section>
+                      </Section>
 
-                  <Section title={t("settings.accounts.syncPeriodTitle")}>
-                    <SettingRow label={t("settings.accounts.syncEmailsFrom")}>
-                      <select
-                        value={syncPeriodDays}
-                        onChange={async (e) => {
-                          const val = e.target.value;
-                          setSyncPeriodDays(val);
-                          await setSetting("sync_period_days", val);
-                        }}
-                        className="w-48 bg-bg-tertiary text-text-primary text-sm px-3 py-1.5 rounded-md border border-border-primary focus:border-accent outline-none"
-                      >
-                        <option value="30">{t("settings.accounts.syncLast30Days")}</option>
-                        <option value="90">{t("settings.accounts.syncLast90Days")}</option>
-                        <option value="180">{t("settings.accounts.syncLast180Days")}</option>
-                        <option value="365">{t("settings.accounts.syncLast1Year")}</option>
-                        <option value="730">{t("settings.accounts.syncLast2Years")}</option>
-                        <option value="0">{t("settings.accounts.syncAllTime")}</option>
-                      </select>
-                    </SettingRow>
-                    <p className="text-xs text-text-tertiary">
-                      {t("settings.accounts.syncPeriodNote")}
-                    </p>
-                  </Section>
+                      <SyncAuditSection accountId={selectedAccountId} />
+                    </>
+                  )}
 
-                  <SyncAuditSection />
-
-                  <SyncOfflineSection />
+                  <SyncOfflineSection
+                    accountId={selectedAccountId}
+                    accountEmail={selectedAccountEmail}
+                  />
                 </>
               )}
 
@@ -1564,7 +1633,7 @@ export function SettingsPage() {
                       <select
                         value={aiProvider}
                         onChange={async (e) => {
-                          const val = e.target.value as "claude" | "openai" | "gemini" | "ollama" | "copilot";
+                          const val = e.target.value as AiProvider;
                           setAiProvider(val);
                           setAiTestResult(null);
                           await setSetting("ai_provider", val);
@@ -1574,215 +1643,188 @@ export function SettingsPage() {
                         className="w-48 bg-bg-tertiary text-text-primary text-sm px-3 py-1.5 rounded-md border border-border-primary focus:border-accent outline-none"
                       >
                         <option value="claude">Claude (Anthropic)</option>
-                        <option value="openai">OpenAI</option>
+                        <option value="openai">OpenAI / OpenAI-compatible</option>
                         <option value="gemini">Gemini (Google)</option>
                         <option value="ollama">Local AI (Ollama / LMStudio)</option>
                         <option value="copilot">GitHub Copilot</option>
                       </select>
                     </SettingRow>
                     <p className="text-xs text-text-tertiary">
-                      {aiProvider === "claude" && `Uses ${PROVIDER_MODELS.claude.find((m) => m.id === claudeModel)?.label ?? claudeModel}.`}
-                      {aiProvider === "openai" && `Uses ${PROVIDER_MODELS.openai.find((m) => m.id === openaiModel)?.label ?? openaiModel}.`}
-                      {aiProvider === "gemini" && `Uses ${PROVIDER_MODELS.gemini.find((m) => m.id === geminiModel)?.label ?? geminiModel}.`}
-                      {aiProvider === "ollama" && "Connect to a local Ollama or LMStudio server. No API key required."}
-                      {aiProvider === "copilot" && `Uses ${PROVIDER_MODELS.copilot.find((m) => m.id === copilotModel)?.label ?? copilotModel}. Requires a GitHub PAT with models:read permission.`}
+                      {aiProvider === "ollama"
+                        ? "Connect to a local Ollama or LMStudio server. API key is optional."
+                        : aiProvider === "copilot"
+                          ? `Uses ${aiModels.copilot || DEFAULT_MODELS.copilot}. Requires a GitHub PAT with models:read permission (or custom Base URL).`
+                          : `Uses ${aiModels[aiProvider] || DEFAULT_MODELS[aiProvider]}.`}
                     </p>
                   </Section>
 
-                  {aiProvider === "ollama" ? (
-                    <Section title={t("settings.ai.localServer")}>
-                      <div className="space-y-3">
+                  <Section title={t("settings.ai.configSection")}>
+                    <div className="space-y-3">
+                      <div>
                         <TextField
-                          label={t("settings.ai.serverUrl")}
+                          label={t("settings.ai.modelLabel")}
                           size="md"
-                          value={ollamaServerUrl}
-                          onChange={(e) => setOllamaServerUrl(e.target.value)}
-                          placeholder="http://localhost:11434"
+                          value={aiModels[aiProvider]}
+                          onChange={(e) =>
+                            setAiModels((prev) => ({ ...prev, [aiProvider]: e.target.value }))
+                          }
+                          placeholder={DEFAULT_MODELS[aiProvider]}
+                          list={aiProvider !== "ollama" ? `ai-models-${aiProvider}` : undefined}
                         />
-                        <TextField
-                          label={t("settings.ai.modelName")}
-                          size="md"
-                          value={ollamaModel}
-                          onChange={(e) => setOllamaModel(e.target.value)}
-                          placeholder="llama3.2"
-                        />
-                        <div className="flex items-center gap-2">
-                          <Button
-                            variant="primary"
-                            size="md"
-                            onClick={async () => {
-                              await setSetting("ollama_server_url", ollamaServerUrl.trim());
-                              await setSetting("ollama_model", ollamaModel.trim());
-                              const { clearProviderClients } = await import("@/services/ai/providerManager");
-                              clearProviderClients();
-                              setAiKeySaved(true);
-                              setTimeout(() => setAiKeySaved(false), 2000);
-                            }}
-                            disabled={!ollamaServerUrl.trim() || !ollamaModel.trim()}
-                          >
-                            {aiKeySaved ? t("settings.accounts.savedSuccess") : t("common.save")}
-                          </Button>
-                          <Button
-                            variant="secondary"
-                            size="md"
-                            onClick={async () => {
-                              setAiTesting(true);
-                              setAiTestResult(null);
-                              try {
-                                const { testConnection } = await import("@/services/ai/aiService");
-                                const ok = await testConnection();
-                                setAiTestResult(ok ? "success" : "fail");
-                              } catch {
-                                setAiTestResult("fail");
-                              } finally {
-                                setAiTesting(false);
-                              }
-                            }}
-                            disabled={!ollamaServerUrl.trim() || !ollamaModel.trim() || aiTesting}
-                            className="bg-bg-tertiary text-text-primary border border-border-primary"
-                          >
-                            {aiTesting ? t("settings.ai.testing") : t("settings.ai.testConnection")}
-                          </Button>
-                          {aiTestResult === "success" && (
-                            <span className="text-xs text-success">{t("settings.ai.connected")}</span>
-                          )}
-                          {aiTestResult === "fail" && (
-                            <span className="text-xs text-danger">{t("settings.ai.connectionFailed")}</span>
-                          )}
-                        </div>
+                        {aiProvider !== "ollama" && (
+                          <>
+                            <datalist id={`ai-models-${aiProvider}`}>
+                              {PROVIDER_MODELS[aiProvider].map((m) => (
+                                <option key={m.id} value={m.id}>
+                                  {m.label}
+                                </option>
+                              ))}
+                            </datalist>
+                            <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                              {PROVIDER_MODELS[aiProvider].map((m) => (
+                                <button
+                                  key={m.id}
+                                  type="button"
+                                  onClick={() =>
+                                    setAiModels((prev) => ({ ...prev, [aiProvider]: m.id }))
+                                  }
+                                  className={`px-2 py-0.5 rounded text-[11px] border transition-colors ${
+                                    aiModels[aiProvider] === m.id
+                                      ? "bg-accent/15 text-accent border-accent/40 font-medium"
+                                      : "bg-bg-tertiary text-text-secondary border-border-primary hover:text-text-primary"
+                                  }`}
+                                >
+                                  {m.label}
+                                </button>
+                              ))}
+                            </div>
+                          </>
+                        )}
+                        <p className="text-xs text-text-tertiary mt-1">
+                          {t("settings.ai.modelHint")}
+                        </p>
                       </div>
-                    </Section>
-                  ) : (
-                    <Section title={t("settings.ai.apiKeySection")}>
-                      <div className="space-y-3">
+
+                      <div>
                         <TextField
-                          label={
-                            aiProvider === "claude" ? "Anthropic API Key"
-                            : aiProvider === "openai" ? "OpenAI API Key"
-                            : aiProvider === "copilot" ? "GitHub Personal Access Token"
-                            : "Google AI API Key"
-                          }
+                          label={t("settings.ai.baseUrlLabel")}
                           size="md"
-                          type="password"
-                          value={
-                            aiProvider === "claude" ? claudeApiKey
-                            : aiProvider === "openai" ? openaiApiKey
-                            : aiProvider === "copilot" ? copilotApiKey
-                            : geminiApiKey
+                          value={aiBaseUrls[aiProvider]}
+                          onChange={(e) =>
+                            setAiBaseUrls((prev) => ({ ...prev, [aiProvider]: e.target.value }))
                           }
-                          onChange={(e) => {
-                            if (aiProvider === "claude") setClaudeApiKey(e.target.value);
-                            else if (aiProvider === "openai") setOpenaiApiKey(e.target.value);
-                            else if (aiProvider === "copilot") setCopilotApiKey(e.target.value);
-                            else setGeminiApiKey(e.target.value);
+                          placeholder={DEFAULT_BASE_URLS[aiProvider]}
+                        />
+                        <p className="text-xs text-text-tertiary mt-1">
+                          {t("settings.ai.baseUrlHint", { defaultUrl: DEFAULT_BASE_URLS[aiProvider] })}
+                        </p>
+                      </div>
+
+                      <SecretTextField
+                        label={
+                          aiProvider === "claude"
+                            ? "Anthropic API Key"
+                            : aiProvider === "openai"
+                              ? "OpenAI API Key"
+                              : aiProvider === "copilot"
+                                ? "GitHub Personal Access Token"
+                                : aiProvider === "ollama"
+                                  ? t("settings.ai.apiKeyOptional")
+                                  : "Google AI API Key"
+                        }
+                        value={aiApiKeys[aiProvider]}
+                        onChange={(val) =>
+                          setAiApiKeys((prev) => ({ ...prev, [aiProvider]: val }))
+                        }
+                        placeholder={
+                          aiProvider === "claude"
+                            ? "sk-ant-..."
+                            : aiProvider === "openai"
+                              ? "sk-..."
+                              : aiProvider === "copilot"
+                                ? "ghp_..."
+                                : aiProvider === "ollama"
+                                  ? "sk-..."
+                                  : "AI..."
+                        }
+                      />
+
+                      <div className="flex items-center gap-2 pt-1">
+                        <Button
+                          variant="primary"
+                          size="md"
+                          onClick={async () => {
+                            const modelVal = aiModels[aiProvider].trim() || DEFAULT_MODELS[aiProvider];
+                            const baseUrlVal =
+                              aiBaseUrls[aiProvider].trim() ||
+                              (aiProvider === "ollama" ? DEFAULT_BASE_URLS.ollama : "");
+                            const keyVal = aiApiKeys[aiProvider].trim();
+                            setAiModels((prev) => ({ ...prev, [aiProvider]: modelVal }));
+                            if (aiProvider === "ollama" && !aiBaseUrls.ollama.trim()) {
+                              setAiBaseUrls((prev) => ({ ...prev, ollama: baseUrlVal }));
+                            }
+                            await Promise.all([
+                              setSetting(MODEL_SETTINGS[aiProvider], modelVal),
+                              setSetting(BASE_URL_SETTINGS[aiProvider], baseUrlVal),
+                              setSecureSetting(AI_API_KEY_SETTINGS[aiProvider], keyVal),
+                            ]);
+                            const { clearProviderClients } = await import("@/services/ai/providerManager");
+                            clearProviderClients();
+                            setAiKeySaved(true);
+                            setTimeout(() => setAiKeySaved(false), 2000);
                           }}
-                          placeholder={
-                            aiProvider === "claude" ? "sk-ant-..."
-                            : aiProvider === "openai" ? "sk-..."
-                            : aiProvider === "copilot" ? "ghp_..."
-                            : "AI..."
-                          }
-                        />
-                        <SettingRow label={t("settings.ai.modelLabel")}>
-                          <select
-                            value={
-                              aiProvider === "claude" ? claudeModel
-                              : aiProvider === "openai" ? openaiModel
-                              : aiProvider === "copilot" ? copilotModel
-                              : geminiModel
-                            }
-                            onChange={async (e) => {
-                              const val = e.target.value;
-                              const modelSettingMap = {
-                                claude: "claude_model",
-                                openai: "openai_model",
-                                gemini: "gemini_model",
-                                copilot: "copilot_model",
-                              } as const;
-                              if (aiProvider === "claude") setClaudeModel(val);
-                              else if (aiProvider === "openai") setOpenaiModel(val);
-                              else if (aiProvider === "copilot") setCopilotModel(val);
-                              else setGeminiModel(val);
-                              await setSetting(modelSettingMap[aiProvider], val);
+                          disabled={!aiModels[aiProvider].trim()}
+                        >
+                          {aiKeySaved ? t("settings.accounts.savedSuccess") : t("common.save")}
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="md"
+                          onClick={async () => {
+                            setAiTesting(true);
+                            setAiTestResult(null);
+                            try {
+                              const modelVal = aiModels[aiProvider].trim() || DEFAULT_MODELS[aiProvider];
+                              const baseUrlVal =
+                                aiBaseUrls[aiProvider].trim() ||
+                                (aiProvider === "ollama" ? DEFAULT_BASE_URLS.ollama : "");
+                              const keyVal = aiApiKeys[aiProvider].trim();
+                              await Promise.all([
+                                setSetting(MODEL_SETTINGS[aiProvider], modelVal),
+                                setSetting(BASE_URL_SETTINGS[aiProvider], baseUrlVal),
+                                setSecureSetting(AI_API_KEY_SETTINGS[aiProvider], keyVal),
+                              ]);
                               const { clearProviderClients } = await import("@/services/ai/providerManager");
                               clearProviderClients();
-                            }}
-                            className="w-48 bg-bg-tertiary text-text-primary text-sm px-3 py-1.5 rounded-md border border-border-primary focus:border-accent outline-none"
-                          >
-                            {PROVIDER_MODELS[aiProvider].map((m) => (
-                              <option key={m.id} value={m.id}>{m.label}</option>
-                            ))}
-                          </select>
-                        </SettingRow>
-                        <div className="flex items-center gap-2">
-                          <Button
-                            variant="primary"
-                            size="md"
-                            onClick={async () => {
-                              const keySettingMap = {
-                                claude: "claude_api_key",
-                                openai: "openai_api_key",
-                                gemini: "gemini_api_key",
-                                copilot: "copilot_api_key",
-                              } as const;
-                              const keyValue =
-                                aiProvider === "claude" ? claudeApiKey.trim()
-                                : aiProvider === "openai" ? openaiApiKey.trim()
-                                : aiProvider === "copilot" ? copilotApiKey.trim()
-                                : geminiApiKey.trim();
-                              if (keyValue) {
-                                await setSecureSetting(keySettingMap[aiProvider], keyValue);
-                                const { clearProviderClients } = await import("@/services/ai/providerManager");
-                                clearProviderClients();
-                              }
-                              setAiKeySaved(true);
-                              setTimeout(() => setAiKeySaved(false), 2000);
-                            }}
-                            disabled={
-                              !(aiProvider === "claude" ? claudeApiKey.trim()
-                              : aiProvider === "openai" ? openaiApiKey.trim()
-                              : aiProvider === "copilot" ? copilotApiKey.trim()
-                              : geminiApiKey.trim())
+                              const { testConnection } = await import("@/services/ai/aiService");
+                              const ok = await testConnection();
+                              setAiTestResult(ok ? "success" : "fail");
+                            } catch {
+                              setAiTestResult("fail");
+                            } finally {
+                              setAiTesting(false);
                             }
-                          >
-                            {aiKeySaved ? t("settings.accounts.savedSuccess") : t("settings.ai.saveKey")}
-                          </Button>
-                          <Button
-                            variant="secondary"
-                            size="md"
-                            onClick={async () => {
-                              setAiTesting(true);
-                              setAiTestResult(null);
-                              try {
-                                const { testConnection } = await import("@/services/ai/aiService");
-                                const ok = await testConnection();
-                                setAiTestResult(ok ? "success" : "fail");
-                              } catch {
-                                setAiTestResult("fail");
-                              } finally {
-                                setAiTesting(false);
-                              }
-                            }}
-                            disabled={
-                              !(aiProvider === "claude" ? claudeApiKey.trim()
-                              : aiProvider === "openai" ? openaiApiKey.trim()
-                              : aiProvider === "copilot" ? copilotApiKey.trim()
-                              : geminiApiKey.trim()) || aiTesting
-                            }
-                            className="bg-bg-tertiary text-text-primary border border-border-primary"
-                          >
-                            {aiTesting ? t("settings.ai.testing") : t("settings.ai.testConnection")}
-                          </Button>
-                          {aiTestResult === "success" && (
-                            <span className="text-xs text-success">{t("settings.ai.connected")}</span>
-                          )}
-                          {aiTestResult === "fail" && (
-                            <span className="text-xs text-danger">{t("settings.ai.connectionFailed")}</span>
-                          )}
-                        </div>
+                          }}
+                          disabled={
+                            aiTesting ||
+                            !aiModels[aiProvider].trim() ||
+                            (aiProvider === "ollama"
+                              ? !aiBaseUrls.ollama.trim()
+                              : !aiApiKeys[aiProvider].trim() && !aiBaseUrls[aiProvider].trim())
+                          }
+                          className="bg-bg-tertiary text-text-primary border border-border-primary"
+                        >
+                          {aiTesting ? t("settings.ai.testing") : t("settings.ai.testConnection")}
+                        </Button>
+                        {aiTestResult === "success" && (
+                          <span className="text-xs text-success">{t("settings.ai.connected")}</span>
+                        )}
+                        {aiTestResult === "fail" && (
+                          <span className="text-xs text-danger">{t("settings.ai.connectionFailed")}</span>
+                        )}
                       </div>
-                    </Section>
-                  )}
+                    </div>
+                  </Section>
 
                   <Section title={t("settings.ai.featuresSection")}>
                     <ToggleRow
@@ -2007,7 +2049,13 @@ function SendAsAliasesSection({ accountId }: { accountId: string | null }) {
   );
 }
 
-function SyncOfflineSection() {
+function SyncOfflineSection({
+  accountId,
+  accountEmail,
+}: {
+  accountId: string | null;
+  accountEmail?: string | null;
+}) {
   const { t } = useTranslation();
   const [pendingCount, setPendingCount] = useState(0);
   const [failedCount, setFailedCount] = useState(0);
@@ -2015,9 +2063,10 @@ function SyncOfflineSection() {
 
   const loadCounts = useCallback(async () => {
     const { getPendingOpsCount, getFailedOpsCount } = await import("@/services/db/pendingOperations");
-    setPendingCount(await getPendingOpsCount());
-    setFailedCount(await getFailedOpsCount());
-  }, []);
+    const targetId = accountId ?? undefined;
+    setPendingCount(await getPendingOpsCount(targetId));
+    setFailedCount(await getFailedOpsCount(targetId));
+  }, [accountId]);
 
   useEffect(() => {
     loadCounts();
@@ -2027,7 +2076,7 @@ function SyncOfflineSection() {
     setLoading(true);
     try {
       const { retryFailedOperations } = await import("@/services/db/pendingOperations");
-      await retryFailedOperations();
+      await retryFailedOperations(accountId ?? undefined);
       await loadCounts();
     } finally {
       setLoading(false);
@@ -2038,7 +2087,7 @@ function SyncOfflineSection() {
     setLoading(true);
     try {
       const { clearFailedOperations } = await import("@/services/db/pendingOperations");
-      await clearFailedOperations();
+      await clearFailedOperations(accountId ?? undefined);
       await loadCounts();
     } finally {
       setLoading(false);
@@ -2046,7 +2095,13 @@ function SyncOfflineSection() {
   };
 
   return (
-    <Section title={t("settings.accounts.syncOfflineTitle")}>
+    <Section
+      title={
+        accountEmail
+          ? `${t("settings.accounts.syncOfflineTitle")} — ${accountEmail}`
+          : t("settings.accounts.syncOfflineTitle")
+      }
+    >
       <div className="space-y-3">
         <div className="flex items-center justify-between">
           <div>

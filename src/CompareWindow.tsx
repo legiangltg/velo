@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Columns2, ExternalLink, Link2, X } from "lucide-react";
 import { MessageItem } from "./components/email/MessageItem";
+import { SelectionTranslator } from "./components/ai/SelectionTranslator";
+import { hydrateWindowLanguage } from "./hooks/useSyncWindowLanguage";
 import { useAccountStore } from "./stores/accountStore";
 import { useUIStore } from "./stores/uiStore";
 import { runMigrations } from "./services/db/migrations";
@@ -176,6 +178,12 @@ export default function CompareWindow() {
     }
 
     init();
+
+    const handleFocus = () => {
+      hydrateWindowLanguage().catch(() => {});
+    };
+    window.addEventListener("focus", handleFocus);
+    return () => window.removeEventListener("focus", handleFocus);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- run once on window mount
   }, []);
 
@@ -427,6 +435,7 @@ export default function CompareWindow() {
           );
         })}
       </div>
+      <SelectionTranslator />
     </div>
   );
 }

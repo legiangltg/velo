@@ -279,24 +279,30 @@ export function SyncAuditPanel({
   );
 }
 
-export function SyncAuditSection() {
+export function SyncAuditSection({ accountId }: { accountId?: string | null } = {}) {
   const { t } = useTranslation();
   const accounts = useAccountStore((s) => s.accounts);
   const activeAccountId = useAccountStore((s) => s.activeAccountId);
   const mailAccounts = accounts.filter((a) => a.provider !== "caldav");
+  const preferredAccountId =
+    accountId && mailAccounts.some((a) => a.id === accountId)
+      ? accountId
+      : activeAccountId && mailAccounts.some((a) => a.id === activeAccountId)
+        ? activeAccountId
+        : mailAccounts[0]?.id ?? "";
 
-  const [selectedAccountId, setSelectedAccountId] = useState<string>(
-    () => activeAccountId ?? mailAccounts[0]?.id ?? "",
-  );
+  const [selectedAccountId, setSelectedAccountId] = useState<string>(preferredAccountId);
 
   useEffect(() => {
-    if (
+    if (accountId && mailAccounts.some((a) => a.id === accountId)) {
+      setSelectedAccountId(accountId);
+    } else if (
       (!selectedAccountId || !mailAccounts.some((a) => a.id === selectedAccountId)) &&
       mailAccounts[0]?.id
     ) {
-      setSelectedAccountId(activeAccountId ?? mailAccounts[0].id);
+      setSelectedAccountId(preferredAccountId);
     }
-  }, [activeAccountId, mailAccounts, selectedAccountId]);
+  }, [accountId, preferredAccountId, mailAccounts, selectedAccountId]);
 
   if (mailAccounts.length === 0) return null;
 

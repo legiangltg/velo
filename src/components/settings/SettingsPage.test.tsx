@@ -77,8 +77,13 @@ vi.mock("@/services/gmail/tokenManager", () => ({
   reauthorizeAccount: vi.fn(),
 }));
 
+const mockTriggerSync = vi.fn();
+const mockGetPendingOpsCount = vi.fn().mockResolvedValue(0);
+const mockGetFailedOpsCount = vi.fn().mockResolvedValue(0);
+const mockSyncAuditAccountId = vi.fn();
+
 vi.mock("@/services/gmail/syncManager", () => ({
-  triggerSync: vi.fn(),
+  triggerSync: (...args: unknown[]) => mockTriggerSync(...args),
   forceFullSync: vi.fn(),
   resyncAccount: vi.fn(),
 }));
@@ -90,7 +95,10 @@ vi.mock("@/services/db/sendAsAliases", () => ({
 }));
 
 vi.mock("./SyncAuditSection", () => ({
-  SyncAuditSection: () => null,
+  SyncAuditSection: ({ accountId }: { accountId?: string | null }) => {
+    mockSyncAuditAccountId(accountId);
+    return <div data-testid="sync-audit-section" data-account-id={accountId ?? ""} />;
+  },
 }));
 
 vi.mock("./CalDavSettings", () => ({
@@ -114,9 +122,10 @@ vi.mock("@/services/attachments/cacheManager", () => ({
 }));
 
 vi.mock("@/services/db/pendingOperations", () => ({
-  getPendingOpsCount: vi.fn().mockResolvedValue(0),
-  getFailedOpsCount: vi.fn().mockResolvedValue(0),
+  getPendingOpsCount: (...args: unknown[]) => mockGetPendingOpsCount(...args),
+  getFailedOpsCount: (...args: unknown[]) => mockGetFailedOpsCount(...args),
   retryFailedOperations: vi.fn(),
+  clearFailedOperations: vi.fn(),
 }));
 
 import { SettingsPage, getAccountOAuthKind } from "./SettingsPage";
@@ -322,5 +331,72 @@ describe("SettingsPage Accounts OAuth visibility per account", () => {
       expect(screen.getByText(/Google API — alice@gmail\.com/)).toBeInTheDocument();
     });
     expect(screen.queryByText(/Calendar \(CalDAV\)/)).not.toBeInTheDocument();
+  });
+
+  it("allows editing custom Model, Base URL, and API Key in AI settings and saving them", async () => {
+    mockTab = "ai";
+    mockGetSetting.mockResolvedValue(null);
+    mockGetSecureSetting.mockResolvedValue(null);
+
+    render(<SettingsPage />);
+
+    const modelInput = await screen.findByLabelText("Model");
+    const baseUrlInput = screen.getByLabelText("Base URL");
+    const apiKeyInput = screen.getByLabelText("Anthropic API Key");
+
+    fireEvent.change(modelInput, { target: { value: "claude-sonnet-4-5" } });
+    fireEvent.change(baseUrlInput, { target: { value: "https://proxy.example.com/v1" } });
+    fireEvent.change(apiKeyInput, { target: { value: "sk-custom-key" } });
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await vi.waitFor(() => {
+      expect(mockSetSetting).toHaveBeenCalledWith("claude_model", "claude-sonnet-4-5");
+      expect(mockSetSetting).toHaveBeenCalledWith("claude_base_url", "https://proxy.example.com/v1");
+      expect(mockSetSecureSetting).toHaveBeenCalledWith("claude_api_key", "sk-custom-key");
+    });
+  });
+
+  it("scopes Sync, Sync Period, SyncAuditSection, and SyncOfflineSection to the selected account", async () => {
+    mockTab = "accounts";
+    mockActiveAccountId = "acc-google-oauth";
+    useUIStore.getState().setLanguage("en");
+    mockGetAccount.mockResolvedValue(
+      makeDbAccount({
+        id: "acc-google-oauth",
+        email: "alice@gmail.com",
+        provider: "gmail",
+      }),
+    );
+    mockGetSetting.mockImplementation(async (key: string) => {
+      if (key === "sync_period_days_acc-google-oauth") return "90";
+      return null;
+    });
+
+    render(<SettingsPage />);
+
+    await vi.waitFor(() => {
+      expect(screen.getByText(/Sync — alice@gmail\.com/)).toBeInTheDocument();
+      expect(screen.getByText(/Sync Period — alice@gmail\.com/)).toBeInTheDocument();
+      expect(screen.getByText(/Sync & Offline — alice@gmail\.com/)).toBeInTheDocument();
+    });
+
+    expect(mockSyncAuditAccountId).toHaveBeenCalledWith("acc-google-oauth");
+    expect(mockGetPendingOpsCount).toHaveBeenCalledWith("acc-google-oauth");
+    expect(mockGetFailedOpsCount).toHaveBeenCalledWith("acc-google-oauth");
+
+    // Manual Sync targets only the selected account
+    fireEvent.click(screen.getByRole("button", { name: "Sync Now" }));
+    await vi.waitFor(() => {
+      expect(mockTriggerSync).toHaveBeenCalledWith(["acc-google-oauth"]);
+    });
+
+    // Changing sync period persists per-account setting
+    const select = screen.getByLabelText("Sync emails from") as HTMLSelectElement;
+    expect(select.value).toBe("90");
+    fireEvent.change(select, { target: { value: "0" } });
+    await vi.waitFor(() => {
+      expect(mockSetSetting).toHaveBeenCalledWith("sync_period_days_acc-google-oauth", "0");
+    });
   });
 });

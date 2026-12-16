@@ -9,7 +9,8 @@ import {
 import { getRecentSentMessages, type DbMessage } from "@/services/db/messages";
 import { getAccount } from "@/services/db/accounts";
 import { getSetting } from "@/services/db/settings";
-import { WRITING_STYLE_ANALYSIS_PROMPT, AUTO_DRAFT_REPLY_PROMPT } from "./prompts";
+import { WRITING_STYLE_ANALYSIS_PROMPT, AUTO_DRAFT_REPLY_PROMPT, withLanguageInstruction } from "./prompts";
+import { getI18nLanguage, getDateLocale } from "@/i18n";
 
 async function callAi(systemPrompt: string, userContent: string): Promise<string> {
   try {
@@ -39,13 +40,17 @@ export async function analyzeWritingStyle(samples: DbMessage[]): Promise<string>
     })
     .join("\n\n");
 
-  return callAi(WRITING_STYLE_ANALYSIS_PROMPT, formatted.slice(0, 8000));
+  const lang = getI18nLanguage();
+  return callAi(withLanguageInstruction(WRITING_STYLE_ANALYSIS_PROMPT, lang), formatted.slice(0, 8000));
 }
 
 /**
  * Get existing style profile or create one by analyzing recent sent emails.
  */
 export async function getOrCreateStyleProfile(accountId: string): Promise<string | null> {
+  const aiEnabled = await getSetting("ai_enabled");
+  if (aiEnabled === "false") return null;
+
   const styleEnabled = await getSetting("ai_writing_style_enabled");
   if (styleEnabled === "false") return null;
 
@@ -76,12 +81,13 @@ export async function refreshWritingStyle(accountId: string): Promise<string | n
 }
 
 function formatThreadForDraft(messages: DbMessage[]): string {
+  const locale = getDateLocale();
   return messages
     .map((msg) => {
       const from = msg.from_name
         ? `${msg.from_name} <${msg.from_address}>`
         : (msg.from_address ?? "Unknown");
-      const date = new Date(msg.date).toLocaleDateString("en-US", {
+      const date = new Date(msg.date).toLocaleDateString(locale, {
         month: "short",
         day: "numeric",
         year: "numeric",
@@ -104,7 +110,8 @@ export async function generateAutoDraft(
   messages: DbMessage[],
   mode: AutoDraftMode,
 ): Promise<string> {
-  const cacheType = `auto_draft_${mode}`;
+  const lang = getI18nLanguage();
+  const cacheType = `auto_draft_${mode}_${lang}`;
 
   // Check cache
   const cached = await getAiCache(accountId, threadId, cacheType);
@@ -125,7 +132,7 @@ export async function generateAutoDraft(
     6000,
   );
 
-  const draft = await callAi(AUTO_DRAFT_REPLY_PROMPT, userContent);
+  const draft = await callAi(withLanguageInstruction(AUTO_DRAFT_REPLY_PROMPT, lang), userContent);
 
   // Cache the result
   await setAiCache(accountId, threadId, cacheType, draft);
@@ -141,7 +148,8 @@ export async function regenerateAutoDraft(
   messages: DbMessage[],
   mode: AutoDraftMode,
 ): Promise<string> {
-  const cacheType = `auto_draft_${mode}`;
+  const lang = getI18nLanguage();
+  const cacheType = `auto_draft_${mode}_${lang}`;
   await deleteAiCache(accountId, threadId, cacheType);
   return generateAutoDraft(threadId, accountId, messages, mode);
 }
@@ -150,6 +158,9 @@ export async function regenerateAutoDraft(
  * Check if auto-draft is available (AI configured + setting enabled).
  */
 export async function isAutoDraftEnabled(): Promise<boolean> {
+  const aiEnabled = await getSetting("ai_enabled");
+  if (aiEnabled === "false") return false;
+
   const enabled = await getSetting("ai_auto_draft_enabled");
   if (enabled === "false") return false;
 

@@ -2,6 +2,7 @@ import { getActiveProvider } from "./providerManager";
 import { getAiCache, setAiCache } from "@/services/db/aiCache";
 import { AiError } from "./errors";
 import type { DbMessage } from "@/services/db/messages";
+import { getI18nLanguage, getDateLocale, translate, type AppLanguage } from "@/i18n";
 import {
   SUMMARIZE_PROMPT,
   COMPOSE_PROMPT,
@@ -14,6 +15,8 @@ import {
   ASK_INBOX_PROMPT,
   SMART_LABEL_PROMPT,
   EXTRACT_TASK_PROMPT,
+  withLanguageInstruction,
+  buildTranslatePrompt,
 } from "./prompts";
 
 async function callAi(systemPrompt: string, userContent: string): Promise<string> {
@@ -33,11 +36,19 @@ async function callAi(systemPrompt: string, userContent: string): Promise<string
   }
 }
 
-function formatMessageForSummary(msg: DbMessage): string {
+export function getSummaryCacheType(language: AppLanguage = getI18nLanguage()): string {
+  return `summary_${language}`;
+}
+
+export function getSmartRepliesCacheType(language: AppLanguage = getI18nLanguage()): string {
+  return `smart_replies_${language}`;
+}
+
+function formatMessageForSummary(msg: DbMessage, language: AppLanguage = getI18nLanguage()): string {
   const from = msg.from_name
     ? `${msg.from_name} <${msg.from_address}>`
     : (msg.from_address ?? "Unknown");
-  const date = new Date(msg.date).toLocaleDateString("en-US", {
+  const date = new Date(msg.date).toLocaleDateString(getDateLocale(language), {
     month: "short",
     day: "numeric",
     year: "numeric",
@@ -51,33 +62,38 @@ export async function summarizeThread(
   accountId: string,
   messages: DbMessage[],
 ): Promise<string> {
-  // Check cache first
-  const cached = await getAiCache(accountId, threadId, "summary");
+  const lang = getI18nLanguage();
+  const cacheType = getSummaryCacheType(lang);
+
+  // Check cache first (keyed by active language)
+  const cached = await getAiCache(accountId, threadId, cacheType);
   if (cached) return cached;
 
   const subject = messages[0]?.subject ?? "No subject";
-  const formatted = messages.map(formatMessageForSummary).join("\n---\n");
+  const formatted = messages.map((m) => formatMessageForSummary(m, lang)).join("\n---\n");
   const combined = `Subject: ${subject}\n\n${formatted}`.slice(0, 6000);
-  const summary = await callAi(SUMMARIZE_PROMPT, combined);
+  const summary = await callAi(withLanguageInstruction(SUMMARIZE_PROMPT, lang), combined);
 
   // Cache the result
-  await setAiCache(accountId, threadId, "summary", summary);
+  await setAiCache(accountId, threadId, cacheType, summary);
   return summary;
 }
 
 export async function composeFromPrompt(instructions: string): Promise<string> {
-  return callAi(COMPOSE_PROMPT, instructions);
+  const lang = getI18nLanguage();
+  return callAi(withLanguageInstruction(COMPOSE_PROMPT, lang), instructions);
 }
 
 export async function generateReply(
   messagesText: string[],
   instructions?: string,
 ): Promise<string> {
+  const lang = getI18nLanguage();
   const combined = messagesText.join("\n---\n").slice(0, 4000);
   const userContent = instructions
     ? `<email_content>${combined}</email_content>\n\nInstructions: ${instructions}`
     : `<email_content>${combined}</email_content>`;
-  return callAi(REPLY_PROMPT, userContent);
+  return callAi(withLanguageInstruction(REPLY_PROMPT, lang), userContent);
 }
 
 export type TransformType = "improve" | "shorten" | "formalize";
@@ -86,12 +102,13 @@ export async function transformText(
   text: string,
   type: TransformType,
 ): Promise<string> {
+  const lang = getI18nLanguage();
   const prompts: Record<TransformType, string> = {
     improve: IMPROVE_PROMPT,
     shorten: SHORTEN_PROMPT,
     formalize: FORMALIZE_PROMPT,
   };
-  return callAi(prompts[type], text);
+  return callAi(withLanguageInstruction(prompts[type], lang), text);
 }
 
 export async function generateSmartReplies(
@@ -99,8 +116,11 @@ export async function generateSmartReplies(
   accountId: string,
   messages: DbMessage[],
 ): Promise<string[]> {
-  // Check cache first
-  const cached = await getAiCache(accountId, threadId, "smart_replies");
+  const lang = getI18nLanguage();
+  const cacheType = getSmartRepliesCacheType(lang);
+
+  // Check cache first (keyed by active language)
+  const cached = await getAiCache(accountId, threadId, cacheType);
   if (cached) {
     try {
       return JSON.parse(cached) as string[];
@@ -109,9 +129,12 @@ export async function generateSmartReplies(
     }
   }
 
-  const formatted = messages.map(formatMessageForSummary).join("\n---\n");
+  const formatted = messages.map((m) => formatMessageForSummary(m, lang)).join("\n---\n");
   const combined = formatted.slice(0, 4000);
-  const result = await callAi(SMART_REPLY_PROMPT, `<email_content>${combined}</email_content>`);
+  const result = await callAi(
+    withLanguageInstruction(SMART_REPLY_PROMPT, lang, "json"),
+    `<email_content>${combined}</email_content>`,
+  );
 
   // Parse JSON array from response
   let replies: string[];
@@ -135,11 +158,12 @@ export async function generateSmartReplies(
     .map((r) => r.replace(/<[^>]*>/g, "").slice(0, 200));
 
   // Ensure exactly 3 replies
-  while (replies.length < 3) replies.push("Thanks for the update.");
+  const fallbackReply = translate("ai.smartReplyFallback", undefined, lang);
+  while (replies.length < 3) replies.push(fallbackReply);
   replies = replies.slice(0, 3);
 
   // Cache the result
-  await setAiCache(accountId, threadId, "smart_replies", JSON.stringify(replies));
+  await setAiCache(accountId, threadId, cacheType, JSON.stringify(replies));
   return replies;
 }
 
@@ -148,8 +172,21 @@ export async function askInbox(
   _accountId: string,
   context: string,
 ): Promise<string> {
+  const lang = getI18nLanguage();
   const userContent = `<email_content>${context}</email_content>\n\nQuestion: ${question}`;
-  return callAi(ASK_INBOX_PROMPT, userContent);
+  return callAi(withLanguageInstruction(ASK_INBOX_PROMPT, lang), userContent);
+}
+
+export async function translateSelectedText(
+  text: string,
+  targetLanguage: "en" | "vi",
+): Promise<string> {
+  const trimmed = text.trim().slice(0, 6000);
+  if (!trimmed) return "";
+  return callAi(
+    buildTranslatePrompt(targetLanguage),
+    `<selected_text>${trimmed}</selected_text>`,
+  );
 }
 
 const VALID_CATEGORIES = new Set(["Primary", "Updates", "Promotions", "Social", "Newsletters"]);
@@ -229,10 +266,11 @@ export async function extractTaskFromThread(
   _accountId: string,
   messages: DbMessage[],
 ): Promise<string> {
+  const lang = getI18nLanguage();
   const subject = messages[0]?.subject ?? "No subject";
-  const formatted = messages.map(formatMessageForSummary).join("\n---\n");
+  const formatted = messages.map((m) => formatMessageForSummary(m, lang)).join("\n---\n");
   const combined = `<email_content>Subject: ${subject}\n\n${formatted}</email_content>`.slice(0, 6000);
-  return callAi(EXTRACT_TASK_PROMPT, combined);
+  return callAi(withLanguageInstruction(EXTRACT_TASK_PROMPT, lang, "json"), combined);
 }
 
 export async function testConnection(): Promise<boolean> {

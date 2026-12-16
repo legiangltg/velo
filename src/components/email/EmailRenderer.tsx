@@ -5,7 +5,9 @@ import { stripRemoteImages, hasBlockedImages } from "@/utils/imageBlocker";
 import { addToAllowlist } from "@/services/db/imageAllowlist";
 import { escapeHtml, sanitizeHtml } from "@/utils/sanitize";
 import { useUIStore } from "@/stores/uiStore";
+import { dispatchTextSelection, dispatchClearTextSelection } from "@/components/ai/SelectionTranslator";
 import type { DbAttachment } from "@/services/db/attachments";
+import { useTranslation } from "@/i18n";
 
 interface EmailRendererProps {
   html: string | null;
@@ -28,6 +30,7 @@ export function EmailRenderer({
   messageId,
   inlineAttachments,
 }: EmailRendererProps) {
+  const { t } = useTranslation();
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const observerRef = useRef<ResizeObserver | null>(null);
   const rafRef = useRef<number>(0);
@@ -191,10 +194,38 @@ export function EmailRenderer({
         });
       }
     };
+    // Forward text selection inside the email iframe to SelectionTranslator
+    const checkIframeSelection = () => {
+      const sel = doc.getSelection();
+      const selected = sel?.toString().trim() ?? "";
+      if (selected.length >= 2 && sel && sel.rangeCount > 0) {
+        const rangeRect = sel.getRangeAt(0).getBoundingClientRect();
+        const iframeRect = iframe.getBoundingClientRect();
+        dispatchTextSelection({
+          text: selected,
+          x: iframeRect.left + rangeRect.left + rangeRect.width / 2,
+          y: iframeRect.top + rangeRect.bottom + 8,
+        });
+      }
+    };
+    const handleMouseUp = () => setTimeout(checkIframeSelection, 15);
+    const handleMouseDown = () => dispatchClearTextSelection();
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (e.shiftKey || (e.ctrlKey && e.key.toLowerCase() === "a")) {
+        setTimeout(checkIframeSelection, 15);
+      }
+    };
+
     doc.addEventListener("click", handleClick);
+    doc.addEventListener("mouseup", handleMouseUp);
+    doc.addEventListener("mousedown", handleMouseDown);
+    doc.addEventListener("keyup", handleKeyUp);
 
     return () => {
       doc.removeEventListener("click", handleClick);
+      doc.removeEventListener("mouseup", handleMouseUp);
+      doc.removeEventListener("mousedown", handleMouseDown);
+      doc.removeEventListener("keyup", handleKeyUp);
       observerRef.current?.disconnect();
       cancelAnimationFrame(rafRef.current);
     };
@@ -217,20 +248,20 @@ export function EmailRenderer({
         <div className="flex items-center gap-2 px-3 py-2 mb-2 text-xs bg-bg-tertiary rounded-md border border-border-secondary">
           <ImageOff size={14} className="text-text-tertiary shrink-0" />
           <span className="text-text-secondary">
-            Images hidden to protect your privacy.
+            {t("message.imagesBlocked")}
           </span>
           <button
             onClick={handleLoadImages}
             className="text-accent hover:text-accent-hover font-medium"
           >
-            Load images
+            {t("message.loadImages")}
           </button>
           {senderAddress && accountId && (
             <button
               onClick={handleAlwaysLoad}
               className="text-accent hover:text-accent-hover font-medium"
             >
-              Always load from sender
+              {t("message.alwaysAllowImages")}
             </button>
           )}
         </div>

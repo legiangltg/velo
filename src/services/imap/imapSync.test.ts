@@ -9,6 +9,7 @@ vi.mock("./tauriCommands", () => ({
   imapSearchAllUids: vi.fn(),
   imapSearchFolder: vi.fn(),
   imapDeltaCheck: vi.fn(),
+  imapCloseSession: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock("./imapConfigBuilder", () => ({
   buildImapConfig: vi.fn(() => ({
@@ -888,13 +889,17 @@ describe("imapInitialSync — folder priority, newest-first UIDs, and streaming 
 
     expect(searchedFolders).toEqual(["INBOX", "SENT", "AlphaCustom"]);
     expect(fetchedBatches[0]?.folder).toBe("INBOX");
-    expect(fetchedBatches[0]?.uids).toHaveLength(50);
+    expect(fetchedBatches[0]?.uids).toHaveLength(25);
     expect(fetchedBatches[0]?.uids[0]).toBe(60);
-    expect(fetchedBatches[0]?.uids[49]).toBe(11);
+    expect(fetchedBatches[0]?.uids[24]).toBe(36);
     expect(fetchedBatches[1]?.folder).toBe("INBOX");
-    expect(fetchedBatches[1]?.uids).toHaveLength(10);
-    expect(fetchedBatches[1]?.uids[0]).toBe(10);
-    expect(fetchedBatches[1]?.uids[9]).toBe(1);
+    expect(fetchedBatches[1]?.uids).toHaveLength(25);
+    expect(fetchedBatches[1]?.uids[0]).toBe(35);
+    expect(fetchedBatches[1]?.uids[24]).toBe(11);
+    expect(fetchedBatches[2]?.folder).toBe("INBOX");
+    expect(fetchedBatches[2]?.uids).toHaveLength(10);
+    expect(fetchedBatches[2]?.uids[0]).toBe(10);
+    expect(fetchedBatches[2]?.uids[9]).toBe(1);
     expect(mockSetThreadLabels).toHaveBeenCalledWith("acc-prio", "imap-acc-prio-INBOX-60", ["INBOX", "UNREAD"]);
     expect(mockSetThreadLabels).toHaveBeenCalledWith("acc-prio", "imap-acc-prio-SENT-100", ["SENT", "UNREAD"]);
   });

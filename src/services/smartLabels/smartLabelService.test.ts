@@ -12,6 +12,10 @@ vi.mock("@/services/ai/aiService", () => ({
   classifyThreadsBySmartLabels: vi.fn(),
 }));
 
+vi.mock("@/services/ai/providerManager", () => ({
+  isAiAvailable: vi.fn(() => Promise.resolve(true)),
+}));
+
 import { getEnabledSmartLabelRules } from "@/services/db/smartLabelRules";
 import { messageMatchesFilter } from "@/services/filters/filterEngine";
 import { classifyThreadsBySmartLabels } from "@/services/ai/aiService";

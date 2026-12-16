@@ -5,6 +5,7 @@ import { insertTask, getIncompleteTaskCount } from "@/services/db/tasks";
 import type { TaskPriority } from "@/services/db/tasks";
 import type { DbMessage } from "@/services/db/messages";
 import { useTaskStore } from "@/stores/taskStore";
+import { useTranslation } from "@/i18n";
 
 const PRIORITY_OPTIONS: { value: TaskPriority; label: string; color: string }[] = [
   { value: "none", label: "None", color: "text-text-tertiary" },
@@ -29,6 +30,7 @@ export function AiTaskExtractDialog({
   onClose,
   onCreated,
 }: AiTaskExtractDialogProps) {
+  const { t } = useTranslation();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [title, setTitle] = useState("");
@@ -96,7 +98,7 @@ export function AiTaskExtractDialog({
         <div className="flex items-center justify-between px-5 py-4 border-b border-border-secondary">
           <div className="flex items-center gap-2">
             <Sparkles size={16} className="text-accent" />
-            <h3 className="text-sm font-semibold text-text-primary">Create Task from Email</h3>
+            <h3 className="text-sm font-semibold text-text-primary">{t("ai.taskExtractTitle")}</h3>
           </div>
           <button onClick={onClose} className="p-1 text-text-tertiary hover:text-text-primary">
             <X size={16} />
@@ -108,7 +110,7 @@ export function AiTaskExtractDialog({
           {loading ? (
             <div className="flex flex-col items-center justify-center py-8 gap-3">
               <Loader2 size={24} className="animate-spin text-accent" />
-              <p className="text-sm text-text-secondary">Extracting task from email...</p>
+              <p className="text-sm text-text-secondary">{t("ai.taskAnalyzing")}</p>
             </div>
           ) : error && !title ? (
             <div className="text-center py-8">
@@ -184,7 +186,7 @@ export function AiTaskExtractDialog({
               onClick={onClose}
               className="px-4 py-2 text-sm text-text-secondary hover:text-text-primary transition-colors"
             >
-              Cancel
+              {t("common.cancel")}
             </button>
             <button
               onClick={handleCreate}

@@ -376,6 +376,13 @@ export async function imapStopIdle(accountId: string): Promise<void> {
   return invoke<void>('imap_stop_idle', { accountId });
 }
 
+/**
+ * Close any cached IMAP sync session for the given configuration.
+ */
+export async function imapCloseSession(config: ImapConfig): Promise<void> {
+  return invoke<void>('imap_close_session', { config });
+}
+
 // ---------- SMTP commands ----------
 
 /**

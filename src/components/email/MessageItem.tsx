@@ -5,7 +5,7 @@ import { InlineAttachmentPreview } from "./InlineAttachmentPreview";
 import { AttachmentList, getAttachmentsForMessage } from "./AttachmentList";
 import type { DbMessage } from "@/services/db/messages";
 import type { DbAttachment } from "@/services/db/attachments";
-import { MailMinus } from "lucide-react";
+import { MailMinus, Split, Trash2 } from "lucide-react";
 import { AuthBadge } from "./AuthBadge";
 import { AuthWarningBanner } from "./AuthWarningBanner";
 import { useTranslation } from "@/i18n";
@@ -19,11 +19,15 @@ interface MessageItemProps {
   accountId?: string;
   threadId?: string;
   isSpam?: boolean;
+  isTrashView?: boolean;
+  totalMessages?: number;
   focused?: boolean;
   onContextMenu?: (e: React.MouseEvent) => void;
+  onUngroup?: (messageId: string) => void;
+  onDeleteMessage?: (messageId: string) => void;
 }
 
-export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(function MessageItem({ message, isLast, defaultExpanded, blockImages, senderAllowlisted, accountId, threadId, isSpam, focused, onContextMenu }, ref) {
+export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(function MessageItem({ message, isLast, defaultExpanded, blockImages, senderAllowlisted, accountId, threadId, isSpam, isTrashView = false, totalMessages = 1, focused, onContextMenu, onUngroup, onDeleteMessage }, ref) {
   const { t } = useTranslation();
   const initialExpanded = defaultExpanded ?? isLast;
   const [expanded, setExpanded] = useState(initialExpanded);
@@ -92,11 +96,19 @@ export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(fun
   return (
     <div ref={ref} className={`border-b border-border-secondary last:border-b-0 ${isSpam ? "bg-red-500/8 dark:bg-red-500/10" : ""} ${focused ? "ring-2 ring-inset ring-accent/50" : ""}`} onContextMenu={onContextMenu}>
       {/* Header — always visible, click to expand/collapse */}
-      <button
+      <div
+        role="button"
+        tabIndex={0}
         onClick={handleToggle}
-        className="w-full text-left px-4 py-3 hover:bg-bg-hover transition-colors"
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            handleToggle();
+          }
+        }}
+        className="w-full text-left px-4 py-3 hover:bg-bg-hover transition-colors cursor-pointer"
       >
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <div className="w-7 h-7 rounded-full bg-accent/20 text-accent flex items-center justify-center shrink-0 text-xs font-medium">
               {fromDisplay[0]?.toUpperCase()}
@@ -113,9 +125,39 @@ export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(fun
               )}
             </div>
           </div>
-          <span className="text-xs text-text-tertiary whitespace-nowrap shrink-0 ml-2">
-            {formatFullDate(message.date)}
-          </span>
+          <div className="flex items-center gap-1 shrink-0 ml-2">
+            {totalMessages > 1 && onUngroup && !isTrashView && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onUngroup(message.id);
+                }}
+                className="p-1 rounded hover:bg-bg-tertiary text-text-tertiary hover:text-text-primary transition-colors"
+                title={t("message.ungroup")}
+                aria-label={t("message.ungroup")}
+              >
+                <Split size={13} />
+              </button>
+            )}
+            {totalMessages > 1 && onDeleteMessage && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDeleteMessage(message.id);
+                }}
+                className="p-1 rounded hover:bg-red-500/15 text-text-tertiary hover:text-red-500 transition-colors"
+                title={isTrashView ? t("message.deleteOnePermanent") : t("message.deleteOne")}
+                aria-label={isTrashView ? t("message.deleteOnePermanent") : t("message.deleteOne")}
+              >
+                <Trash2 size={13} />
+              </button>
+            )}
+            <span className="text-xs text-text-tertiary whitespace-nowrap">
+              {formatFullDate(message.date)}
+            </span>
+          </div>
         </div>
         {expanded && (message.to_addresses || message.cc_addresses || message.bcc_addresses) && (
           <div className="mt-1.5 space-y-0.5 text-xs text-text-tertiary">
@@ -136,7 +178,7 @@ export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(fun
             )}
           </div>
         )}
-      </button>
+      </div>
 
       {/* Body — shown when expanded and image setting resolved */}
       {expanded && (
@@ -250,13 +292,12 @@ function UnsubscribeLink({
     <button
       onClick={handleClick}
       disabled={status === "loading" || status === "done"}
-      className={`flex items-center gap-1 text-xs mb-2 transition-colors ${
-        status === "done"
-          ? "text-success"
-          : status === "failed"
-            ? "text-danger"
-            : "text-text-tertiary hover:text-text-secondary"
-      }`}
+      className={`flex items-center gap-1 text-xs mb-2 transition-colors ${status === "done"
+        ? "text-success"
+        : status === "failed"
+          ? "text-danger"
+          : "text-text-tertiary hover:text-text-secondary"
+        }`}
     >
       <MailMinus size={12} />
       {status === "loading" && t("action.unsubscribing")}

@@ -1,6 +1,7 @@
 import { extractTaskFromThread as aiExtract } from "./aiService";
 import type { DbMessage } from "@/services/db/messages";
 import type { TaskPriority } from "@/services/db/tasks";
+import { translate } from "@/i18n";
 
 export interface ExtractedTask {
   title: string;
@@ -38,7 +39,7 @@ export async function extractTask(
     return {
       title: (typeof parsed.title === "string" && parsed.title.trim())
         ? parsed.title.trim()
-        : `Follow up on: ${subject}`,
+        : translate("ai.taskFallbackSubject", { subject }),
       description: typeof parsed.description === "string" ? parsed.description : null,
       dueDate: typeof parsed.dueDate === "number" ? parsed.dueDate : null,
       priority: VALID_PRIORITIES.has(parsed.priority as TaskPriority)
@@ -49,7 +50,7 @@ export async function extractTask(
     // Fallback if parsing fails
     const subject = messages[0]?.subject ?? "Email task";
     return {
-      title: `Follow up on: ${subject}`,
+      title: translate("ai.taskFallbackSubject", { subject }),
       description: null,
       dueDate: null,
       priority: "medium",

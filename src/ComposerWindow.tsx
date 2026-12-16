@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
 import { Composer } from "./components/composer/Composer";
 import { UndoSendToast } from "./components/composer/UndoSendToast";
+import { SelectionTranslator } from "./components/ai/SelectionTranslator";
 import { useAccountStore } from "./stores/accountStore";
 import { useComposerStore } from "./stores/composerStore";
 import { useUIStore } from "./stores/uiStore";
+import { hydrateWindowLanguage } from "./hooks/useSyncWindowLanguage";
 import { runMigrations } from "./services/db/migrations";
 import { getAllAccounts } from "./services/db/accounts";
 import { getSetting } from "./services/db/settings";
@@ -42,6 +44,9 @@ export default function ComposerWindow() {
         if (savedColorTheme && COLOR_THEMES.some((t) => t.id === savedColorTheme)) {
           setColorTheme(savedColorTheme as ColorThemeId);
         }
+
+        // Restore UI & AI language before rendering Composer
+        await hydrateWindowLanguage();
 
         // Load accounts into store
         const dbAccounts = await getAllAccounts();
@@ -106,6 +111,12 @@ export default function ComposerWindow() {
     }
 
     init();
+
+    const handleFocus = () => {
+      hydrateWindowLanguage().catch(() => {});
+    };
+    window.addEventListener("focus", handleFocus);
+    return () => window.removeEventListener("focus", handleFocus);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- store setters are stable references
   }, []);
 
@@ -189,6 +200,7 @@ export default function ComposerWindow() {
     <div className="flex flex-col h-screen bg-bg-primary text-text-primary">
       <Composer />
       <UndoSendToast />
+      <SelectionTranslator />
     </div>
   );
 }

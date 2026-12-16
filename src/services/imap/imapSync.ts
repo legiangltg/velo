@@ -6,6 +6,7 @@ import {
   imapFetchNewUids,
   imapSearchFolder,
   imapDeltaCheck,
+  imapCloseSession,
 } from "./tauriCommands";
 import { buildImapConfig } from "./imapConfigBuilder";
 import { ensureFreshToken } from "../oauth/oauthTokenManager";
@@ -52,7 +53,7 @@ import { getPendingOpsForResource } from "../db/pendingOperations";
 
 const BATCH_SIZE = 50;
 /** Number of messages to fetch per IPC call during initial sync. */
-const CHUNK_SIZE = 50;
+const CHUNK_SIZE = 25;
 /** Number of thread groups to process per transaction in Phase 4. */
 const THREAD_BATCH_SIZE = 100;
 
@@ -66,8 +67,18 @@ const CIRCUIT_BREAKER_THRESHOLD = 3;
 const CIRCUIT_BREAKER_DELAY_MS = 15_000;
 /** After this many consecutive failures, skip remaining folders entirely. */
 const CIRCUIT_BREAKER_MAX_FAILURES = 5;
-/** Delay (ms) between folder syncs during initial sync to avoid connection bursts. */
-const INTER_FOLDER_DELAY_MS = 1_000;
+/** Delay (ms) between folder syncs during initial sync. */
+const INTER_FOLDER_DELAY_MS = 200;
+
+async function closeImapPoolSession(config: ImapConfig): Promise<void> {
+  try {
+    if (typeof imapCloseSession === "function") {
+      await imapCloseSession(config);
+    }
+  } catch {
+    // Ignore session cleanup errors or partial Vitest mocks
+  }
+}
 
 export function isConnectionError(err: unknown): boolean {
   const msg = String(err).toLowerCase();
@@ -135,35 +146,54 @@ async function fetchUidChunkWithFallback(
     const chunkResult = await imapFetchMessages(config, folderRawPath, chunkUids);
     fetchedMessages.push(...chunkResult.messages);
   } catch (chunkErr) {
-    if (isConnectionError(chunkErr)) {
-      console.warn(`[imapSync] Chunk fetch failed in ${folderDisplayName}, retrying in 2s:`, chunkErr);
-      await delay(2_000);
-      try {
-        if (account && account.auth_method === "oauth2") {
-          config.password = await ensureFreshToken(account);
+    if (chunkUids.length <= 10) {
+      if (isConnectionError(chunkErr)) {
+        console.warn(`[imapSync] Small chunk fetch failed in ${folderDisplayName}, retrying in 1s:`, chunkErr);
+        await delay(1_000);
+        try {
+          if (account && account.auth_method === "oauth2") {
+            config.password = await ensureFreshToken(account);
+          }
+          const retryResult = await imapFetchMessages(config, folderRawPath, chunkUids);
+          fetchedMessages.push(...retryResult.messages);
+        } catch (retryErr) {
+          failedChunks++;
+          console.error(`[imapSync] Chunk retry failed in ${folderDisplayName}:`, retryErr);
         }
-        const retryResult = await imapFetchMessages(config, folderRawPath, chunkUids);
-        fetchedMessages.push(...retryResult.messages);
-      } catch (retryErr) {
-        console.error(`[imapSync] Chunk retry failed in ${folderDisplayName}:`, retryErr);
+      } else {
+        failedChunks++;
+        console.error(`[imapSync] Failed to fetch chunk in ${folderDisplayName}:`, chunkErr);
       }
-    } else {
-      console.error(`[imapSync] Failed to fetch chunk in ${folderDisplayName}:`, chunkErr);
+      return { messages: fetchedMessages, failedChunks };
     }
 
-    if (fetchedMessages.length === 0 && chunkUids.length > 10) {
-      for (let sub = 0; sub < chunkUids.length; sub += 10) {
-        const subUids = chunkUids.slice(sub, sub + 10);
-        try {
-          const subRes = await imapFetchMessages(config, folderRawPath, subUids);
-          fetchedMessages.push(...subRes.messages);
-        } catch (subErr) {
-          failedChunks++;
-          console.error(`[imapSync] Sub-chunk fetch failed in ${folderDisplayName}:`, subErr);
-        }
+    // For larger chunks, split straight into 10-UID sub-chunks instead of repeating
+    // the full chunk timeout, and abort early if consecutive sub-chunks fail.
+    console.warn(`[imapSync] Chunk (${chunkUids.length} UIDs) failed in ${folderDisplayName}, falling back to 10-UID sub-chunks:`, chunkErr);
+    if (isConnectionError(chunkErr)) {
+      await delay(1_000);
+      if (account && account.auth_method === "oauth2") {
+        config.password = await ensureFreshToken(account);
       }
-    } else if (fetchedMessages.length === 0) {
-      failedChunks++;
+    }
+
+    let consecutiveSubFailures = 0;
+    for (let sub = 0; sub < chunkUids.length; sub += 10) {
+      if (consecutiveSubFailures >= 2) {
+        failedChunks += Math.ceil((chunkUids.length - sub) / 10);
+        console.warn(`[imapSync] Stopping remaining sub-chunks in ${folderDisplayName} after 2 consecutive failures`);
+        break;
+      }
+      const subUids = chunkUids.slice(sub, sub + 10);
+      try {
+        const subRes = await imapFetchMessages(config, folderRawPath, subUids);
+        fetchedMessages.push(...subRes.messages);
+        consecutiveSubFailures = 0;
+      } catch (subErr) {
+        failedChunks++;
+        consecutiveSubFailures++;
+        console.error(`[imapSync] Sub-chunk fetch failed in ${folderDisplayName}:`, subErr);
+      }
     }
   }
 
@@ -989,6 +1019,7 @@ export async function imapInitialSync(
 
   // If no messages were stored and every folder failed, propagate the error
   if (storedCount === 0 && folderErrors.length > 0) {
+    await closeImapPoolSession(config);
     throw new Error(`All folders failed to sync: ${folderErrors[0]}`);
   }
 
@@ -1124,6 +1155,7 @@ export async function imapInitialSync(
     total: storedCount,
   });
 
+  await closeImapPoolSession(config);
   return { messages: [] };
 }
 
@@ -1420,10 +1452,12 @@ export async function imapDeltaSync(accountId: string, daysBack = 365): Promise<
 
   // If no new messages found and every folder errored, propagate the error
   if (allThreadable.length === 0 && deltaFolderErrors.length > 0) {
+    await closeImapPoolSession(config);
     throw new Error(`All folders failed to sync: ${deltaFolderErrors[0]}`);
   }
 
   if (allThreadable.length === 0) {
+    await closeImapPoolSession(config);
     return { messages: [] };
   }
 
@@ -1515,6 +1549,7 @@ export async function imapDeltaSync(accountId: string, daysBack = 365): Promise<
 
   // Update sync state timestamp
   await updateAccountSyncState(accountId, `imap-synced-${Date.now()}`);
+  await closeImapPoolSession(config);
 
   return { messages: storedMessages };
 }
@@ -1694,20 +1729,24 @@ export async function imapSyncPeriod(
     }
   };
 
-  // Pass 1: Prioritize missing emails across all folders
-  await runTasksPass(missingTasks);
-  if (missingTasks.length > 0) {
-    await deleteEmptyThreadsForAccount(accountId);
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new Event("velo-sync-done"));
-      window.dispatchEvent(new Event("velo-counts-changed"));
+  try {
+    // Pass 1: Prioritize missing emails across all folders
+    await runTasksPass(missingTasks);
+    if (missingTasks.length > 0) {
+      await deleteEmptyThreadsForAccount(accountId);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("velo-sync-done"));
+        window.dispatchEvent(new Event("velo-counts-changed"));
+      }
     }
-  }
 
-  // Pass 2: Re-sync already-existing emails for this period after missing ones finish
-  await runTasksPass(existingTasks);
-  if (existingTasks.length > 0) {
-    await deleteEmptyThreadsForAccount(accountId);
+    // Pass 2: Re-sync already-existing emails for this period after missing ones finish
+    await runTasksPass(existingTasks);
+    if (existingTasks.length > 0) {
+      await deleteEmptyThreadsForAccount(accountId);
+    }
+  } finally {
+    await closeImapPoolSession(config);
   }
 
   onProgress?.({
@@ -1737,111 +1776,115 @@ export async function imapSyncFolderMissing(
     account.auth_method === "oauth2" ? await ensureFreshToken(account) : undefined;
   const config = buildImapConfig(account, accessToken);
 
-  const allFolders = await imapListFolders(config);
-  const folder = allFolders.find((f) => f.raw_path === folderRawPath || f.path === folderRawPath);
-  const displayPath = folder?.path ?? folderRawPath;
-  const mapping = folder
-    ? mapFolderToLabel(folder)
-    : { labelId: `folder-${folderRawPath}`, labelName: folderRawPath, type: "user" };
+  try {
+    const allFolders = await imapListFolders(config);
+    const folder = allFolders.find((f) => f.raw_path === folderRawPath || f.path === folderRawPath);
+    const displayPath = folder?.path ?? folderRawPath;
+    const mapping = folder
+      ? mapFolderToLabel(folder)
+      : { labelId: `folder-${folderRawPath}`, labelName: folderRawPath, type: "user" };
 
-  const searchResult = await imapSearchFolder(config, folderRawPath, null);
-  const existingSyncStates = (await getAllFolderSyncStates(accountId)) ?? [];
-  const savedState = existingSyncStates.find((s) => s.folder_path === folderRawPath);
-  const uidvalidityUnchanged =
-    !savedState ||
-    savedState.uidvalidity === null ||
-    savedState.uidvalidity === searchResult.folder_status.uidvalidity;
+    const searchResult = await imapSearchFolder(config, folderRawPath, null);
+    const existingSyncStates = (await getAllFolderSyncStates(accountId)) ?? [];
+    const savedState = existingSyncStates.find((s) => s.folder_path === folderRawPath);
+    const uidvalidityUnchanged =
+      !savedState ||
+      savedState.uidvalidity === null ||
+      savedState.uidvalidity === searchResult.folder_status.uidvalidity;
 
-  const syncedUids =
-    uidvalidityUnchanged && typeof getSyncedImapUidsForFolder === "function"
-      ? await getSyncedImapUidsForFolder(accountId, folderRawPath)
-      : [];
-  const syncedSet = new Set(syncedUids);
-  const missingUids = [...searchResult.uids].reverse().filter((uid) => !syncedSet.has(uid));
+    const syncedUids =
+      uidvalidityUnchanged && typeof getSyncedImapUidsForFolder === "function"
+        ? await getSyncedImapUidsForFolder(accountId, folderRawPath)
+        : [];
+    const syncedSet = new Set(syncedUids);
+    const missingUids = [...searchResult.uids].reverse().filter((uid) => !syncedSet.has(uid));
 
-  if (missingUids.length === 0) {
-    onProgress?.({ phase: "done", current: 0, total: 0 });
-    return { fetched: 0 };
-  }
+    if (missingUids.length === 0) {
+      onProgress?.({ phase: "done", current: 0, total: 0 });
+      return { fetched: 0 };
+    }
 
-  const passParsed = new Map<string, ParsedMessage>();
-  const passThreadable: ThreadableMessage[] = [];
-  const passImapMsgs = new Map<string, ImapMessage>();
-  const passLabelsByRfcId = new Map<string, Set<string>>();
+    const passParsed = new Map<string, ParsedMessage>();
+    const passThreadable: ThreadableMessage[] = [];
+    const passImapMsgs = new Map<string, ImapMessage>();
+    const passLabelsByRfcId = new Map<string, Set<string>>();
 
-  let processed = 0;
-  let failedChunks = 0;
-  let maxUid = savedState?.last_uid ?? 0;
+    let processed = 0;
+    let failedChunks = 0;
+    let maxUid = savedState?.last_uid ?? 0;
 
-  for (let chunkStart = 0; chunkStart < missingUids.length; chunkStart += CHUNK_SIZE) {
-    const chunkUids = missingUids.slice(chunkStart, chunkStart + CHUNK_SIZE);
-    const { messages, failedChunks: chunkFailures } = await fetchUidChunkWithFallback(
-      config,
-      account,
-      folderRawPath,
-      displayPath,
-      chunkUids,
-    );
-    failedChunks += chunkFailures;
-
-    for (const msg of messages) {
-      if (msg.uid > maxUid) maxUid = msg.uid;
-      const { parsed, threadable } = imapMessageToParsedMessage(
-        msg,
-        accountId,
-        mapping.labelId,
+    for (let chunkStart = 0; chunkStart < missingUids.length; chunkStart += CHUNK_SIZE) {
+      const chunkUids = missingUids.slice(chunkStart, chunkStart + CHUNK_SIZE);
+      const { messages, failedChunks: chunkFailures } = await fetchUidChunkWithFallback(
+        config,
+        account,
+        folderRawPath,
+        displayPath,
+        chunkUids,
       );
-      passParsed.set(parsed.id, parsed);
-      passThreadable.push(threadable);
-      passImapMsgs.set(parsed.id, msg);
+      failedChunks += chunkFailures;
 
-      let labelSet = passLabelsByRfcId.get(threadable.messageId);
-      if (!labelSet) {
-        labelSet = new Set();
-        passLabelsByRfcId.set(threadable.messageId, labelSet);
+      for (const msg of messages) {
+        if (msg.uid > maxUid) maxUid = msg.uid;
+        const { parsed, threadable } = imapMessageToParsedMessage(
+          msg,
+          accountId,
+          mapping.labelId,
+        );
+        passParsed.set(parsed.id, parsed);
+        passThreadable.push(threadable);
+        passImapMsgs.set(parsed.id, msg);
+
+        let labelSet = passLabelsByRfcId.get(threadable.messageId);
+        if (!labelSet) {
+          labelSet = new Set();
+          passLabelsByRfcId.set(threadable.messageId, labelSet);
+        }
+        for (const lid of parsed.labelIds) labelSet.add(lid);
       }
-      for (const lid of parsed.labelIds) labelSet.add(lid);
+
+      processed += chunkUids.length;
+      onProgress?.({
+        phase: "messages",
+        current: processed,
+        total: missingUids.length,
+        folder: displayPath,
+      });
     }
 
-    processed += chunkUids.length;
-    onProgress?.({
-      phase: "messages",
-      current: processed,
-      total: missingUids.length,
-      folder: displayPath,
-    });
-  }
-
-  if (passThreadable.length > 0) {
-    const threadGroups = buildScopedThreads(
-      passThreadable,
-      (id) => passParsed.get(id)?.labelIds ?? [],
-    );
-    await storeThreadsAndMessages(
-      accountId,
-      threadGroups,
-      passParsed,
-      passImapMsgs,
-      passLabelsByRfcId,
-    );
-    await deleteEmptyThreadsForAccount(accountId);
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new Event("velo-sync-done"));
-      window.dispatchEvent(new Event("velo-counts-changed"));
+    if (passThreadable.length > 0) {
+      const threadGroups = buildScopedThreads(
+        passThreadable,
+        (id) => passParsed.get(id)?.labelIds ?? [],
+      );
+      await storeThreadsAndMessages(
+        accountId,
+        threadGroups,
+        passParsed,
+        passImapMsgs,
+        passLabelsByRfcId,
+      );
+      await deleteEmptyThreadsForAccount(accountId);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("velo-sync-done"));
+        window.dispatchEvent(new Event("velo-counts-changed"));
+      }
     }
-  }
 
-  if (failedChunks === 0 && maxUid > 0) {
-    await upsertFolderSyncState({
-      account_id: accountId,
-      folder_path: folderRawPath,
-      uidvalidity: searchResult.folder_status.uidvalidity,
-      last_uid: maxUid,
-      modseq: null,
-      last_sync_at: Math.floor(Date.now() / 1000),
-    });
-  }
+    if (failedChunks === 0 && maxUid > 0) {
+      await upsertFolderSyncState({
+        account_id: accountId,
+        folder_path: folderRawPath,
+        uidvalidity: searchResult.folder_status.uidvalidity,
+        last_uid: maxUid,
+        modseq: null,
+        last_sync_at: Math.floor(Date.now() / 1000),
+      });
+    }
 
-  onProgress?.({ phase: "done", current: passThreadable.length, total: missingUids.length });
-  return { fetched: passThreadable.length };
+    onProgress?.({ phase: "done", current: passThreadable.length, total: missingUids.length });
+    return { fetched: passThreadable.length };
+  } finally {
+    await closeImapPoolSession(config);
+  }
 }

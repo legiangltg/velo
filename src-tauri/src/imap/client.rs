@@ -199,6 +199,30 @@ async fn connect_inner(config: &ImapConfig) -> Result<ImapSession, String> {
         ))?
 }
 
+/// Returns true if a decoded IMAP folder path is an Exchange/Outlook non-mail PIM
+/// or diagnostic folder that should not be queried with STATUS or synced as mail.
+pub(crate) fn is_non_mail_exchange_folder(path: &str) -> bool {
+    let lower = path.trim().to_lowercase();
+    let is_prefix = |name: &str| {
+        lower == name
+            || lower.starts_with(&format!("{name}/"))
+            || lower.starts_with(&format!("{name} ("))
+    };
+    lower.starts_with("sync issues")
+        || is_prefix("calendar")
+        || is_prefix("contacts")
+        || is_prefix("tasks")
+        || is_prefix("notes")
+        || is_prefix("journal")
+        || is_prefix("rss feeds")
+        || is_prefix("externalcontacts")
+        || is_prefix("personmetadata")
+        || is_prefix("suggested contacts")
+        || is_prefix("social activity notifications")
+        || is_prefix("yammer root")
+        || is_prefix("outbox")
+}
+
 /// List all IMAP folders/mailboxes.
 pub async fn list_folders(session: &mut ImapSession) -> Result<Vec<ImapFolder>, String> {
     let names_stream = tokio::time::timeout(IMAP_CMD_TIMEOUT, session.list(Some(""), Some("*")))
@@ -230,13 +254,25 @@ pub async fn list_folders(session: &mut ImapSession) -> Result<Vec<ImapFolder>, 
         // Detect special-use from attributes (RFC 6154)
         let special_use = detect_special_use(name);
 
+        let is_noselect = name
+            .attributes()
+            .iter()
+            .any(|attr| matches!(attr, async_imap::types::NameAttribute::NoSelect));
+
+        // Skip STATUS on \Noselect container folders or non-mail Exchange PIM folders
+        let skip_status = is_noselect || (special_use.is_none() && is_non_mail_exchange_folder(&path));
+
         // Get message counts via STATUS — use raw_path for IMAP commands
-        let (exists, unseen) = match tokio::time::timeout(
-            IMAP_CMD_TIMEOUT,
-            session.status(&raw_path, "(MESSAGES UNSEEN)"),
-        ).await {
-            Ok(Ok(mailbox)) => (mailbox.exists, mailbox.unseen.unwrap_or(0)),
-            _ => (0, 0),
+        let (exists, unseen) = if skip_status {
+            (0, 0)
+        } else {
+            match tokio::time::timeout(
+                IMAP_CMD_TIMEOUT,
+                session.status(&raw_path, "(MESSAGES UNSEEN)"),
+            ).await {
+                Ok(Ok(mailbox)) => (mailbox.exists, mailbox.unseen.unwrap_or(0)),
+                _ => (0, 0),
+            }
         };
 
         folders.push(ImapFolder {
@@ -757,23 +793,77 @@ pub async fn fetch_attachment(
         .get(target_part_idx)
         .ok_or_else(|| format!("Part index {target_part_idx} out of range for UID {uid}"))?;
 
-    // Extract the decoded binary content from the part
-    let data = match &part.body {
-        mail_parser::PartType::Binary(data) | mail_parser::PartType::InlineBinary(data) => {
-            data.as_ref().to_vec()
+    // Extract the decoded binary content from the part (handling encoding recovery)
+    let data = extract_part_bytes(raw, part).map_err(|msg| {
+        if msg.contains("multipart") {
+            format!("Part {part_id} is a multipart container, not a leaf part")
+        } else {
+            msg
         }
-        mail_parser::PartType::Text(text) => text.as_bytes().to_vec(),
-        mail_parser::PartType::Html(html) => html.as_bytes().to_vec(),
-        mail_parser::PartType::Message(msg) => {
-            // Nested message — encode the raw bytes
-            msg.raw_message.as_ref().to_vec()
-        }
-        mail_parser::PartType::Multipart(_) => {
-            return Err(format!("Part {part_id} is a multipart container, not a leaf part"));
-        }
-    };
+    })?;
 
     Ok(base64::engine::general_purpose::STANDARD.encode(&data))
+}
+
+fn part_transfer_encoding<'a>(part: &'a mail_parser::MessagePart<'a>) -> Option<&'a str> {
+    for header in &part.headers {
+        if header.name == mail_parser::HeaderName::ContentTransferEncoding {
+            if let mail_parser::HeaderValue::Text(val) = &header.value {
+                return Some(val.as_ref().trim());
+            }
+        }
+    }
+    None
+}
+
+fn decode_base64_lenient(input: &[u8]) -> Result<Vec<u8>, base64::DecodeError> {
+    let cleaned: Vec<u8> = input
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    let engine = base64::engine::GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        base64::engine::GeneralPurposeConfig::new()
+            .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+    );
+    engine.decode(&cleaned)
+}
+
+/// Extract raw decoded bytes from a MIME part.
+/// Recovers original binary payloads when `mail_parser` hits `is_encoding_problem`
+/// (which falls back to un-decoded raw text in `PartType::Text`) or when a
+/// base64-encoded binary attachment is parsed as `PartType::Text` via UTF-8 lossy.
+fn extract_part_bytes(raw: &[u8], part: &mail_parser::MessagePart<'_>) -> Result<Vec<u8>, String> {
+    let cte_is_base64 = part_transfer_encoding(part)
+        .map(|v| v.eq_ignore_ascii_case("base64"))
+        .unwrap_or(false);
+    let has_raw_slice = part.offset_body < part.offset_end && part.offset_end <= raw.len();
+
+    if has_raw_slice && cte_is_base64 {
+        if let Ok(decoded) = decode_base64_lenient(&raw[part.offset_body..part.offset_end]) {
+            return Ok(decoded);
+        }
+    }
+
+    if has_raw_slice
+        && (part.is_encoding_problem
+            || matches!(&part.body, mail_parser::PartType::Text(t) if part.encoding == mail_parser::Encoding::None && t.contains('\u{FFFD}')))
+    {
+        return Ok(raw[part.offset_body..part.offset_end].to_vec());
+    }
+
+    match &part.body {
+        mail_parser::PartType::Binary(data) | mail_parser::PartType::InlineBinary(data) => {
+            Ok(data.as_ref().to_vec())
+        }
+        mail_parser::PartType::Text(text) => Ok(text.as_bytes().to_vec()),
+        mail_parser::PartType::Html(html) => Ok(html.as_bytes().to_vec()),
+        mail_parser::PartType::Message(msg) => Ok(msg.raw_message.as_ref().to_vec()),
+        mail_parser::PartType::Multipart(_) => {
+            Err("Part is a multipart container, not a leaf part".to_string())
+        }
+    }
 }
 
 /// Fetch the raw RFC822 source of a single message by UID.
@@ -1401,8 +1491,13 @@ async fn raw_parse_fetch_responses(
                     // Still need to consume any literal
                     if let Some(literal_size) = extract_literal_size(&line) {
                         let mut discard = vec![0u8; literal_size];
-                        reader.read_exact(&mut discard).await
-                            .map_err(|e| format!("discard literal: {e}"))?;
+                        tokio::time::timeout(
+                            IMAP_FETCH_TIMEOUT,
+                            reader.read_exact(&mut discard),
+                        )
+                        .await
+                        .map_err(|_| "discard literal timed out".to_string())?
+                        .map_err(|e| format!("discard literal: {e}"))?;
                     }
                     continue;
                 }
@@ -1418,14 +1513,23 @@ async fn raw_parse_fetch_responses(
 
                 // Check for literal: {size}
                 if let Some(literal_size) = extract_literal_size(&line) {
-                    // Read exactly `literal_size` bytes
+                    // Read exactly `literal_size` bytes with timeout
                     let mut body = vec![0u8; literal_size];
-                    reader.read_exact(&mut body).await
-                        .map_err(|e| format!("read literal for UID {uid}: {e}"))?;
+                    tokio::time::timeout(
+                        IMAP_FETCH_TIMEOUT,
+                        reader.read_exact(&mut body),
+                    )
+                    .await
+                    .map_err(|_| format!("read literal for UID {uid} timed out"))?
+                    .map_err(|e| format!("read literal for UID {uid}: {e}"))?;
 
                     // Read the closing ")\r\n" after the literal
                     let mut closing = String::new();
-                    let _ = reader.read_line(&mut closing).await;
+                    let _ = tokio::time::timeout(
+                        IMAP_CMD_TIMEOUT,
+                        reader.read_line(&mut closing),
+                    )
+                    .await;
 
                     messages.push(RawFetchedMessage {
                         uid,
@@ -1836,6 +1940,9 @@ fn parse_message(
                 })
                 .unwrap_or_else(|| "application/octet-stream".to_string());
 
+            let decoded_size = extract_part_bytes(raw, att)
+                .map(|bytes| bytes.len())
+                .unwrap_or_else(|_| att.len()) as u32;
             Some(ImapAttachment {
                 part_id: section,
                 filename: att
@@ -1843,7 +1950,7 @@ fn parse_message(
                     .unwrap_or("attachment")
                     .to_string(),
                 mime_type,
-                size: att.len() as u32,
+                size: decoded_size,
                 content_id: att.content_id().map(|s| s.to_string()),
                 is_inline: att.content_disposition().map_or(false, |cd| cd.is_inline()),
             })
@@ -2063,6 +2170,128 @@ pub async fn delete_folder(
         .map_err(|_| format!("DELETE {raw_path} timed out after {}s — check your server settings or network connection", IMAP_CMD_TIMEOUT.as_secs()))?
         .map_err(|e| format!("DELETE {raw_path} failed: {e}"))?;
     Ok(())
+}
+
+struct CachedImapSession {
+    password: String,
+    session: ImapSession,
+    last_used: tokio::time::Instant,
+}
+
+const SESSION_MAX_IDLE: Duration = Duration::from_secs(240);
+
+/// Reuses authenticated IMAP sessions across sequential sync commands
+/// (`list_folders`, `search_folder`, `fetch_messages`, etc.) to avoid
+/// repeating TCP+TLS+XOAUTH2 handshakes and hitting server auth throttling.
+pub struct ImapSessionPool {
+    entries: tokio::sync::Mutex<
+        std::collections::HashMap<
+            String,
+            std::sync::Arc<tokio::sync::Mutex<Option<CachedImapSession>>>,
+        >,
+    >,
+}
+
+impl ImapSessionPool {
+    pub fn new() -> Self {
+        Self {
+            entries: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn key_for(config: &ImapConfig) -> String {
+        format!(
+            "{}|{}|{}|{}|{}",
+            config.host, config.port, config.security, config.username, config.auth_method
+        )
+    }
+
+    async fn slot_for(
+        &self,
+        config: &ImapConfig,
+    ) -> std::sync::Arc<tokio::sync::Mutex<Option<CachedImapSession>>> {
+        let key = Self::key_for(config);
+        let mut guard = self.entries.lock().await;
+        guard
+            .entry(key)
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(None)))
+            .clone()
+    }
+
+    /// Execute an IMAP operation using a cached session if valid, reconnecting
+    /// once on a stale-connection failure, and returning the healthy session to
+    /// the pool when done.
+    pub async fn with_session<F, T>(&self, config: &ImapConfig, mut op: F) -> Result<T, String>
+    where
+        F: for<'a> FnMut(
+            &'a mut ImapSession,
+        ) -> futures::future::BoxFuture<'a, Result<T, String>>,
+    {
+        let slot = self.slot_for(config).await;
+        let mut slot_guard = slot.lock().await;
+
+        let mut cached = slot_guard.take();
+        if let Some(ref entry) = cached {
+            if entry.password != config.password || entry.last_used.elapsed() > SESSION_MAX_IDLE {
+                if let Some(mut stale) = cached.take() {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), stale.session.logout()).await;
+                }
+            }
+        }
+
+        let (mut session, was_cached) = match cached {
+            Some(entry) => (entry.session, true),
+            None => (connect(config).await?, false),
+        };
+
+        match op(&mut session).await {
+            Ok(result) => {
+                *slot_guard = Some(CachedImapSession {
+                    password: config.password.clone(),
+                    session,
+                    last_used: tokio::time::Instant::now(),
+                });
+                Ok(result)
+            }
+            Err(err) => {
+                // Always discard the broken/errored session cleanly
+                drop(session);
+                if err.starts_with("ASYNC_IMAP_EMPTY:") || !was_cached {
+                    return Err(err);
+                }
+
+                // Cached session may have been dropped by server idle timeout — retry once with a fresh connection
+                log::info!(
+                    "[ImapSessionPool] Cached session error ({err}), reconnecting fresh for {}",
+                    config.username
+                );
+                let mut fresh = connect(config).await?;
+                match op(&mut fresh).await {
+                    Ok(result) => {
+                        *slot_guard = Some(CachedImapSession {
+                            password: config.password.clone(),
+                            session: fresh,
+                            last_used: tokio::time::Instant::now(),
+                        });
+                        Ok(result)
+                    }
+                    Err(retry_err) => {
+                        let _ = tokio::time::timeout(Duration::from_secs(5), fresh.logout()).await;
+                        Err(retry_err)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Close and remove any cached session for `config`.
+    pub async fn close_session(&self, config: &ImapConfig) {
+        let slot = self.slot_for(config).await;
+        let mut slot_guard = slot.lock().await;
+        if let Some(mut entry) = slot_guard.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), entry.session.logout()).await;
+        }
+    }
 }
 
 /// Manages persistent IMAP IDLE background watchers keyed by account ID.
@@ -2385,5 +2614,57 @@ mod tests {
             build_renamed_folder_paths("INBOX.Old", "New"),
             ("INBOX.New".to_string(), "INBOX.New".to_string(), "New".to_string())
         );
+    }
+
+    #[test]
+    fn test_is_non_mail_exchange_folder() {
+        assert!(is_non_mail_exchange_folder("Calendar"));
+        assert!(is_non_mail_exchange_folder("Calendar/Birthdays"));
+        assert!(is_non_mail_exchange_folder("Calendar (This computer only)"));
+        assert!(is_non_mail_exchange_folder("Contacts"));
+        assert!(is_non_mail_exchange_folder("Sync Issues/Conflicts"));
+        assert!(is_non_mail_exchange_folder("Sync Issues (This computer only)"));
+        assert!(is_non_mail_exchange_folder("Sync Issues (This computer only)/Local Failures"));
+        assert!(is_non_mail_exchange_folder("Tasks"));
+        assert!(is_non_mail_exchange_folder("Notes"));
+        assert!(is_non_mail_exchange_folder("Journal"));
+        assert!(!is_non_mail_exchange_folder("INBOX"));
+        assert!(!is_non_mail_exchange_folder("Sent Items"));
+        assert!(!is_non_mail_exchange_folder("Projects/2026"));
+        assert!(!is_non_mail_exchange_folder("Tasks Review"));
+    }
+
+    #[test]
+    fn test_extract_part_bytes_recovers_base64_and_encoding_problem_p7b() {
+        // 5120 bytes of DER-like binary payload starting with ASN.1 SEQUENCE (0x30)
+        let original_bytes: Vec<u8> = (0..5120).map(|i| if i == 0 { 0x30 } else { ((i * 37) % 256) as u8 }).collect();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&original_bytes);
+        // Wrap at 76 chars like Exchange/SMTP does
+        let wrapped_b64: String = b64
+            .as_bytes()
+            .chunks(76)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("\r\n");
+
+        // Case 1: Content-Type lies (text/plain) for a base64 .p7b attachment
+        let raw_text_type = format!(
+            "Subject: Cert\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"bnd\"\r\n\r\n--bnd\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"smime.p7b\"\r\n\r\n{wrapped_b64}\r\n--bnd--\r\n"
+        );
+        let parsed = MessageParser::default().parse(raw_text_type.as_bytes()).unwrap();
+        let att_idx = parsed.attachments[0];
+        let extracted = extract_part_bytes(raw_text_type.as_bytes(), &parsed.parts[att_idx]).unwrap();
+        assert_eq!(extracted.len(), original_bytes.len());
+        assert_eq!(extracted, original_bytes);
+
+        // Case 2: Unpadded / irregular base64 causing mail-parser encoding recovery
+        let unpadded_b64 = b64.trim_end_matches('=');
+        let raw_unpadded = format!(
+            "Subject: Cert\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"bnd2\"\r\n\r\n--bnd2\r\nContent-Type: application/pkcs7-mime; name=\"cert.p7b\"\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"cert.p7b\"\r\n\r\n{unpadded_b64}\r\n--bnd2--\r\n"
+        );
+        let parsed2 = MessageParser::default().parse(raw_unpadded.as_bytes()).unwrap();
+        let att_idx2 = parsed2.attachments[0];
+        let extracted2 = extract_part_bytes(raw_unpadded.as_bytes(), &parsed2.parts[att_idx2]).unwrap();
+        assert_eq!(extracted2, original_bytes);
     }
 }

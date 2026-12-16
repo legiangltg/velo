@@ -1,10 +1,11 @@
 import { useState, useCallback, useRef, useEffect } from "react";
 import { Sparkles, RefreshCw } from "lucide-react";
 import { isAiAvailable } from "@/services/ai/providerManager";
-import { generateSmartReplies } from "@/services/ai/aiService";
+import { generateSmartReplies, getSmartRepliesCacheType } from "@/services/ai/aiService";
 import { deleteAiCache } from "@/services/db/aiCache";
 import { useComposerStore } from "@/stores/composerStore";
 import type { DbMessage } from "@/services/db/messages";
+import { useTranslation } from "@/i18n";
 
 interface SmartReplySuggestionsProps {
   threadId: string;
@@ -14,6 +15,7 @@ interface SmartReplySuggestionsProps {
 }
 
 export function SmartReplySuggestions({ threadId, accountId, messages, noReply }: SmartReplySuggestionsProps) {
+  const { t, language } = useTranslation();
   const [replies, setReplies] = useState<string[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [available, setAvailable] = useState(false);
@@ -42,6 +44,10 @@ export function SmartReplySuggestions({ threadId, accountId, messages, noReply }
     }
   }, [threadId, accountId, messages]);
 
+  useEffect(() => {
+    setReplies(null);
+  }, [threadId, language]);
+
   // Auto-load when available
   useEffect(() => {
     if (!available || messages.length === 0 || replies !== null || loadingRef.current) return;
@@ -49,7 +55,7 @@ export function SmartReplySuggestions({ threadId, accountId, messages, noReply }
   }, [available, messages.length, replies, loadReplies]);
 
   const handleRefresh = useCallback(async () => {
-    await deleteAiCache(accountId, threadId, "smart_replies");
+    await deleteAiCache(accountId, threadId, getSmartRepliesCacheType(language));
     setReplies(null);
     setLoading(true);
     try {
@@ -60,7 +66,7 @@ export function SmartReplySuggestions({ threadId, accountId, messages, noReply }
     } finally {
       setLoading(false);
     }
-  }, [threadId, accountId, messages]);
+  }, [threadId, accountId, messages, language]);
 
   const handleReplyClick = useCallback((replyText: string) => {
     const lastMessage = messages[messages.length - 1];
@@ -83,11 +89,11 @@ export function SmartReplySuggestions({ threadId, accountId, messages, noReply }
     <div className="mx-4 my-2 p-3 rounded-lg bg-accent/5 border border-accent/20">
       <div className="flex items-center gap-2 mb-2">
         <Sparkles size={14} className="text-accent shrink-0" />
-        <span className="text-xs font-medium text-accent flex-1">Quick Replies</span>
+        <span className="text-xs font-medium text-accent flex-1">{t("ai.quickReplies")}</span>
         <button
           onClick={handleRefresh}
           className="p-0.5 text-text-tertiary hover:text-accent transition-colors"
-          title="Refresh suggestions"
+          title={t("ai.refreshSuggestions")}
         >
           <RefreshCw size={12} className={loading ? "animate-spin" : ""} />
         </button>
@@ -95,7 +101,7 @@ export function SmartReplySuggestions({ threadId, accountId, messages, noReply }
       {loading && !replies && (
         <div className="flex items-center gap-2 text-text-tertiary">
           <div className="w-3 h-3 border-2 border-accent/30 border-t-accent rounded-full animate-spin" />
-          <span className="text-xs">Generating suggestions...</span>
+          <span className="text-xs">{t("ai.generatingSuggestions")}</span>
         </div>
       )}
       {replies && (

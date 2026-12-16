@@ -431,5 +431,37 @@ describe("syncManager", () => {
         expect.any(Function),
       );
     });
+
+    it("does not block a second account or single-folder missing sync behind a slow first account", async () => {
+      const slowAccount = makeGmailAccount("slow-acc");
+      const fastAccount = {
+        ...makeGmailAccount("fast-acc"),
+        provider: "imap",
+        auth_method: "oauth2",
+      };
+
+      mockGetAccount.mockImplementation(async (id: string) => {
+        if (id === "slow-acc") return slowAccount;
+        if (id === "fast-acc") return fastAccount;
+        return null;
+      });
+
+      let resolveSlow!: () => void;
+      const slowBarrier = new Promise<void>((r) => {
+        resolveSlow = r;
+      });
+      mockInitialSync.mockReturnValue(slowBarrier);
+      vi.mocked(imapSyncFolderMissing).mockResolvedValue({ fetched: 1 });
+
+      const slowPromise = syncAccount("slow-acc");
+      await wait(10);
+
+      // Single-folder missing sync on fast-acc should finish immediately without waiting for slow-acc
+      await syncMissingForFolder("fast-acc", "Drafts");
+      expect(imapSyncFolderMissing).toHaveBeenCalledWith("fast-acc", "Drafts", expect.any(Function));
+
+      resolveSlow();
+      await slowPromise;
+    });
   });
 });

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 
 pub struct ImapIdleState(pub Arc<imap_client::ImapIdleManager>);
+pub struct ImapSessionPoolState(pub Arc<imap_client::ImapSessionPool>);
 
 #[derive(Clone, serde::Serialize)]
 struct ImapIdleEventPayload {
@@ -25,15 +26,18 @@ pub async fn imap_test_connection(config: ImapConfig) -> Result<String, String> 
 }
 
 #[tauri::command]
-pub async fn imap_list_folders(config: ImapConfig) -> Result<Vec<ImapFolder>, String> {
-    let mut session = imap_client::connect(&config).await?;
-    let folders = imap_client::list_folders(&mut session).await?;
-    let _ = session.logout().await;
-    Ok(folders)
+pub async fn imap_list_folders(
+    pool: State<'_, ImapSessionPoolState>,
+    config: ImapConfig,
+) -> Result<Vec<ImapFolder>, String> {
+    pool.0
+        .with_session(&config, |session| Box::pin(imap_client::list_folders(session)))
+        .await
 }
 
 #[tauri::command]
 pub async fn imap_fetch_messages(
+    pool: State<'_, ImapSessionPoolState>,
     config: ImapConfig,
     folder: String,
     uids: Vec<u32>,
@@ -49,9 +53,14 @@ pub async fn imap_fetch_messages(
         .collect::<Vec<_>>()
         .join(",");
 
-    let mut session = imap_client::connect(&config).await?;
-    let result = imap_client::fetch_messages(&mut session, &folder, &uid_set).await;
-    let _ = session.logout().await;
+    let result = pool
+        .0
+        .with_session(&config, |session| {
+            let folder_ref = folder.clone();
+            let uid_set_ref = uid_set.clone();
+            Box::pin(async move { imap_client::fetch_messages(session, &folder_ref, &uid_set_ref).await })
+        })
+        .await;
 
     match result {
         Ok(r) => Ok(r),
@@ -66,14 +75,17 @@ pub async fn imap_fetch_messages(
 
 #[tauri::command]
 pub async fn imap_fetch_new_uids(
+    pool: State<'_, ImapSessionPoolState>,
     config: ImapConfig,
     folder: String,
     since_uid: u32,
 ) -> Result<Vec<u32>, String> {
-    let mut session = imap_client::connect(&config).await?;
-    let uids = imap_client::fetch_new_uids(&mut session, &folder, since_uid).await?;
-    let _ = session.logout().await;
-    Ok(uids)
+    pool.0
+        .with_session(&config, |session| {
+            let folder_ref = folder.clone();
+            Box::pin(async move { imap_client::fetch_new_uids(session, &folder_ref, since_uid).await })
+        })
+        .await
 }
 
 #[tauri::command]
@@ -204,13 +216,16 @@ pub async fn imap_delete_messages(
 
 #[tauri::command]
 pub async fn imap_get_folder_status(
+    pool: State<'_, ImapSessionPoolState>,
     config: ImapConfig,
     folder: String,
 ) -> Result<ImapFolderStatus, String> {
-    let mut session = imap_client::connect(&config).await?;
-    let status = imap_client::get_folder_status(&mut session, &folder).await?;
-    let _ = session.logout().await;
-    Ok(status)
+    pool.0
+        .with_session(&config, |session| {
+            let folder_ref = folder.clone();
+            Box::pin(async move { imap_client::get_folder_status(session, &folder_ref).await })
+        })
+        .await
 }
 
 #[tauri::command]
@@ -254,15 +269,22 @@ fn base64url_decode(input: &str) -> Result<Vec<u8>, String> {
 
 #[tauri::command]
 pub async fn imap_search_folder(
+    pool: State<'_, ImapSessionPoolState>,
     config: ImapConfig,
     folder: String,
     since_date: Option<String>,
     before_date: Option<String>,
 ) -> Result<ImapFolderSearchResult, String> {
-    let mut session = imap_client::connect(&config).await?;
-    let result = imap_client::search_folder(&mut session, &folder, since_date, before_date).await;
-    let _ = session.logout().await;
-    result
+    pool.0
+        .with_session(&config, |session| {
+            let folder_ref = folder.clone();
+            let since_ref = since_date.clone();
+            let before_ref = before_date.clone();
+            Box::pin(async move {
+                imap_client::search_folder(session, &folder_ref, since_ref, before_ref).await
+            })
+        })
+        .await
 }
 
 #[tauri::command]
@@ -289,13 +311,25 @@ pub async fn imap_raw_fetch_diagnostic(
 
 #[tauri::command]
 pub async fn imap_delta_check(
+    pool: State<'_, ImapSessionPoolState>,
     config: ImapConfig,
     folders: Vec<DeltaCheckRequest>,
 ) -> Result<Vec<DeltaCheckResult>, String> {
-    let mut session = imap_client::connect(&config).await?;
-    let results = imap_client::delta_check_folders(&mut session, &folders).await?;
-    let _ = session.logout().await;
-    Ok(results)
+    pool.0
+        .with_session(&config, |session| {
+            let folders_ref = folders.clone();
+            Box::pin(async move { imap_client::delta_check_folders(session, &folders_ref).await })
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn imap_close_session(
+    pool: State<'_, ImapSessionPoolState>,
+    config: ImapConfig,
+) -> Result<(), String> {
+    pool.0.close_session(&config).await;
+    Ok(())
 }
 
 #[tauri::command]

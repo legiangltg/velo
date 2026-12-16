@@ -4,6 +4,7 @@ import { getEmailProvider } from "@/services/email/providerFactory";
 import { enqueuePendingOperation } from "@/services/db/pendingOperations";
 import { classifyError } from "@/utils/networkErrors";
 import { getDb } from "@/services/db/connection";
+import { recomputeThreadStats, deleteThreadIfEmpty } from "@/services/db/threads";
 import { navigateToThread, getSelectedThreadId } from "@/router/navigate";
 
 // ---------------------------------------------------------------------------
@@ -749,4 +750,416 @@ export function deleteDraft(
   threadId?: string,
 ): Promise<ActionResult> {
   return executeEmailAction(accountId, { type: "deleteDraft", draftId, threadId });
+}
+
+// ---------------------------------------------------------------------------
+// Thread splitting & single-message deletion
+// ---------------------------------------------------------------------------
+
+interface ThreadMessageRow {
+  id: string;
+  account_id: string;
+  thread_id: string;
+  subject: string | null;
+  snippet: string | null;
+  date: number;
+  is_read: number;
+  is_starred: number;
+  imap_folder: string | null;
+}
+
+function dispatchThreadListEvents(): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event("velo-sync-done"));
+    window.dispatchEvent(new Event("velo-counts-changed"));
+  }
+}
+
+async function loadThreadContext(
+  db: Awaited<ReturnType<typeof getDb>>,
+  accountId: string,
+  threadId: string,
+) {
+  const messages = await db.select<ThreadMessageRow[]>(
+    `SELECT id, account_id, thread_id, subject, snippet, date, is_read, is_starred, imap_folder
+     FROM messages WHERE account_id = $1 AND thread_id = $2 ORDER BY date ASC`,
+    [accountId, threadId],
+  );
+  const labelRows = await db.select<{ label_id: string }[]>(
+    "SELECT label_id FROM thread_labels WHERE account_id = $1 AND thread_id = $2",
+    [accountId, threadId],
+  );
+  const folderRows = await db.select<{ id: string; imap_folder_path: string }[]>(
+    "SELECT id, imap_folder_path FROM labels WHERE account_id = $1 AND imap_folder_path IS NOT NULL",
+    [accountId],
+  );
+  const catRows = await db.select<{ category: string }[]>(
+    "SELECT category FROM thread_categories WHERE account_id = $1 AND thread_id = $2 LIMIT 1",
+    [accountId, threadId],
+  );
+
+  const folderPathToLabelId = new Map<string, string>();
+  const allFolderLabelIds = new Set<string>();
+  for (const row of folderRows) {
+    folderPathToLabelId.set(row.imap_folder_path, row.id);
+    allFolderLabelIds.add(row.id);
+  }
+
+  return {
+    messages,
+    originalLabels: labelRows.map((r) => r.label_id),
+    folderPathToLabelId,
+    allFolderLabelIds,
+    category: catRows[0]?.category ?? null,
+  };
+}
+
+function buildStandaloneLabelsForMessage(
+  msg: ThreadMessageRow,
+  originalLabels: string[],
+  folderPathToLabelId: Map<string, string>,
+  allFolderLabelIds: Set<string>,
+): string[] {
+  const mappedFolderLabel = msg.imap_folder
+    ? folderPathToLabelId.get(msg.imap_folder)
+    : undefined;
+
+  const labels = new Set<string>();
+  for (const labelId of originalLabels) {
+    if (labelId === "UNREAD" || labelId === "STARRED") continue;
+    if (mappedFolderLabel && allFolderLabelIds.has(labelId)) continue;
+    labels.add(labelId);
+  }
+  if (mappedFolderLabel) {
+    labels.add(mappedFolderLabel);
+  }
+  if (!msg.is_read) labels.add("UNREAD");
+  if (msg.is_starred) labels.add("STARRED");
+  return Array.from(labels);
+}
+
+async function moveMessageToStandaloneThread(
+  db: Awaited<ReturnType<typeof getDb>>,
+  accountId: string,
+  msg: ThreadMessageRow,
+  newThreadId: string,
+  labels: string[],
+  category: string | null,
+): Promise<void> {
+  const attRows = await db.select<{ has_att: number }[]>(
+    `SELECT CASE WHEN EXISTS (
+       SELECT 1 FROM attachments WHERE account_id = $1 AND message_id = $2 AND is_inline = 0
+     ) THEN 1 ELSE 0 END AS has_att`,
+    [accountId, msg.id],
+  );
+  const hasAtt = attRows[0]?.has_att ? 1 : 0;
+
+  await db.execute(
+    `INSERT INTO threads (id, account_id, subject, snippet, last_message_at, message_count, is_read, is_starred, is_important, has_attachments)
+     VALUES ($1, $2, $3, $4, $5, 1, $6, $7, 0, $8)
+     ON CONFLICT(account_id, id) DO UPDATE SET
+       subject = $3, snippet = $4, last_message_at = $5, message_count = 1,
+       is_read = $6, is_starred = $7, has_attachments = $8`,
+    [newThreadId, accountId, msg.subject, msg.snippet, msg.date, msg.is_read ? 1 : 0, msg.is_starred ? 1 : 0, hasAtt],
+  );
+
+  await db.execute(
+    "UPDATE messages SET thread_id = $1 WHERE account_id = $2 AND id = $3",
+    [newThreadId, accountId, msg.id],
+  );
+
+  await db.execute(
+    "DELETE FROM thread_labels WHERE account_id = $1 AND thread_id = $2",
+    [accountId, newThreadId],
+  );
+  for (const labelId of labels) {
+    await db.execute(
+      "INSERT OR IGNORE INTO thread_labels (account_id, thread_id, label_id) VALUES ($1, $2, $3)",
+      [accountId, newThreadId, labelId],
+    );
+  }
+
+  if (category) {
+    await db.execute(
+      "INSERT OR IGNORE INTO thread_categories (account_id, thread_id, category) VALUES ($1, $2, $3)",
+      [accountId, newThreadId, category],
+    );
+  }
+}
+
+async function syncSourceThreadAfterMessageRemoval(
+  db: Awaited<ReturnType<typeof getDb>>,
+  accountId: string,
+  threadId: string,
+  remainingMessages: ThreadMessageRow[],
+  originalLabels: string[],
+  folderPathToLabelId: Map<string, string>,
+  allFolderLabelIds: Set<string>,
+): Promise<void> {
+  if (remainingMessages.length === 0) {
+    await db.execute(
+      "DELETE FROM thread_labels WHERE account_id = $1 AND thread_id = $2",
+      [accountId, threadId],
+    );
+    await deleteThreadIfEmpty(accountId, threadId);
+    useThreadStore.getState().removeThread(threadId);
+    return;
+  }
+
+  // Reconcile folder labels (for IMAP) and aggregate UNREAD/STARRED labels
+  const hasImapFolders = remainingMessages.some((m) => m.imap_folder !== null);
+  const nextLabels = new Set<string>();
+  const remainingFolderLabels = new Set<string>();
+  for (const m of remainingMessages) {
+    const fl = m.imap_folder ? folderPathToLabelId.get(m.imap_folder) : undefined;
+    if (fl) remainingFolderLabels.add(fl);
+  }
+
+  for (const labelId of originalLabels) {
+    if (labelId === "UNREAD" || labelId === "STARRED") continue;
+    if (hasImapFolders && allFolderLabelIds.has(labelId) && !remainingFolderLabels.has(labelId)) {
+      continue;
+    }
+    nextLabels.add(labelId);
+  }
+  for (const fl of remainingFolderLabels) {
+    nextLabels.add(fl);
+  }
+  if (remainingMessages.some((m) => !m.is_read)) nextLabels.add("UNREAD");
+  if (remainingMessages.some((m) => m.is_starred)) nextLabels.add("STARRED");
+
+  await db.execute(
+    "DELETE FROM thread_labels WHERE account_id = $1 AND thread_id = $2",
+    [accountId, threadId],
+  );
+  for (const labelId of nextLabels) {
+    await db.execute(
+      "INSERT OR IGNORE INTO thread_labels (account_id, thread_id, label_id) VALUES ($1, $2, $3)",
+      [accountId, threadId, labelId],
+    );
+  }
+
+  const stats = await recomputeThreadStats(accountId, threadId);
+  if (stats) {
+    useThreadStore.getState().updateThread(threadId, {
+      messageCount: stats.messageCount,
+      isRead: stats.isRead,
+      isStarred: stats.isStarred,
+    });
+  }
+}
+
+function makeSplitThreadId(messageId: string, existingThreadId: string): string {
+  const candidate = messageId.startsWith("split-") ? messageId : `split-${messageId}`;
+  return candidate === existingThreadId ? `split-${messageId}-solo` : candidate;
+}
+
+/**
+ * Split a grouped multi-message thread so every message becomes its own standalone
+ * conversation in the email list. Keeps the newest message in `threadId` so any
+ * active view remains valid and moves earlier messages into `split-<messageId>`.
+ */
+export async function splitThread(
+  accountId: string,
+  threadId: string,
+): Promise<{ success: boolean; splitThreadIds: string[]; error?: string }> {
+  try {
+    const db = await getDb();
+    const {
+      messages,
+      originalLabels,
+      folderPathToLabelId,
+      allFolderLabelIds,
+      category,
+    } = await loadThreadContext(db, accountId, threadId);
+
+    if (messages.length <= 1) {
+      return { success: true, splitThreadIds: [threadId] };
+    }
+
+    const keeper = messages[messages.length - 1]!;
+    const toSplit = messages.slice(0, -1);
+    const createdIds: string[] = [];
+
+    for (const msg of toSplit) {
+      const newThreadId = makeSplitThreadId(msg.id, threadId);
+      const msgLabels = buildStandaloneLabelsForMessage(
+        msg,
+        originalLabels,
+        folderPathToLabelId,
+        allFolderLabelIds,
+      );
+      await moveMessageToStandaloneThread(db, accountId, msg, newThreadId, msgLabels, category);
+      createdIds.push(newThreadId);
+    }
+
+    await syncSourceThreadAfterMessageRemoval(
+      db,
+      accountId,
+      threadId,
+      [keeper],
+      originalLabels,
+      folderPathToLabelId,
+      allFolderLabelIds,
+    );
+
+    dispatchThreadListEvents();
+    return { success: true, splitThreadIds: [threadId, ...createdIds] };
+  } catch (err) {
+    const classified = classifyError(err);
+    return { success: false, splitThreadIds: [], error: classified.message };
+  }
+}
+
+/**
+ * Ungroup a single message out of a multi-message thread into its own standalone thread.
+ */
+export async function ungroupMessageFromThread(
+  accountId: string,
+  threadId: string,
+  messageId: string,
+): Promise<{ success: boolean; newThreadId?: string; error?: string }> {
+  try {
+    const db = await getDb();
+    const {
+      messages,
+      originalLabels,
+      folderPathToLabelId,
+      allFolderLabelIds,
+      category,
+    } = await loadThreadContext(db, accountId, threadId);
+
+    if (messages.length <= 1) {
+      return { success: true, newThreadId: threadId };
+    }
+
+    const targetMsg = messages.find((m) => m.id === messageId);
+    if (!targetMsg) {
+      return { success: false, error: "Message not found in thread" };
+    }
+
+    const newThreadId = makeSplitThreadId(targetMsg.id, threadId);
+    const msgLabels = buildStandaloneLabelsForMessage(
+      targetMsg,
+      originalLabels,
+      folderPathToLabelId,
+      allFolderLabelIds,
+    );
+    await moveMessageToStandaloneThread(db, accountId, targetMsg, newThreadId, msgLabels, category);
+
+    const remaining = messages.filter((m) => m.id !== messageId);
+    await syncSourceThreadAfterMessageRemoval(
+      db,
+      accountId,
+      threadId,
+      remaining,
+      originalLabels,
+      folderPathToLabelId,
+      allFolderLabelIds,
+    );
+
+    dispatchThreadListEvents();
+    return { success: true, newThreadId };
+  } catch (err) {
+    const classified = classifyError(err);
+    return { success: false, error: classified.message };
+  }
+}
+
+/**
+ * Delete or trash a single message inside a thread without affecting sibling messages.
+ */
+export async function deleteSingleMessage(
+  accountId: string,
+  threadId: string,
+  messageId: string,
+  permanent: boolean = false,
+): Promise<ActionResult> {
+  try {
+    const db = await getDb();
+    const {
+      messages,
+      originalLabels,
+      folderPathToLabelId,
+      allFolderLabelIds,
+    } = await loadThreadContext(db, accountId, threadId);
+
+    if (messages.length <= 1) {
+      return permanent
+        ? permanentDeleteThread(accountId, threadId, [messageId])
+        : trashThread(accountId, threadId, [messageId]);
+    }
+
+    const targetMsg = messages.find((m) => m.id === messageId);
+    if (!targetMsg) {
+      return { success: false, error: "Message not found in thread" };
+    }
+
+    if (!useUIStore.getState().isOnline) {
+      return { success: false, error: "Offline: cannot delete individual message" };
+    }
+
+    const provider = await getEmailProvider(accountId);
+    if (permanent) {
+      if (provider.permanentDeleteMessage) {
+        await provider.permanentDeleteMessage(messageId);
+      } else {
+        await provider.permanentDelete(threadId, [messageId]);
+      }
+
+      await db.execute(
+        "DELETE FROM attachments WHERE account_id = $1 AND message_id = $2",
+        [accountId, messageId],
+      );
+      await db.execute(
+        "DELETE FROM messages WHERE account_id = $1 AND id = $2",
+        [accountId, messageId],
+      );
+    } else {
+      if (provider.trashMessage) {
+        await provider.trashMessage(messageId);
+      } else {
+        await provider.trash(threadId, [messageId]);
+      }
+
+      // Move single trashed message into its own TRASH thread so Trash view shows only this message
+      const trashFolderRows = await db.select<{ imap_folder_path: string }[]>(
+        "SELECT imap_folder_path FROM labels WHERE account_id = $1 AND id = 'TRASH' AND imap_folder_path IS NOT NULL LIMIT 1",
+        [accountId],
+      );
+      const trashFolderPath = trashFolderRows[0]?.imap_folder_path ?? null;
+      if (trashFolderPath) {
+        await db.execute(
+          "UPDATE messages SET imap_folder = $1, imap_uid = NULL WHERE account_id = $2 AND id = $3",
+          [trashFolderPath, accountId, messageId],
+        );
+      }
+      const trashLabels = targetMsg.is_read ? ["TRASH"] : ["TRASH", "UNREAD"];
+      await moveMessageToStandaloneThread(
+        db,
+        accountId,
+        targetMsg,
+        `trash-${messageId}`,
+        trashLabels,
+        null,
+      );
+    }
+
+    const remaining = messages.filter((m) => m.id !== messageId);
+    await syncSourceThreadAfterMessageRemoval(
+      db,
+      accountId,
+      threadId,
+      remaining,
+      originalLabels,
+      folderPathToLabelId,
+      allFolderLabelIds,
+    );
+
+    dispatchThreadListEvents();
+    return { success: true };
+  } catch (err) {
+    const classified = classifyError(err);
+    return { success: false, error: classified.message };
+  }
 }

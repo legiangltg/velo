@@ -7,6 +7,7 @@ import { UndoSendToast } from "./components/composer/UndoSendToast";
 import { CommandPalette } from "./components/search/CommandPalette";
 import { ShortcutsHelp } from "./components/search/ShortcutsHelp";
 import { AskInbox } from "./components/search/AskInbox";
+import { SelectionTranslator } from "./components/ai/SelectionTranslator";
 import { useUIStore } from "./stores/uiStore";
 import { useAccountStore } from "./stores/accountStore";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
@@ -584,8 +585,8 @@ export default function App() {
         });
         // Still dispatch sync-done so the UI refreshes with any partially stored data
         window.dispatchEvent(new Event("velo-sync-done"));
-        // Auto-clear the error after 8 seconds
-        scheduleClearFor(accountId, 8_000);
+        // Auto-clear the error after 30 seconds
+        scheduleClearFor(accountId, 30_000);
       }
     });
 
@@ -667,6 +668,7 @@ export default function App() {
 
   const handleAddAccountSuccess = useCallback(async () => {
     setShowAddAccount(false);
+    const selectedAccountId = useAccountStore.getState().activeAccountId;
     const dbAccounts = await getAllAccounts();
     const mapped = dbAccounts.map((a) => ({
       id: a.id,
@@ -678,19 +680,20 @@ export default function App() {
     }));
     const savedTabOrder = await getSetting("account_tab_order");
     const { sortAccountsByOrder } = await import("./stores/accountStore");
-    useAccountStore.getState().setAccounts(sortAccountsByOrder(mapped, savedTabOrder));
+    const sorted = sortAccountsByOrder(mapped, savedTabOrder);
+    useAccountStore.getState().setAccounts(sorted, selectedAccountId);
 
     // Re-initialize clients for the new account
     await initializeClients();
 
-    const newest = mapped[mapped.length - 1];
+    const newest = mapped.find((a) => a.id === selectedAccountId) ?? mapped[mapped.length - 1];
     if (newest) {
-      // Sync the new account immediately — before restarting the background
-      // timer so it doesn't queue behind delta syncs for existing accounts.
-      syncAccount(newest.id);
+      // Sync the new account immediately with priority so it runs ahead of
+      // any queued background delta syncs.
+      syncAccount(newest.id, true);
 
-      // Fetch send-as aliases in the background (non-blocking, skip CalDAV-only accounts)
-      if (newest.provider !== "caldav") {
+      // Fetch send-as aliases for Gmail API accounts (skip IMAP and CalDAV)
+      if (newest.provider !== "caldav" && newest.provider !== "imap") {
         getGmailClient(newest.id)
           .then((client) => fetchSendAsAliases(client, newest.id))
           .catch((err) => console.warn(`Failed to fetch send-as aliases for new account:`, err));
@@ -772,6 +775,9 @@ export default function App() {
         />
       </ErrorBoundary>
       <ContextMenuPortal />
+      <ErrorBoundary name="SelectionTranslator">
+        <SelectionTranslator />
+      </ErrorBoundary>
       <MoveToFolderDialog
         isOpen={moveToFolderState.open}
         threadIds={moveToFolderState.threadIds}

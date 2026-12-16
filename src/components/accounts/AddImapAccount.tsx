@@ -305,6 +305,7 @@ export function AddImapAccount({
   }, [form.authMode, form.oauthProvider, form.oauthClientId, detectedOAuthProviderId]);
 
   const addAccount = useAccountStore((s) => s.addAccount);
+  const setActiveAccount = useAccountStore((s) => s.setActiveAccount);
 
   const currentStepIndex = steps.indexOf(currentStep);
 
@@ -723,6 +724,7 @@ export function AddImapAccount({
         isActive: true,
         provider: "imap",
       });
+      setActiveAccount(accountId);
 
       onSuccess();
     } catch (err) {

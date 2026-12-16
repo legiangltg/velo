@@ -17,21 +17,10 @@ const pendingDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 let oauthRefreshTimer: ReturnType<typeof setInterval> | null = null;
 let unlistenIdleEvent: UnlistenFn | null = null;
 let generationCounter = 0;
+let idleCallback: ((accountId: string) => void | Promise<void>) | null = null;
 
-/**
- * Start persistent IMAP IDLE INBOX watchers for IMAP accounts in `accountIds`.
- * When the server emits a new-mail event, `onNewMail(accountId)` is triggered
- * after a short per-account debounce.
- */
-export async function startImapIdleListeners(
-  accountIds: string[],
-  onNewMail: (accountId: string) => void | Promise<void>,
-): Promise<void> {
-  await stopImapIdleListeners();
-
-  const currentGen = ++generationCounter;
-  if (accountIds.length === 0) return;
-
+async function ensureEventListener(): Promise<boolean> {
+  if (unlistenIdleEvent) return true;
   try {
     unlistenIdleEvent = await listen<ImapIdleEventPayload>(
       "imap-idle-new-mail",
@@ -44,7 +33,9 @@ export async function startImapIdleListeners(
 
         const timer = setTimeout(() => {
           pendingDebounceTimers.delete(accountId);
-          void Promise.resolve(onNewMail(accountId)).catch((err) => {
+          const cb = idleCallback;
+          if (!cb) return;
+          void Promise.resolve(cb(accountId)).catch((err) => {
             console.warn(`[imapIdleManager] Failed IDLE sync for ${accountId}:`, err);
           });
         }, IDLE_DEBOUNCE_MS);
@@ -52,11 +43,57 @@ export async function startImapIdleListeners(
         pendingDebounceTimers.set(accountId, timer);
       },
     );
+    return true;
   } catch (err) {
-    // Non-Tauri environment (e.g. unit tests or browser preview)
     console.debug("[imapIdleManager] Tauri event listener unavailable:", err);
-    return;
+    return false;
   }
+}
+
+async function startSingleIdleWatcher(accountId: string, expectedGen: number): Promise<boolean> {
+  try {
+    const account = await getAccount(accountId);
+    if (!account || account.provider !== "imap" || !account.imap_host) {
+      return false;
+    }
+
+    // Do not open a concurrent IDLE connection while initial sync is still running
+    if (!account.history_id) {
+      return false;
+    }
+
+    const accessToken =
+      account.auth_method === "oauth2"
+        ? await ensureFreshToken(account)
+        : undefined;
+    const config = buildImapConfig(account, accessToken);
+
+    if (expectedGen !== generationCounter) return false;
+    await imapStartIdle(accountId, config);
+    activeIdleAccounts.add(accountId);
+    return account.auth_method === "oauth2";
+  } catch (err) {
+    console.warn(`[imapIdleManager] Could not start IDLE for ${accountId}:`, err);
+    return false;
+  }
+}
+
+/**
+ * Start persistent IMAP IDLE INBOX watchers for IMAP accounts in `accountIds`
+ * that have completed initial sync.
+ */
+export async function startImapIdleListeners(
+  accountIds: string[],
+  onNewMail: (accountId: string) => void | Promise<void>,
+): Promise<void> {
+  await stopImapIdleListeners();
+
+  const currentGen = ++generationCounter;
+  idleCallback = onNewMail;
+  if (accountIds.length === 0) return;
+
+  const ready = await ensureEventListener();
+  if (!ready) return;
 
   if (currentGen !== generationCounter) {
     if (unlistenIdleEvent) {
@@ -70,27 +107,9 @@ export async function startImapIdleListeners(
 
   for (const accountId of accountIds) {
     if (currentGen !== generationCounter) return;
-    try {
-      const account = await getAccount(accountId);
-      if (!account || account.provider !== "imap" || !account.imap_host) {
-        continue;
-      }
-
-      const accessToken =
-        account.auth_method === "oauth2"
-          ? await ensureFreshToken(account)
-          : undefined;
-      const config = buildImapConfig(account, accessToken);
-
-      if (currentGen !== generationCounter) return;
-      await imapStartIdle(accountId, config);
-      activeIdleAccounts.add(accountId);
-
-      if (account.auth_method === "oauth2") {
-        oauthIdleAccounts.push(accountId);
-      }
-    } catch (err) {
-      console.warn(`[imapIdleManager] Could not start IDLE for ${accountId}:`, err);
+    const isOAuth = await startSingleIdleWatcher(accountId, currentGen);
+    if (isOAuth) {
+      oauthIdleAccounts.push(accountId);
     }
   }
 
@@ -99,6 +118,20 @@ export async function startImapIdleListeners(
       void refreshOAuthIdleWatchers(oauthIdleAccounts);
     }, OAUTH_IDLE_REFRESH_MS);
   }
+}
+
+/**
+ * Activate IDLE for a single IMAP account once its initial sync completes.
+ */
+export async function startImapIdleForAccount(
+  accountId: string,
+  onNewMail?: (accountId: string) => void | Promise<void>,
+): Promise<void> {
+  if (onNewMail) idleCallback = onNewMail;
+  if (!idleCallback) return;
+  const ready = await ensureEventListener();
+  if (!ready) return;
+  await startSingleIdleWatcher(accountId, generationCounter);
 }
 
 async function refreshOAuthIdleWatchers(accountIds: string[]): Promise<void> {
@@ -123,6 +156,7 @@ async function refreshOAuthIdleWatchers(accountIds: string[]): Promise<void> {
  */
 export async function stopImapIdleListeners(): Promise<void> {
   generationCounter++;
+  idleCallback = null;
 
   if (oauthRefreshTimer) {
     clearInterval(oauthRefreshTimer);

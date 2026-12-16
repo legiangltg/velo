@@ -156,4 +156,23 @@ describe("getSyncableFolders", () => {
     const result = getSyncableFolders(folders);
     expect(result).toHaveLength(3);
   });
+
+  it("filters out Exchange Online non-mail PIM folders", () => {
+    const folders: ImapFolder[] = [
+      createMockImapFolder({ path: "INBOX", name: "INBOX", special_use: "\\Inbox" }),
+      createMockImapFolder({ path: "Sent Items", name: "Sent Items", special_use: "\\Sent" }),
+      createMockImapFolder({ path: "Calendar", name: "Calendar" }),
+      createMockImapFolder({ path: "Calendar (This computer only)", name: "Calendar (This computer only)" }),
+      createMockImapFolder({ path: "Contacts", name: "Contacts" }),
+      createMockImapFolder({ path: "Tasks", name: "Tasks" }),
+      createMockImapFolder({ path: "Notes", name: "Notes" }),
+      createMockImapFolder({ path: "Sync Issues/Conflicts", name: "Conflicts" }),
+      createMockImapFolder({ path: "Sync Issues (This computer only)", name: "Sync Issues (This computer only)" }),
+      createMockImapFolder({ path: "Sync Issues (This computer only)/Local Failures", name: "Local Failures" }),
+      createMockImapFolder({ path: "Outbox", name: "Outbox" }),
+      createMockImapFolder({ path: "Tasks Review", name: "Tasks Review" }),
+    ];
+    const result = getSyncableFolders(folders);
+    expect(result.map((f) => f.path)).toEqual(["INBOX", "Sent Items", "Tasks Review"]);
+  });
 });

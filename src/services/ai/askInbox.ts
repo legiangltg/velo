@@ -1,5 +1,6 @@
 import { searchMessages, type SearchResult } from "@/services/db/search";
 import { askInbox as callAskInbox } from "./aiService";
+import { getDateLocale, translate } from "@/i18n";
 
 /**
  * Extract key search terms from a natural language question.
@@ -20,6 +21,9 @@ function extractSearchTerms(question: string): string {
     "very", "just", "also", "any", "each", "every", "all", "both", "few",
     "more", "most", "some", "such", "no", "only", "own", "same", "than",
     "too", "if", "tell", "know", "find", "get", "got",
+    "là", "gì", "nào", "của", "cho", "tôi", "mình", "ai", "bao", "nhiêu",
+    "khi", "đâu", "không", "nhé", "về", "trong", "có", "đã", "đang", "sẽ",
+    "những", "các", "này", "đó", "với", "tìm", "hỏi", "xem",
   ]);
 
   return question
@@ -46,7 +50,7 @@ export async function askMyInbox(
   const terms = extractSearchTerms(question);
   if (!terms.trim()) {
     return {
-      answer: "I couldn't understand the question. Please try rephrasing it.",
+      answer: translate("ai.askInboxNeedMore"),
       sourceMessages: [],
     };
   }
@@ -56,15 +60,16 @@ export async function askMyInbox(
 
   if (results.length === 0) {
     return {
-      answer: "I couldn't find any relevant emails for your question. Try a different question or check your search terms.",
+      answer: translate("ai.askInboxNoResults"),
       sourceMessages: [],
     };
   }
 
+  const locale = getDateLocale();
   // Format context for AI
   const context = results
     .map((r) => {
-      const date = new Date(r.date).toLocaleDateString("en-US", {
+      const date = new Date(r.date).toLocaleDateString(locale, {
         month: "short",
         day: "numeric",
         year: "numeric",

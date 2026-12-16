@@ -155,9 +155,40 @@ export async function syncFoldersToLabels(
   });
 }
 
+const EXCHANGE_NON_MAIL_PREFIXES = [
+  "calendar",
+  "contacts",
+  "tasks",
+  "notes",
+  "journal",
+  "rss feeds",
+  "externalcontacts",
+  "personmetadata",
+  "suggested contacts",
+  "social activity notifications",
+  "yammer root",
+  "sync issues",
+  "outbox",
+];
+
+function isExchangeNonMailFolder(folder: ImapFolder): boolean {
+  if (folder.special_use && SPECIAL_USE_MAP[folder.special_use]) {
+    return false;
+  }
+  const lowerPath = folder.path.trim().toLowerCase();
+  if (lowerPath.startsWith("sync issues")) return true;
+  const delim = folder.delimiter || "/";
+  return EXCHANGE_NON_MAIL_PREFIXES.some(
+    (prefix) =>
+      lowerPath === prefix ||
+      lowerPath.startsWith(`${prefix}${delim}`) ||
+      lowerPath.startsWith(`${prefix} (`),
+  );
+}
+
 /**
  * Determine which folders should be synced during initial sync.
- * Excludes special folders like [Gmail] parent folder.
+ * Excludes special container folders and Exchange non-mail PIM folders.
  */
 export function getSyncableFolders(folders: ImapFolder[]): ImapFolder[] {
   return folders.filter((f) => {
@@ -166,6 +197,8 @@ export function getSyncableFolders(folders: ImapFolder[]): ImapFolder[] {
     if (lowerPath === "[gmail]" || lowerPath === "[google mail]") return false;
     // Skip Nostromo-style virtual folders
     if (lowerPath.startsWith("[nostromo]")) return false;
+    // Skip Exchange/Outlook non-mail PIM & diagnostic folders
+    if (isExchangeNonMailFolder(f)) return false;
     return true;
   });
 }

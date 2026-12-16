@@ -53,6 +53,9 @@ import {
   spamThread,
   moveThread,
   deleteDraft,
+  splitThread,
+  ungroupMessageFromThread,
+  deleteSingleMessage,
   executeEmailAction,
 } from "./emailActions";
 import { navigateToThread, getSelectedThreadId } from "@/router/navigate";
@@ -444,6 +447,156 @@ describe("emailActions", () => {
       expect(mockExecute).toHaveBeenCalledWith(
         "UPDATE messages SET imap_folder = 'INBOX', imap_uid = NULL WHERE account_id = $1 AND thread_id = $2 AND imap_folder IS NOT NULL",
         ["acct-1", "t-trash-1"],
+      );
+    });
+  });
+
+  describe("thread splitting & single-message deletion", () => {
+    it("splits a multi-message thread into standalone threads", async () => {
+      const mockExecute = vi.fn(() => Promise.resolve());
+      const mockSelect = vi.fn(async (sql: string) => {
+        if (sql.includes("FROM messages") && sql.includes("thread_id = $2")) {
+          // First call (loadThreadContext) returns 3 messages; second call (recomputeThreadStats) returns 1 remaining
+          const selectMsgCalls = mockSelect.mock.calls.filter(([s]) => {
+            const text = String(s);
+            return text.includes("FROM messages") && text.includes("thread_id = $2");
+          }).length;
+          if (selectMsgCalls === 1) {
+            return [
+              { id: "m1", account_id: "acct-1", thread_id: "t1", subject: "Grab", snippet: "1", date: 100, is_read: 1, is_starred: 0, imap_folder: "INBOX" },
+              { id: "m2", account_id: "acct-1", thread_id: "t1", subject: "Grab", snippet: "2", date: 200, is_read: 0, is_starred: 1, imap_folder: "INBOX" },
+              { id: "m3", account_id: "acct-1", thread_id: "t1", subject: "Grab", snippet: "3", date: 300, is_read: 1, is_starred: 0, imap_folder: "INBOX" },
+            ];
+          }
+          return [
+            { id: "m3", account_id: "acct-1", thread_id: "t1", subject: "Grab", snippet: "3", date: 300, is_read: 1, is_starred: 0, imap_folder: "INBOX" },
+          ];
+        }
+        if (sql.includes("FROM thread_labels")) {
+          return [{ label_id: "INBOX" }, { label_id: "UNREAD" }, { label_id: "STARRED" }];
+        }
+        if (sql.includes("FROM labels")) {
+          return [{ id: "INBOX", imap_folder_path: "INBOX" }];
+        }
+        if (sql.includes("FROM thread_categories")) {
+          return [{ category: "Promotions" }];
+        }
+        return [];
+      });
+      vi.mocked(getDb).mockResolvedValue({ execute: mockExecute, select: mockSelect } as never);
+
+      const res = await splitThread("acct-1", "t1");
+      expect(res.success).toBe(true);
+      expect(res.splitThreadIds).toEqual(["t1", "split-m1", "split-m2"]);
+      expect(mockExecute).toHaveBeenCalledWith(
+        "UPDATE messages SET thread_id = $1 WHERE account_id = $2 AND id = $3",
+        ["split-m1", "acct-1", "m1"],
+      );
+      expect(mockExecute).toHaveBeenCalledWith(
+        "UPDATE messages SET thread_id = $1 WHERE account_id = $2 AND id = $3",
+        ["split-m2", "acct-1", "m2"],
+      );
+      expect(mockUpdateThread).toHaveBeenCalledWith("t1", {
+        messageCount: 1,
+        isRead: true,
+        isStarred: false,
+      });
+    });
+
+    it("ungroups a single message out of a thread", async () => {
+      const mockExecute = vi.fn(() => Promise.resolve());
+      let calls = 0;
+      const mockSelect = vi.fn(async (sql: string) => {
+        if (sql.includes("FROM messages WHERE account_id = $1 AND thread_id = $2")) {
+          calls++;
+          if (calls === 1) {
+            return [
+              { id: "m1", account_id: "acct-1", thread_id: "t1", subject: "Grab", snippet: "1", date: 100, is_read: 1, is_starred: 0, imap_folder: null },
+              { id: "m2", account_id: "acct-1", thread_id: "t1", subject: "Grab", snippet: "2", date: 200, is_read: 1, is_starred: 0, imap_folder: null },
+            ];
+          }
+          return [
+            { id: "m2", account_id: "acct-1", thread_id: "t1", subject: "Grab", snippet: "2", date: 200, is_read: 1, is_starred: 0, imap_folder: null },
+          ];
+        }
+        if (sql.includes("FROM thread_labels")) {
+          return [{ label_id: "INBOX" }];
+        }
+        return [];
+      });
+      vi.mocked(getDb).mockResolvedValue({ execute: mockExecute, select: mockSelect } as never);
+
+      const res = await ungroupMessageFromThread("acct-1", "t1", "m1");
+      expect(res.success).toBe(true);
+      expect(res.newThreadId).toBe("split-m1");
+      expect(mockExecute).toHaveBeenCalledWith(
+        "UPDATE messages SET thread_id = $1 WHERE account_id = $2 AND id = $3",
+        ["split-m1", "acct-1", "m1"],
+      );
+    });
+
+    it("permanently deletes only a single message in a grouped thread", async () => {
+      const mockExecute = vi.fn(() => Promise.resolve());
+      let calls = 0;
+      const mockSelect = vi.fn(async (sql: string) => {
+        if (sql.includes("FROM messages WHERE account_id = $1 AND thread_id = $2")) {
+          calls++;
+          if (calls === 1) {
+            return [
+              { id: "m1", account_id: "acct-1", thread_id: "t1", subject: "Grab", snippet: "1", date: 100, is_read: 1, is_starred: 0, imap_folder: "INBOX" },
+              { id: "m2", account_id: "acct-1", thread_id: "t1", subject: "Grab", snippet: "2", date: 200, is_read: 1, is_starred: 0, imap_folder: "INBOX" },
+            ];
+          }
+          return [
+            { id: "m2", account_id: "acct-1", thread_id: "t1", subject: "Grab", snippet: "2", date: 200, is_read: 1, is_starred: 0, imap_folder: "INBOX" },
+          ];
+        }
+        return [];
+      });
+      vi.mocked(getDb).mockResolvedValue({ execute: mockExecute, select: mockSelect } as never);
+
+      const res = await deleteSingleMessage("acct-1", "t1", "m1", true);
+      expect(res.success).toBe(true);
+      expect(mockProvider.permanentDelete).toHaveBeenCalledWith("t1", ["m1"]);
+      expect(mockExecute).toHaveBeenCalledWith(
+        "DELETE FROM messages WHERE account_id = $1 AND id = $2",
+        ["acct-1", "m1"],
+      );
+      expect(mockRemoveThread).not.toHaveBeenCalled();
+    });
+
+    it("uses provider.trashMessage when trashing a single message in Gmail", async () => {
+      const trashMessage = vi.fn(() => Promise.resolve());
+      vi.mocked(getEmailProvider).mockResolvedValue({
+        ...mockProvider,
+        trashMessage,
+      } as never);
+      const mockExecute = vi.fn(() => Promise.resolve());
+      let calls = 0;
+      const mockSelect = vi.fn(async (sql: string) => {
+        if (sql.includes("FROM messages WHERE account_id = $1 AND thread_id = $2")) {
+          calls++;
+          if (calls === 1) {
+            return [
+              { id: "m1", account_id: "acct-1", thread_id: "t1", subject: "Grab", snippet: "1", date: 100, is_read: 1, is_starred: 0, imap_folder: null },
+              { id: "m2", account_id: "acct-1", thread_id: "t1", subject: "Grab", snippet: "2", date: 200, is_read: 1, is_starred: 0, imap_folder: null },
+            ];
+          }
+          return [
+            { id: "m2", account_id: "acct-1", thread_id: "t1", subject: "Grab", snippet: "2", date: 200, is_read: 1, is_starred: 0, imap_folder: null },
+          ];
+        }
+        return [];
+      });
+      vi.mocked(getDb).mockResolvedValue({ execute: mockExecute, select: mockSelect } as never);
+
+      const res = await deleteSingleMessage("acct-1", "t1", "m1", false);
+      expect(res.success).toBe(true);
+      expect(trashMessage).toHaveBeenCalledWith("m1");
+      expect(mockProvider.trash).not.toHaveBeenCalled();
+      expect(mockExecute).toHaveBeenCalledWith(
+        "UPDATE messages SET thread_id = $1 WHERE account_id = $2 AND id = $3",
+        ["trash-m1", "acct-1", "m1"],
       );
     });
   });

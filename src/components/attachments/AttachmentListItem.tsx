@@ -1,6 +1,7 @@
 import { Download, Eye, ExternalLink, FolderOpen } from "lucide-react";
 import { formatFileSize, getFileIcon, canPreview } from "@/utils/fileTypeHelpers";
 import type { AttachmentWithContext } from "@/services/db/attachments";
+import { useTranslation } from "@/i18n";
 
 interface AttachmentListItemProps {
   attachment: AttachmentWithContext;
@@ -10,9 +11,9 @@ interface AttachmentListItemProps {
   onJumpToEmail: () => void;
 }
 
-function formatShortDate(timestamp: number | null): string {
+function formatShortDate(timestamp: number | null, dateLocale: string): string {
   if (!timestamp) return "";
-  return new Date(timestamp).toLocaleDateString(undefined, {
+  return new Date(timestamp).toLocaleDateString(dateLocale, {
     month: "short",
     day: "numeric",
     year: "numeric",
@@ -20,8 +21,9 @@ function formatShortDate(timestamp: number | null): string {
 }
 
 export function AttachmentListItem({ attachment, onPreview, onOpenDefault, onDownload, onJumpToEmail }: AttachmentListItemProps) {
+  const { t, dateLocale } = useTranslation();
   const previewable = canPreview(attachment.mime_type, attachment.filename);
-  const senderName = attachment.from_name || attachment.from_address || "Unknown";
+  const senderName = attachment.from_name || attachment.from_address || t("common.unknown");
 
   return (
     <div className="group flex items-center gap-3 px-3 py-2 hover:bg-bg-hover rounded-md transition-colors">
@@ -30,7 +32,7 @@ export function AttachmentListItem({ attachment, onPreview, onOpenDefault, onDow
 
       {/* Filename */}
       <span className="text-sm text-text-primary truncate min-w-0 flex-1" title={attachment.filename ?? undefined}>
-        {attachment.filename ?? "Unnamed"}
+        {attachment.filename ?? t("attachmentLib.unnamed")}
       </span>
 
       {/* Sender */}
@@ -40,7 +42,7 @@ export function AttachmentListItem({ attachment, onPreview, onOpenDefault, onDow
 
       {/* Date */}
       <span className="text-xs text-text-tertiary w-24 shrink-0 text-right hidden md:block">
-        {formatShortDate(attachment.date)}
+        {formatShortDate(attachment.date, dateLocale)}
       </span>
 
       {/* Size */}
@@ -54,7 +56,7 @@ export function AttachmentListItem({ attachment, onPreview, onOpenDefault, onDow
           <button
             onClick={onPreview}
             className="p-1.5 rounded-md text-text-secondary hover:text-text-primary hover:bg-bg-secondary transition-colors"
-            title="Preview"
+            title={t("attachment.preview")}
           >
             <Eye size={14} />
           </button>
@@ -62,7 +64,7 @@ export function AttachmentListItem({ attachment, onPreview, onOpenDefault, onDow
           <button
             onClick={onOpenDefault}
             className="p-1.5 rounded-md text-text-secondary hover:text-text-primary hover:bg-bg-secondary transition-colors"
-            title="Open with default app"
+            title={t("attachment.openWithDefault")}
           >
             <FolderOpen size={14} />
           </button>
@@ -70,14 +72,14 @@ export function AttachmentListItem({ attachment, onPreview, onOpenDefault, onDow
         <button
           onClick={onDownload}
           className="p-1.5 rounded-md text-text-secondary hover:text-text-primary hover:bg-bg-secondary transition-colors"
-          title="Download"
+          title={t("attachment.download")}
         >
           <Download size={14} />
         </button>
         <button
           onClick={onJumpToEmail}
           className="p-1.5 rounded-md text-text-secondary hover:text-text-primary hover:bg-bg-secondary transition-colors"
-          title="Jump to email"
+          title={t("attachmentLib.jumpToEmail")}
         >
           <ExternalLink size={14} />
         </button>

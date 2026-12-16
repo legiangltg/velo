@@ -1,4 +1,4 @@
-import { GoogleGenerativeAI } from "@google/generative-ai";
+import { GoogleGenerativeAI, type RequestOptions } from "@google/generative-ai";
 import type { AiProviderClient, AiCompletionRequest } from "../types";
 import { createProviderFactory } from "../providerFactory";
 
@@ -6,15 +6,26 @@ const factory = createProviderFactory(
   (apiKey) => new GoogleGenerativeAI(apiKey),
 );
 
-export function createGeminiProvider(apiKey: string, modelId: string): AiProviderClient {
+export function createGeminiProvider(
+  apiKey: string,
+  modelId: string,
+  baseUrl?: string,
+): AiProviderClient {
   const client = factory.getClient(apiKey);
+  const normalizedBase = baseUrl?.trim().replace(/\/+$/, "") || undefined;
+  const requestOptions: RequestOptions | undefined = normalizedBase
+    ? { baseUrl: normalizedBase }
+    : undefined;
 
   return {
     async complete(req: AiCompletionRequest): Promise<string> {
-      const model = client.getGenerativeModel({
-        model: modelId,
-        systemInstruction: req.systemPrompt,
-      });
+      const model = client.getGenerativeModel(
+        {
+          model: modelId,
+          systemInstruction: req.systemPrompt,
+        },
+        requestOptions,
+      );
 
       const result = await model.generateContent(req.userContent);
       return result.response.text();
@@ -22,9 +33,12 @@ export function createGeminiProvider(apiKey: string, modelId: string): AiProvide
 
     async testConnection(): Promise<boolean> {
       try {
-        const model = client.getGenerativeModel({
-          model: modelId,
-        });
+        const model = client.getGenerativeModel(
+          {
+            model: modelId,
+          },
+          requestOptions,
+        );
         await model.generateContent("Say hi");
         return true;
       } catch {

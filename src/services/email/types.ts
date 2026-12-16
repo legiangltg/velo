@@ -51,8 +51,10 @@ export interface EmailProvider {
   // Actions (operate on thread/message level)
   archive(threadId: string, messageIds: string[]): Promise<void>;
   trash(threadId: string, messageIds: string[]): Promise<void>;
+  trashMessage?(messageId: string): Promise<void>;
   untrash(threadId: string, messageIds: string[]): Promise<void>;
   permanentDelete(threadId: string, messageIds: string[]): Promise<void>;
+  permanentDeleteMessage?(messageId: string): Promise<void>;
   markRead(
     threadId: string,
     messageIds: string[],

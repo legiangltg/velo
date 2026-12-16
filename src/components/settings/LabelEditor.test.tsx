@@ -224,4 +224,26 @@ describe("LabelEditor", () => {
     expect(screen.getByText("+ Add label")).toBeInTheDocument();
     expect(screen.getAllByTitle("Move up")).toHaveLength(2);
   });
+
+  it("reorders labels via drag and drop", async () => {
+    mockReorderLabels.mockResolvedValue(undefined);
+    setStoreWithLabels([
+      { id: "L1", accountId: "acc1", name: "Work", type: "user", colorBg: null, colorFg: null, sortOrder: 0 },
+      { id: "L2", accountId: "acc1", name: "Personal", type: "user", colorBg: null, colorFg: null, sortOrder: 1 },
+      { id: "L3", accountId: "acc1", name: "Finance", type: "user", colorBg: null, colorFg: null, sortOrder: 2 },
+    ]);
+
+    render(<LabelEditor />);
+
+    const sourceRow = screen.getByText("Finance").closest("[draggable='true']")!;
+    const targetRow = screen.getByText("Work").closest("[draggable='true']")!;
+
+    fireEvent.dragStart(sourceRow);
+    fireEvent.dragOver(targetRow);
+    fireEvent.drop(targetRow);
+
+    await waitFor(() => {
+      expect(mockReorderLabels).toHaveBeenCalledWith("acc1", ["L3", "L1", "L2"]);
+    });
+  });
 });

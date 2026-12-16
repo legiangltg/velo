@@ -5,12 +5,15 @@ import type { AiProviderClient, AiCompletionRequest } from "../types";
 let instance: OpenAI | null = null;
 let cachedKey: string | null = null;
 
-function getClient(serverUrl: string, model: string): OpenAI {
-  const cacheKey = `${serverUrl}|${model}`;
+function getClient(serverUrl: string, model: string, apiKey?: string): OpenAI {
+  const trimmedUrl = serverUrl.trim().replace(/\/+$/, "");
+  const baseURL = trimmedUrl.endsWith("/v1") ? trimmedUrl : `${trimmedUrl}/v1`;
+  const effectiveApiKey = apiKey?.trim() || "ollama";
+  const cacheKey = `${baseURL}|${model}|${effectiveApiKey}`;
   if (!instance || cachedKey !== cacheKey) {
     instance = new OpenAI({
-      baseURL: `${serverUrl.replace(/\/+$/, "")}/v1`,
-      apiKey: "ollama",
+      baseURL,
+      apiKey: effectiveApiKey,
       dangerouslyAllowBrowser: true,
       fetch,
     });
@@ -19,8 +22,12 @@ function getClient(serverUrl: string, model: string): OpenAI {
   return instance;
 }
 
-export function createOllamaProvider(serverUrl: string, model: string): AiProviderClient {
-  const client = getClient(serverUrl, model);
+export function createOllamaProvider(
+  serverUrl: string,
+  model: string,
+  apiKey?: string,
+): AiProviderClient {
+  const client = getClient(serverUrl, model, apiKey);
 
   return {
     async complete(req: AiCompletionRequest): Promise<string> {
