@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { useUIStore } from "@/stores/uiStore";
-import { useThreadStore } from "@/stores/threadStore";
+import { useThreadStore, type Thread } from "@/stores/threadStore";
+import { confirmGroupedThreadDelete, hasGroupedThreads } from "@/stores/confirmDialogStore";
 import { useComposerStore } from "@/stores/composerStore";
 import { useAccountStore } from "@/stores/accountStore";
 import { useShortcutStore } from "@/stores/shortcutStore";
@@ -315,6 +316,21 @@ async function executeAction(actionId: string): Promise<void> {
       const isTrashView = deleteLabelCtx === "trash";
       const isDraftsView = deleteLabelCtx === "drafts";
       const multiDeleteIds = useThreadStore.getState().selectedThreadIds;
+      const targetDeleteIds =
+        multiDeleteIds.size > 0
+          ? [...multiDeleteIds]
+          : selectedId
+            ? [selectedId]
+            : [];
+      const targetThreads = targetDeleteIds
+        .map((id) => threads.find((t) => t.id === id))
+        .filter((t): t is Thread => Boolean(t));
+      if (
+        hasGroupedThreads(targetThreads) &&
+        !(await confirmGroupedThreadDelete(targetThreads, isTrashView || isDraftsView))
+      ) {
+        break;
+      }
       if (multiDeleteIds.size > 0 && activeAccountId) {
         const ids = [...multiDeleteIds];
         for (const id of ids) {

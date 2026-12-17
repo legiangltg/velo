@@ -226,4 +226,24 @@ describe("uiStore", () => {
     expect(useUIStore.getState().yearFilter).toBeNull();
     expect(useUIStore.getState().monthFilter).toBeNull();
   });
+
+  it("setManualOffline and setOnline combine to compute effective isOnline", () => {
+    useUIStore.setState({ navigatorOnline: true, manualOffline: false, isOnline: true });
+
+    useUIStore.getState().setManualOffline(true);
+    expect(setSetting).toHaveBeenCalledWith("offline_mode", "true");
+    expect(useUIStore.getState().manualOffline).toBe(true);
+    expect(useUIStore.getState().isOnline).toBe(false);
+
+    // Network coming back while manual offline is still active keeps app offline
+    useUIStore.getState().setOnline(true);
+    expect(useUIStore.getState().isOnline).toBe(false);
+
+    useUIStore.getState().setManualOffline(false);
+    expect(setSetting).toHaveBeenCalledWith("offline_mode", "false");
+    expect(useUIStore.getState().isOnline).toBe(true);
+
+    useUIStore.getState().setOnline(false);
+    expect(useUIStore.getState().isOnline).toBe(false);
+  });
 });

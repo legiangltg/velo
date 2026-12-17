@@ -64,4 +64,21 @@ describe("searchMessages", () => {
     expect(sql).toContain("a.filename LIKE '%' || $2 || '%'");
     expect(params).toEqual(["acc-1", ".pdf", 15]);
   });
+
+  it("scopes SENT search to SENT label and user-sent messages, while All Mail excludes TRASH/SPAM", async () => {
+    mockSelect.mockResolvedValueOnce([]);
+    await searchMessages("to:hienhv", "acc-1", 500, undefined, undefined, "SENT");
+    const [sentSql, sentParams] = mockSelect.mock.calls[0]!;
+    expect(sentSql).toContain("tl_s.label_id = $3");
+    expect(sentSql).toContain("send_as_aliases");
+    expect(sentSql).toContain("m.imap_folder IN");
+    expect(sentParams).toEqual(["acc-1", "hienhv", "SENT", 500]);
+
+    mockSelect.mockResolvedValueOnce([]);
+    await searchMessages("to:hienhv", "acc-1", 500, undefined, undefined, "");
+    const [allSql, allParams] = mockSelect.mock.calls[1]!;
+    expect(allSql).toContain("tl_s.label_id IN ('TRASH', 'SPAM')");
+    expect(allSql).not.toContain("send_as_aliases");
+    expect(allParams).toEqual(["acc-1", "hienhv", 500]);
+  });
 });

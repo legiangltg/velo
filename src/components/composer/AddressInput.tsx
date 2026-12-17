@@ -49,7 +49,7 @@ export function AddressInput({
   );
 
   const addAddress = useCallback(
-    (address: string) => {
+    (address: string, shouldRefocus: boolean = true) => {
       const trimmed = address.trim();
       if (trimmed && !addresses.includes(trimmed)) {
         onChange([...addresses, trimmed]);
@@ -57,7 +57,9 @@ export function AddressInput({
       setInputValue("");
       setSuggestions([]);
       setShowSuggestions(false);
-      inputRef.current?.focus();
+      if (shouldRefocus) {
+        inputRef.current?.focus();
+      }
     },
     [addresses, onChange],
   );
@@ -103,6 +105,7 @@ export function AddressInput({
           >
             {addr}
             <button
+              type="button"
               onClick={() => onChange(addresses.filter((a) => a !== addr))}
               className="hover:text-danger text-[0.625rem] leading-none"
             >
@@ -120,7 +123,7 @@ export function AddressInput({
             // Delay to allow click on suggestion
             if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
             blurTimerRef.current = setTimeout(() => setShowSuggestions(false), 150);
-            if (inputValue.trim()) addAddress(inputValue);
+            if (inputValue.trim()) addAddress(inputValue, false);
           }}
           placeholder={addresses.length === 0 ? placeholder : ""}
           aria-label={label}
@@ -132,6 +135,7 @@ export function AddressInput({
           <div className="absolute top-full left-0 mt-1 w-full bg-bg-primary border border-border-primary rounded-md shadow-lg z-50 py-1">
             {suggestions.map((contact, i) => (
               <button
+                type="button"
                 key={contact.id}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => addAddress(contact.email)}

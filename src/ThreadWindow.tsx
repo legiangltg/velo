@@ -3,6 +3,7 @@ import { ThreadView } from "./components/email/ThreadView";
 import { Composer } from "./components/composer/Composer";
 import { UndoSendToast } from "./components/composer/UndoSendToast";
 import { SelectionTranslator } from "./components/ai/SelectionTranslator";
+import { GroupedDeleteConfirmHost } from "./components/ui/GroupedDeleteConfirmHost";
 import { useAccountStore } from "./stores/accountStore";
 import { useUIStore } from "./stores/uiStore";
 import { hydrateWindowLanguage } from "./hooks/useSyncWindowLanguage";
@@ -200,6 +201,7 @@ export default function ThreadWindow() {
       <Composer />
       <UndoSendToast />
       <SelectionTranslator />
+      <GroupedDeleteConfirmHost />
     </div>
   );
 }

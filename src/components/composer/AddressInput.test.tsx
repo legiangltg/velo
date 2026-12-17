@@ -81,4 +81,40 @@ describe("AddressInput debounce behavior", () => {
     expect(mockSearchContacts).toHaveBeenCalledTimes(1);
     expect(mockSearchContacts).toHaveBeenCalledWith("john", 5);
   });
+
+  it("keeps input focused after committing first recipient so second recipient can be typed smoothly", () => {
+    const onChange = vi.fn();
+    const { getByRole } = render(
+      <AddressInput label="Cc" addresses={[]} onChange={onChange} />,
+    );
+
+    const input = getByRole("textbox", { name: "Cc" }) as HTMLInputElement;
+    input.focus();
+    fireEvent.change(input, { target: { value: "first@example.com" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    expect(onChange).toHaveBeenCalledWith(["first@example.com"]);
+    expect(input.value).toBe("");
+    expect(document.activeElement).toBe(input);
+  });
+
+  it("commits pending input on blur without stealing focus back", () => {
+    const onChange = vi.fn();
+    const { getByRole } = render(
+      <div>
+        <AddressInput label="Cc" addresses={["first@example.com"]} onChange={onChange} />
+        <input aria-label="Subject" />
+      </div>,
+    );
+
+    const ccInput = getByRole("textbox", { name: "Cc" });
+    const subjectInput = getByRole("textbox", { name: "Subject" });
+    ccInput.focus();
+    fireEvent.change(ccInput, { target: { value: "second@example.com" } });
+    subjectInput.focus();
+    fireEvent.blur(ccInput);
+
+    expect(onChange).toHaveBeenCalledWith(["first@example.com", "second@example.com"]);
+    expect(document.activeElement).toBe(subjectInput);
+  });
 });

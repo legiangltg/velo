@@ -164,7 +164,7 @@ const MIGRATIONS = [
         ('theme', 'system'),
         ('sidebar_collapsed', 'false'),
         ('reading_pane_position', 'right'),
-        ('sync_period_days', '365'),
+        ('sync_period_days', '0'),
         ('notifications_enabled', 'true'),
         ('undo_send_delay_seconds', '5'),
         ('default_font', 'system'),

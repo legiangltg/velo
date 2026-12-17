@@ -1,22 +1,65 @@
 import { getEmailProvider } from "@/services/email/providerFactory";
+import { cacheAttachment, loadCachedAttachment } from "@/services/attachments/cacheManager";
+import { getDb } from "@/services/db/connection";
+import { useUIStore } from "@/stores/uiStore";
 
 /**
- * Fetch an email attachment via the active mail provider and decode it into raw bytes.
- * Normalizes URL-safe base64 (Gmail API) and strips whitespace (IMAP/MIME line breaks).
+ * Decode URL-safe or standard base64 (with optional whitespace) into raw bytes.
+ */
+export function normalizeBase64ToBytes(raw: string): Uint8Array {
+  const base64 = raw.replace(/-/g, "+").replace(/_/g, "/").replace(/\s+/g, "");
+  const binaryStr = atob(base64);
+  const bytes = new Uint8Array(binaryStr.length);
+  for (let i = 0; i < binaryStr.length; i++) {
+    bytes[i] = binaryStr.charCodeAt(i);
+  }
+  return bytes;
+}
+
+/**
+ * Fetch an email attachment from local offline cache first, or via the active
+ * mail provider when online (and cache it locally for future offline access).
  */
 export async function fetchAttachmentBytes(
   accountId: string,
   messageId: string,
   attachmentPartId: string,
 ): Promise<Uint8Array> {
+  let cachedRow: { id: string; local_path: string | null } | null = null;
+  try {
+    const db = await getDb();
+    const rows = await db.select<{ id: string; local_path: string | null }[]>(
+      `SELECT id, local_path FROM attachments
+       WHERE account_id = $1 AND message_id = $2
+         AND (gmail_attachment_id = $3 OR imap_part_id = $3 OR id = $3)
+       LIMIT 1`,
+      [accountId, messageId, attachmentPartId],
+    );
+    cachedRow = rows[0] ?? null;
+    if (cachedRow?.local_path) {
+      const cached = await loadCachedAttachment(cachedRow.local_path);
+      if (cached) {
+        return cached;
+      }
+    }
+  } catch {
+    // DB or cache unavailable (e.g. unit test mocks) — fall through to provider fetch
+  }
+
+  const isOffline =
+    (useUIStore as unknown as { getState?: () => { isOnline?: boolean } }).getState?.()?.isOnline === false;
+  if (isOffline) {
+    throw new Error("Offline mode: attachment is not available in local cache");
+  }
+
   const provider = await getEmailProvider(accountId);
   const response = await provider.fetchAttachment(messageId, attachmentPartId);
-  const base64 = response.data.replace(/-/g, "+").replace(/_/g, "/").replace(/\s+/g, "");
-  const binaryStr = atob(base64);
-  const bytes = new Uint8Array(binaryStr.length);
-  for (let i = 0; i < binaryStr.length; i++) {
-    bytes[i] = binaryStr.charCodeAt(i);
+  const bytes = normalizeBase64ToBytes(response.data);
+
+  if (cachedRow?.id) {
+    cacheAttachment(cachedRow.id, bytes).catch(() => {});
   }
+
   return bytes;
 }
 

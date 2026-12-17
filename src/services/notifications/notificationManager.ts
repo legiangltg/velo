@@ -1,15 +1,13 @@
+import { invoke } from "@tauri-apps/api/core";
 import {
-  isPermissionGranted,
-  requestPermission,
   sendNotification,
   registerActionTypes,
   onAction,
 } from "@tauri-apps/plugin-notification";
 import { getSetting } from "../db/settings";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { useComposerStore } from "../../stores/composerStore";
-import { navigateToLabel } from "../../router/navigate";
 import { normalizeEmail } from "@/utils/emailUtils";
+import { translate } from "@/i18n";
 
 let initialized = false;
 let notificationsEnabled = true;
@@ -32,6 +30,68 @@ async function showAndFocusMainWindow(): Promise<void> {
   }
 }
 
+async function isNotificationsSettingEnabled(): Promise<boolean> {
+  try {
+    const setting = await getSetting("notifications_enabled");
+    const enabled = setting !== "false";
+    notificationsEnabled = enabled;
+    return enabled;
+  } catch {
+    return notificationsEnabled;
+  }
+}
+
+/**
+ * Update cached notification enabled flag immediately when user toggles Settings.
+ */
+export function setNotificationsEnabled(enabled: boolean): void {
+  notificationsEnabled = enabled;
+}
+
+/**
+ * Send an OS desktop notification directly via Velo's native Rust command
+ * (`show_desktop_notification`), which registers Velo's Windows AppUserModelID
+ * for unpackaged/portable builds, shows Windows Toasts with proper error reporting,
+ * and falls back to `tauri-plugin-notification` on macOS/Linux.
+ */
+async function dispatchOsNotification(payload: {
+  title: string;
+  body: string;
+  actionTypeId?: string;
+}): Promise<void> {
+  try {
+    await invoke("show_desktop_notification", {
+      title: payload.title,
+      body: payload.body,
+      silent: false,
+    });
+  } catch (err) {
+    // Fallback only for non-Tauri browser environments
+    const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+    if (
+      !isTauri &&
+      typeof window !== "undefined" &&
+      "Notification" in window &&
+      window.Notification.permission === "granted"
+    ) {
+      sendNotification(payload);
+      return;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Send an immediate test notification (for Settings > Notifications).
+ */
+export async function sendTestNotification(): Promise<void> {
+  await dispatchOsNotification({
+    title: translate("settings.notifications.testTitle"),
+    body: translate("settings.notifications.testBody"),
+    actionTypeId: "default",
+  });
+}
+
 /**
  * Initialize notification permissions and action types.
  */
@@ -39,20 +99,14 @@ export async function initNotifications(): Promise<void> {
   if (initialized) return;
   initialized = true;
 
-  const setting = await getSetting("notifications_enabled");
-  notificationsEnabled = setting !== "false";
+  notificationsEnabled = await isNotificationsSettingEnabled();
 
-  if (!notificationsEnabled) return;
-
-  let granted = await isPermissionGranted();
-  if (!granted) {
-    const permission = await requestPermission();
-    granted = permission === "granted";
-  }
-
-  if (!granted) {
-    notificationsEnabled = false;
-    return;
+  // Check native plugin permission directly via Tauri IPC (on Windows this is Granted).
+  // Register action types and handlers (only supported on mobile/macOS platforms).
+  try {
+    await invoke("plugin:notification|is_permission_granted");
+  } catch {
+    // Non-Tauri environment
   }
 
   // Register action types and handlers (not available on all platforms)
@@ -77,6 +131,7 @@ export async function initNotifications(): Promise<void> {
 
       if (actionId === "reply" && ctx?.threadId && ctx?.accountId) {
         await showAndFocusMainWindow();
+        const { useComposerStore } = await import("../../stores/composerStore");
         useComposerStore.getState().openComposer({
           mode: "reply",
           to: ctx.fromAddress ? [ctx.fromAddress] : [],
@@ -93,6 +148,7 @@ export async function initNotifications(): Promise<void> {
       } else {
         await showAndFocusMainWindow();
         if (ctx?.threadId) {
+          const { navigateToLabel } = await import("../../router/navigate");
           navigateToLabel("inbox", { threadId: ctx.threadId });
         }
       }
@@ -107,6 +163,8 @@ export async function initNotifications(): Promise<void> {
  * Batches notifications to avoid spam during sync.
  */
 let pendingCount = 0;
+let pendingFrom = "";
+let pendingSubject = "";
 let notifyTimer: ReturnType<typeof setTimeout> | null = null;
 
 export function queueNewEmailNotification(
@@ -119,6 +177,8 @@ export function queueNewEmailNotification(
   if (!notificationsEnabled) return;
 
   pendingCount++;
+  pendingFrom = from;
+  pendingSubject = subject;
 
   // Store context for action handling
   const ctx = { threadId, accountId, fromAddress, subject };
@@ -128,21 +188,32 @@ export function queueNewEmailNotification(
   // Debounce: wait 2s before showing, to batch during sync
   if (notifyTimer) clearTimeout(notifyTimer);
   notifyTimer = setTimeout(() => {
-    if (pendingCount === 1) {
-      sendNotification({
-        title: from,
-        body: subject || "(No subject)",
-        actionTypeId: "email",
-      });
-    } else if (pendingCount > 1) {
-      sendNotification({
-        title: "Velo",
-        body: `${pendingCount} new emails`,
-        actionTypeId: "email",
-      });
-    }
+    const count = pendingCount;
+    const latestFrom = pendingFrom;
+    const latestSubject = pendingSubject;
     pendingCount = 0;
     notifyTimer = null;
+
+    void (async () => {
+      if (!(await isNotificationsSettingEnabled())) return;
+      try {
+        if (count === 1) {
+          await dispatchOsNotification({
+            title: latestFrom,
+            body: latestSubject || translate("notification.noSubject"),
+            actionTypeId: "email",
+          });
+        } else if (count > 1) {
+          await dispatchOsNotification({
+            title: "Velo",
+            body: translate("notification.newEmailsCount", { count }),
+            actionTypeId: "email",
+          });
+        }
+      } catch (err) {
+        console.warn("[notificationManager] Failed to send email notification:", err);
+      }
+    })();
   }, 2000);
 }
 
@@ -175,11 +246,18 @@ export function notifyFollowUpDue(
   const ctx = { threadId, accountId, subject };
   lastNotificationContext = ctx;
   if (threadId) recentContexts.set(threadId, ctx);
-  sendNotification({
-    title: "Follow up needed",
-    body: subject || "(No subject)",
-    actionTypeId: "email",
-  });
+  void (async () => {
+    if (!(await isNotificationsSettingEnabled())) return;
+    try {
+      await dispatchOsNotification({
+        title: translate("notification.followUpTitle"),
+        body: subject || translate("notification.noSubject"),
+        actionTypeId: "email",
+      });
+    } catch (err) {
+      console.warn("[notificationManager] Failed to send follow-up notification:", err);
+    }
+  })();
 }
 
 /**
@@ -187,9 +265,16 @@ export function notifyFollowUpDue(
  */
 export function notifySnoozeReturn(subject: string): void {
   if (!notificationsEnabled) return;
-  sendNotification({
-    title: "Snoozed email returned",
-    body: subject || "(No subject)",
-    actionTypeId: "default",
-  });
+  void (async () => {
+    if (!(await isNotificationsSettingEnabled())) return;
+    try {
+      await dispatchOsNotification({
+        title: translate("notification.snoozeReturnTitle"),
+        body: subject || translate("notification.noSubject"),
+        actionTypeId: "default",
+      });
+    } catch (err) {
+      console.warn("[notificationManager] Failed to send snooze notification:", err);
+    }
+  })();
 }

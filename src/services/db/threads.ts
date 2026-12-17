@@ -226,6 +226,84 @@ export async function getThreadsForAccount(
   return db.select<DbThread[]>(sql, params);
 }
 
+export interface GetThreadsByIdsOptions {
+  labelId?: string;
+  readFilter?: ThreadReadFilter;
+}
+
+const THREAD_ID_CHUNK_SIZE = 200;
+
+/**
+ * Fetch full scoped thread records for a set of thread IDs (used when displaying
+ * search results across the entire local mailbox rather than only the first 50-thread page).
+ */
+export async function getThreadsByIds(
+  accountId: string,
+  threadIds: string[],
+  options?: GetThreadsByIdsOptions,
+): Promise<DbThread[]> {
+  const uniqueIds = Array.from(new Set(threadIds)).filter(Boolean);
+  if (uniqueIds.length === 0) return [];
+
+  const db = await getDb();
+  const labelId = options?.labelId;
+  const scope: ThreadQueryScope =
+    labelId === "INBOX"
+      ? "inbox"
+      : labelId === "SENT"
+        ? "sent"
+        : labelId === "DRAFT"
+          ? "draft"
+          : "all";
+  const readClause = appendReadFilterClause(options?.readFilter);
+  const scopedLabelId = labelId && labelId.length > 0 ? labelId : null;
+
+  const allRows: DbThread[] = [];
+  for (let i = 0; i < uniqueIds.length; i += THREAD_ID_CHUNK_SIZE) {
+    const chunk = uniqueIds.slice(i, i + THREAD_ID_CHUNK_SIZE);
+    const params: unknown[] = [accountId, ...chunk];
+    const idPlaceholders = chunk.map((_, idx) => `$${idx + 2}`).join(", ");
+
+    let folderClause: string;
+    if (scopedLabelId) {
+      const folderParamIdx = params.length + 1;
+      params.push(scopedLabelId);
+      folderClause = `AND EXISTS (
+        SELECT 1 FROM thread_labels tl
+        WHERE tl.account_id = t.account_id AND tl.thread_id = t.id AND tl.label_id = $${folderParamIdx}
+      )`;
+    } else {
+      folderClause = `AND NOT EXISTS (
+        SELECT 1 FROM thread_labels tl
+        WHERE tl.account_id = t.account_id AND tl.thread_id = t.id AND tl.label_id IN ('TRASH', 'SPAM')
+      )`;
+    }
+
+    const limitParamIdx = params.length + 1;
+    const offsetParamIdx = params.length + 2;
+    params.push(chunk.length, 0);
+
+    const sql = buildScopedThreadQuery(
+      `FROM threads t
+       WHERE t.account_id = $1
+         AND t.id IN (${idPlaceholders})
+         ${folderClause}
+         AND EXISTS (SELECT 1 FROM messages m_has WHERE m_has.account_id = t.account_id AND m_has.thread_id = t.id)${readClause}`,
+      `$${limitParamIdx}`,
+      `$${offsetParamIdx}`,
+      scope,
+    );
+
+    const rows = await db.select<DbThread[]>(sql, params);
+    allRows.push(...rows);
+  }
+
+  return allRows.sort((a, b) => {
+    if (b.is_pinned !== a.is_pinned) return b.is_pinned - a.is_pinned;
+    return (b.last_message_at ?? 0) - (a.last_message_at ?? 0);
+  });
+}
+
 export async function getThreadsForCategory(
   accountId: string,
   category: string,

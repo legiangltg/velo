@@ -14,6 +14,8 @@ export interface AccountSyncState {
   status: "syncing" | "done" | "error";
   text: string;
   detail?: string;
+  syncedCount?: number;
+  totalCount?: number;
 }
 
 export function sortAccountsByOrder(accounts: Account[], savedOrderJson?: string | null): Account[] {

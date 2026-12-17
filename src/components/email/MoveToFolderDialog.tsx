@@ -2,7 +2,8 @@ import { useState, useRef, useCallback, useMemo } from "react";
 import { CSSTransition } from "react-transition-group";
 import { useLabelStore } from "@/stores/labelStore";
 import { useAccountStore } from "@/stores/accountStore";
-import { useThreadStore } from "@/stores/threadStore";
+import { useThreadStore, type Thread } from "@/stores/threadStore";
+import { confirmGroupedThreadDelete, hasGroupedThreads } from "@/stores/confirmDialogStore";
 import {
   archiveThread,
   trashThread,
@@ -85,6 +86,22 @@ export function MoveToFolderDialog({
   const handleSelect = useCallback(
     async (dest: Destination) => {
       if (!activeAccountId || threadIds.length === 0) return;
+      if (dest.id === "TRASH") {
+        const allThreads = useThreadStore.getState().threads;
+        const targetThreads = threadIds
+          .map((id) => allThreads.find((t) => t.id === id))
+          .filter((t): t is Thread => Boolean(t));
+        if (hasGroupedThreads(targetThreads)) {
+          onClose();
+          if (!(await confirmGroupedThreadDelete(targetThreads, false))) {
+            return;
+          }
+          for (const threadId of threadIds) {
+            await trashThread(activeAccountId, threadId, []);
+          }
+          return;
+        }
+      }
       onClose();
 
       for (const threadId of threadIds) {

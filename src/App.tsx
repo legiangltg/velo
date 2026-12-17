@@ -8,12 +8,13 @@ import { CommandPalette } from "./components/search/CommandPalette";
 import { ShortcutsHelp } from "./components/search/ShortcutsHelp";
 import { AskInbox } from "./components/search/AskInbox";
 import { SelectionTranslator } from "./components/ai/SelectionTranslator";
+import { GroupedDeleteConfirmHost } from "./components/ui/GroupedDeleteConfirmHost";
 import { useUIStore } from "./stores/uiStore";
 import { useAccountStore } from "./stores/accountStore";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
 import { runMigrations } from "./services/db/migrations";
 import { getAllAccounts } from "./services/db/accounts";
-import { getSetting } from "./services/db/settings";
+import { getSetting, setSetting } from "./services/db/settings";
 import {
   startBackgroundSync,
   stopBackgroundSync,
@@ -82,6 +83,7 @@ import { getThemeById, COLOR_THEMES } from "./constants/themes";
 import type { ColorThemeId } from "./constants/themes";
 import { router } from "./router";
 import { getSelectedThreadId } from "./router/navigate";
+import { translate } from "@/i18n";
 
 /**
  * Sync bridge: subscribes to router state changes and writes the selected
@@ -125,25 +127,36 @@ export default function App() {
   // Register global keyboard shortcuts
   useKeyboardShortcuts();
 
-  // Network status detection
+  // Network status detection & manual offline toggle orchestration
   useEffect(() => {
     const { setOnline } = useUIStore.getState();
     setOnline(navigator.onLine);
 
-    const handleOnline = () => {
-      setOnline(true);
-      triggerQueueFlush();
-      const accounts = useAccountStore.getState().accounts;
-      const activeIds = accounts.filter((a) => a.isActive).map((a) => a.id);
-      if (activeIds.length > 0) triggerSync(activeIds);
-    };
+    const handleOnline = () => setOnline(true);
     const handleOffline = () => setOnline(false);
 
     window.addEventListener("online", handleOnline);
     window.addEventListener("offline", handleOffline);
+
+    let prevOnline = useUIStore.getState().isOnline;
+    const unsubOnline = useUIStore.subscribe((state) => {
+      if (state.isOnline === prevOnline) return;
+      prevOnline = state.isOnline;
+      const activeIds = useAccountStore.getState().accounts.filter((a) => a.isActive).map((a) => a.id);
+      if (state.isOnline) {
+        triggerQueueFlush();
+        if (activeIds.length > 0) {
+          startBackgroundSync(activeIds);
+        }
+      } else {
+        stopBackgroundSync();
+      }
+    });
+
     return () => {
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
+      unsubOnline();
     };
   }, []);
 
@@ -201,6 +214,12 @@ export default function App() {
         await runMigrations();
 
         const ui = useUIStore.getState();
+
+        // Restore persisted manual offline mode before starting sync
+        const savedOffline = await getSetting("offline_mode");
+        if (savedOffline === "true") {
+          ui.setManualOffline(true);
+        }
 
         // Restore persisted theme
         const savedTheme = await getSetting("theme");
@@ -350,8 +369,8 @@ export default function App() {
           }
         }
 
-        // Start background sync for active accounts
-        if (activeIds.length > 0) {
+        // Start background sync for active accounts (only when online)
+        if (activeIds.length > 0 && useUIStore.getState().isOnline) {
           startBackgroundSync(activeIds);
         }
 
@@ -526,11 +545,26 @@ export default function App() {
       if (status === "syncing") {
         clearTimerFor(accountId);
         if (progress) {
+          const syncedCount = progress.syncedEmails ?? progress.current;
           if (progress.phase === "messages") {
+            const text =
+              progress.total > 0
+                ? `+${syncedCount}/${progress.total}`
+                : `+${syncedCount}`;
+            const detail =
+              progress.total > 0
+                ? translate("syncModal.syncedProgressWithTotal", {
+                    count: syncedCount,
+                    current: progress.current,
+                    total: progress.total,
+                  })
+                : translate("syncModal.syncedProgress", { count: syncedCount });
             setAccountSyncStatus(accountId, {
               status: "syncing",
-              text: `${progress.current}/${progress.total}`,
-              detail: `Syncing ${progress.current}/${progress.total}`,
+              text,
+              detail,
+              syncedCount,
+              totalCount: progress.total,
             });
             // Stream newly stored messages into the UI periodically during long syncs
             const now = Date.now();
@@ -546,24 +580,32 @@ export default function App() {
               detail: "Syncing labels...",
             });
           } else if (progress.phase === "threads") {
+            const text =
+              progress.total > 0
+                ? `+${syncedCount}/${progress.total}`
+                : `${progress.current}/${progress.total}`;
             setAccountSyncStatus(accountId, {
               status: "syncing",
-              text: `${progress.current}/${progress.total}`,
+              text,
               detail: `Threading ${progress.current}/${progress.total}`,
+              syncedCount,
+              totalCount: progress.total,
             });
           }
         } else {
           setAccountSyncStatus(accountId, {
             status: "syncing",
-            text: "Syncing...",
-            detail: "Syncing...",
+            text: "+0",
+            detail: translate("syncModal.syncing"),
+            syncedCount: 0,
           });
         }
       } else if (status === "done") {
+        const stopped = error === "STOPPED";
         setAccountSyncStatus(accountId, {
           status: "done",
-          text: "Synced",
-          detail: "Sync complete",
+          text: stopped ? translate("syncModal.stopped") : "Synced",
+          detail: stopped ? translate("syncModal.stoppedDetail") : "Sync complete",
         });
         scheduleClearFor(accountId, 2_000);
         window.dispatchEvent(new Event("velo-sync-done"));
@@ -688,9 +730,14 @@ export default function App() {
 
     const newest = mapped.find((a) => a.id === selectedAccountId) ?? mapped[mapped.length - 1];
     if (newest) {
+      // Newly added accounts default to full all-time sync (newest → oldest)
+      await setSetting(`sync_period_days_${newest.id}`, "0");
+
       // Sync the new account immediately with priority so it runs ahead of
       // any queued background delta syncs.
-      syncAccount(newest.id, true);
+      if (useUIStore.getState().isOnline) {
+        syncAccount(newest.id, true);
+      }
 
       // Fetch send-as aliases for Gmail API accounts (skip IMAP and CalDAV)
       if (newest.provider !== "caldav" && newest.provider !== "imap") {
@@ -703,7 +750,9 @@ export default function App() {
     // Restart background sync for all accounts, but skip the immediate run
     // since we already triggered the new account's sync above.
     const activeIds = mapped.filter((a) => a.isActive).map((a) => a.id);
-    startBackgroundSync(activeIds, true);
+    if (useUIStore.getState().isOnline) {
+      startBackgroundSync(activeIds, true);
+    }
   }, []);
 
   if (!initialized) {
@@ -775,6 +824,7 @@ export default function App() {
         />
       </ErrorBoundary>
       <ContextMenuPortal />
+      <GroupedDeleteConfirmHost />
       <ErrorBoundary name="SelectionTranslator">
         <SelectionTranslator />
       </ErrorBoundary>

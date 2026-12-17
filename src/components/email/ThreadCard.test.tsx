@@ -101,4 +101,28 @@ describe("ThreadCard", () => {
     const button = container.querySelector("button")!;
     expect(button.className).toContain("bg-red-500/8");
   });
+
+  it("renders a high-contrast message count badge only when messageCount > 1", () => {
+    const { rerender } = render(
+      <ThreadCard
+        thread={makeThread({ messageCount: 1 })}
+        isSelected={false}
+        onClick={onClick}
+      />,
+    );
+    expect(screen.queryByTitle("1 messages")).not.toBeInTheDocument();
+
+    rerender(
+      <ThreadCard
+        thread={makeThread({ messageCount: 4 })}
+        isSelected={false}
+        onClick={onClick}
+      />,
+    );
+    const badge = screen.getByTitle("4 messages");
+    expect(badge).toHaveTextContent("4");
+    expect(badge.className).toContain("font-semibold");
+    expect(badge.className).toContain("text-accent");
+    expect(badge.className).toContain("bg-accent/15");
+  });
 });

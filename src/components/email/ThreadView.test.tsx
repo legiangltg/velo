@@ -221,4 +221,15 @@ describe("ThreadView target message expansion", () => {
     });
     expect(screen.getByTestId("msg-m-older")).toHaveAttribute("data-expanded", "false");
   });
+
+  it("highlights the grouped message count badge in accent color when messages.length > 1", async () => {
+    render(<ThreadView thread={makeThread({ messageCount: 2 })} />);
+
+    await waitFor(() => {
+      const badge = screen.getByText("2 messages in this thread");
+      expect(badge.className).toContain("text-accent");
+      expect(badge.className).toContain("bg-accent/15");
+      expect(badge.className).toContain("font-semibold");
+    });
+  });
 });

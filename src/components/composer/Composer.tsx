@@ -76,6 +76,7 @@ export function Composer() {
   const overlayRef = useRef<HTMLDivElement | null>(null);
 
   const draftId = useComposerStore((s) => s.draftId);
+  const sessionNonce = useComposerStore((s) => s.sessionNonce);
   const threadId = useComposerStore((s) => s.threadId);
   const inReplyToMessageId = useComposerStore((s) => s.inReplyToMessageId);
   const prevSessionKeyRef = useRef<string | null>(null);
@@ -171,7 +172,9 @@ export function Composer() {
       return;
     }
 
-    const sessionKey = `${mode}:${draftId ?? ""}:${inReplyToMessageId ?? ""}:${threadId ?? ""}`;
+    // Key on sessionNonce (incremented only in openComposer) rather than draftId so
+    // background auto-save calling setDraftId does not steal focus from To/Cc/Subject inputs.
+    const sessionKey = `${mode}:${sessionNonce ?? 0}:${inReplyToMessageId ?? ""}:${threadId ?? ""}`;
     if (prevSessionKeyRef.current !== sessionKey) {
       prevSessionKeyRef.current = sessionKey;
       const initialBody = useComposerStore.getState().bodyHtml ?? "";
@@ -181,7 +184,7 @@ export function Composer() {
       }, 40);
       return () => clearTimeout(timer);
     }
-  }, [editor, isOpen, mode, draftId, inReplyToMessageId, threadId]);
+  }, [editor, isOpen, mode, sessionNonce, inReplyToMessageId, threadId]);
 
   // Load signature, aliases, and templates in parallel when composer opens
   useEffect(() => {

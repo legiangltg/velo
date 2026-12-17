@@ -102,6 +102,13 @@ export interface DeltaCheckResult {
   exists?: number | null;
 }
 
+export interface ImapMessageFlags {
+  uid: number;
+  is_read: boolean;
+  is_starred: boolean;
+  is_draft: boolean;
+}
+
 // ---------- SMTP types ----------
 
 export interface SmtpConfig {
@@ -279,6 +286,14 @@ export async function imapDeltaCheck(
   folders: DeltaCheckRequest[]
 ): Promise<DeltaCheckResult[]> {
   return invoke<DeltaCheckResult[]>('imap_delta_check', { config, folders });
+}
+
+export async function imapFetchFlags(
+  config: ImapConfig,
+  folder: string,
+  uids: number[],
+): Promise<ImapMessageFlags[]> {
+  return invoke<ImapMessageFlags[]>('imap_fetch_flags', { config, folder, uids });
 }
 
 /**

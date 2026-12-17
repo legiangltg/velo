@@ -1,5 +1,5 @@
 import { useState, useRef, useCallback, useEffect } from "react";
-import { searchMessages } from "@/services/db/search";
+import { searchMessages, SEARCH_RESULT_LIMIT, resolveSidebarLabelId } from "@/services/db/search";
 import { useAccountStore } from "@/stores/accountStore";
 import { useThreadStore } from "@/stores/threadStore";
 import { useSmartFolderStore } from "@/stores/smartFolderStore";
@@ -98,20 +98,24 @@ export function SearchBar() {
             yearFilter !== null || monthFilter !== null
               ? { year: yearFilter, month: monthFilter }
               : undefined;
+          const scopeLabelId = resolveSidebarLabelId(activeLabel);
           const hits =
             readFilter !== "all"
               ? await searchMessages(
                   value,
                   activeAccountId ?? undefined,
-                  100,
+                  SEARCH_RESULT_LIMIT,
                   dateFilter,
                   readFilter,
+                  scopeLabelId,
                 )
               : await searchMessages(
                   value,
                   activeAccountId ?? undefined,
-                  100,
+                  SEARCH_RESULT_LIMIT,
                   dateFilter,
+                  undefined,
+                  scopeLabelId,
                 );
           if (reqId !== requestIdRef.current) return;
           const threadIds = new Set<string>();
@@ -129,7 +133,7 @@ export function SearchBar() {
         }
       }, 200);
     },
-    [activeAccountId, yearFilter, monthFilter, readFilter],
+    [activeAccountId, activeLabel, yearFilter, monthFilter, readFilter],
   );
 
   const handleClear = useCallback(() => {

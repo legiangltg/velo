@@ -53,12 +53,46 @@ export function appendMessageDateFilterClauses(
   return paramIdx + 1;
 }
 
+/**
+ * Scope message search to a folder/label when searching inside a specific folder,
+ * or exclude TRASH/SPAM when explicitly searching All Mail (scopeLabelId === "").
+ */
+export function appendSearchScopeClauses(
+  scopeLabelId: string | undefined,
+  whereClauses: string[],
+  params: unknown[],
+  paramIdx: number,
+): number {
+  if (scopeLabelId === undefined) return paramIdx;
+
+  if (scopeLabelId === "") {
+    whereClauses.push(
+      `NOT EXISTS (SELECT 1 FROM thread_labels tl_s WHERE tl_s.account_id = m.account_id AND tl_s.thread_id = m.thread_id AND tl_s.label_id IN ('TRASH', 'SPAM'))`,
+    );
+    return paramIdx;
+  }
+
+  whereClauses.push(
+    `EXISTS (SELECT 1 FROM thread_labels tl_s WHERE tl_s.account_id = m.account_id AND tl_s.thread_id = m.thread_id AND tl_s.label_id = $${paramIdx})`,
+  );
+  params.push(scopeLabelId);
+
+  if (scopeLabelId === "SENT") {
+    whereClauses.push(
+      `(m.imap_folder IN (SELECT l.imap_folder_path FROM labels l WHERE l.account_id = m.account_id AND l.id = 'SENT' AND l.imap_folder_path IS NOT NULL) OR lower(coalesce(m.from_address, '')) = lower(coalesce((SELECT a.email FROM accounts a WHERE a.id = m.account_id LIMIT 1), '')) OR EXISTS (SELECT 1 FROM send_as_aliases sa WHERE sa.account_id = m.account_id AND lower(sa.email) = lower(coalesce(m.from_address, ''))))`,
+    );
+  }
+
+  return paramIdx + 1;
+}
+
 export function buildSearchQuery(
   parsed: ParsedSearchQuery,
   accountId?: string,
   limit = 50,
   dateFilter?: SearchDateFilter,
   offset = 0,
+  scopeLabelId?: string,
 ): BuiltQuery {
   const params: unknown[] = [];
   let paramIdx = 1;
@@ -178,6 +212,9 @@ export function buildSearchQuery(
 
   // Optional year / month filter (ms timestamps)
   paramIdx = appendMessageDateFilterClauses(dateFilter, whereClauses, params, paramIdx);
+
+  // Optional folder / label scope (undefined = unscoped, "" = All Mail excluding TRASH/SPAM)
+  paramIdx = appendSearchScopeClauses(scopeLabelId, whereClauses, params, paramIdx);
 
   // label: operator
   if (parsed.label) {

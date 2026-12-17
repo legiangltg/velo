@@ -79,26 +79,22 @@ export const ThreadCard = memo(function ThreadCard({ thread, isSelected, onClick
       onContextMenu={handleContextMenu}
       aria-label={`${thread.isRead ? "" : "Unread "}email from ${thread.fromName ?? thread.fromAddress ?? "Unknown"}: ${thread.subject ?? "(No subject)"}`}
       aria-selected={isSelected}
-      className={`w-full text-left border-b border-border-secondary group hover-lift press-scale ${
-        emailDensity === "compact" ? "px-3 py-1.5" : emailDensity === "spacious" ? "px-4 py-4" : "px-4 py-3"
-      } ${
-        isDragging
+      className={`w-full text-left border-b border-border-secondary group hover-lift press-scale ${emailDensity === "compact" ? "px-3 py-1.5" : emailDensity === "spacious" ? "px-4 py-4" : "px-4 py-3"
+        } ${isDragging
           ? "opacity-50"
           : isMultiSelected
             ? "bg-accent/10"
             : isSelected
               ? "bg-bg-selected"
               : "hover:bg-bg-hover"
-      } ${isSpam ? "bg-red-500/8 dark:bg-red-500/10" : ""}`}
+        } ${isSpam ? "bg-red-500/8 dark:bg-red-500/10" : ""}`}
     >
       <div className="flex items-start gap-3">
         {/* Avatar */}
         <div
-          className={`rounded-full flex items-center justify-center shrink-0 font-medium text-white ${
-            emailDensity === "compact" ? "w-7 h-7 text-xs" : emailDensity === "spacious" ? "w-10 h-10 text-sm" : "w-9 h-9 text-sm"
-          } ${
-            isMultiSelected ? "bg-accent" : thread.isRead ? "bg-text-tertiary" : "bg-accent"
-          }`}
+          className={`rounded-full flex items-center justify-center shrink-0 font-medium text-white ${emailDensity === "compact" ? "w-7 h-7 text-xs" : emailDensity === "spacious" ? "w-10 h-10 text-sm" : "w-9 h-9 text-sm"
+            } ${isMultiSelected ? "bg-accent" : thread.isRead ? "bg-text-tertiary" : "bg-accent"
+            }`}
         >
           {isMultiSelected ? <Check size={emailDensity === "compact" ? 14 : 16} /> : initial}
         </div>
@@ -108,11 +104,10 @@ export const ThreadCard = memo(function ThreadCard({ thread, isSelected, onClick
           {/* First row: sender + date */}
           <div className="flex items-center justify-between gap-2">
             <span
-              className={`text-sm truncate ${
-                thread.isRead
-                  ? "text-text-secondary"
-                  : "font-semibold text-text-primary"
-              }`}
+              className={`text-sm truncate ${thread.isRead
+                ? "text-text-secondary"
+                : "font-semibold text-text-primary"
+                }`}
             >
               {thread.fromName ?? thread.fromAddress ?? "Unknown"}
             </span>
@@ -123,9 +118,8 @@ export const ThreadCard = memo(function ThreadCard({ thread, isSelected, onClick
 
           {/* Subject */}
           <div
-            className={`text-sm truncate mt-0.5 ${
-              thread.isRead ? "text-text-secondary" : "text-text-primary"
-            }`}
+            className={`text-sm truncate mt-0.5 ${thread.isRead ? "text-text-secondary" : "text-text-primary"
+              }`}
           >
             {thread.subject ?? "(No subject)"}
           </div>
@@ -166,7 +160,10 @@ export const ThreadCard = memo(function ThreadCard({ thread, isSelected, onClick
               </span>
             )}
             {thread.messageCount > 1 && (
-              <span className="text-xs text-text-tertiary shrink-0 bg-bg-tertiary rounded-full px-1.5">
+              <span
+                className="inline-flex items-center justify-center min-w-[1.35rem] px-1.5 py-0.5 text-xs font-semibold leading-none tabular-nums text-accent bg-accent/15 border border-accent/30 rounded-full shrink-0"
+                title={`${thread.messageCount} messages`}
+              >
                 {thread.messageCount}
               </span>
             )}

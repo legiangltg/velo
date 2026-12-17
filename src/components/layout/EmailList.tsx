@@ -5,6 +5,7 @@ import { CategoryTabs } from "../email/CategoryTabs";
 import { SearchBar } from "../search/SearchBar";
 import { EmailListSkeleton } from "../ui/Skeleton";
 import { useThreadStore, type Thread } from "@/stores/threadStore";
+import { confirmGroupedThreadDelete, hasGroupedThreads } from "@/stores/confirmDialogStore";
 import { useAccountStore } from "@/stores/accountStore";
 import { useUIStore } from "@/stores/uiStore";
 import { useActiveLabel, useSelectedThreadId, useActiveCategory } from "@/hooks/useRouteNavigation";
@@ -12,6 +13,7 @@ import { navigateToThread, navigateToLabel } from "@/router/navigate";
 import {
   getThreadsForAccount,
   getThreadsForCategory,
+  getThreadsByIds,
   getAvailableThreadYears,
   getThreadLabelIds,
   deleteThread as deleteThreadFromDb,
@@ -33,10 +35,15 @@ import { useSmartFolderStore } from "@/stores/smartFolderStore";
 import { useContextMenuStore } from "@/stores/contextMenuStore";
 import { useComposerStore } from "@/stores/composerStore";
 import { getMessagesForThread } from "@/services/db/messages";
-import { searchMessages } from "@/services/db/search";
+import {
+  searchMessages,
+  SEARCH_RESULT_LIMIT,
+  SIDEBAR_LABEL_MAP,
+  resolveSidebarLabelId,
+} from "@/services/db/search";
 import { getSmartFolderSearchQuery, mapSmartFolderRows, type SmartFolderRow } from "@/services/search/smartFolderQuery";
 import { getDb } from "@/services/db/connection";
-import { Archive, Trash2, RotateCcw, RefreshCw, X, Ban, Filter, ChevronRight, Package, FolderSearch, Columns2 } from "lucide-react";
+import { Archive, Trash2, RotateCcw, RefreshCw, X, Ban, Filter, ChevronRight, Package, FolderSearch, Columns2, Square } from "lucide-react";
 import { openCompareWindow } from "@/utils/compareWindow";
 import {
   triggerSync,
@@ -56,16 +63,7 @@ import {
 const PAGE_SIZE = 50;
 
 // Map sidebar labels to Gmail label IDs
-const LABEL_MAP: Record<string, string> = {
-  inbox: "INBOX",
-  starred: "STARRED",
-  sent: "SENT",
-  drafts: "DRAFT",
-  trash: "TRASH",
-  spam: "SPAM",
-  snoozed: "SNOOZED",
-  all: "", // no filter
-};
+const LABEL_MAP = SIDEBAR_LABEL_MAP;
 
 function formatRecipientPreview(toAddresses: string | null | undefined): string {
   if (!toAddresses) return "";
@@ -123,6 +121,10 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
   const [isManualSyncing, setIsManualSyncing] = useState(false);
   const [syncModalOpen, setSyncModalOpen] = useState(false);
   const [syncAuditRefreshKey, setSyncAuditRefreshKey] = useState(0);
+  const activeAccountSync = useAccountStore((s) =>
+    activeAccountId ? s.syncStatusByAccount[activeAccountId] : undefined,
+  );
+  const isAccountSyncing = activeAccountSync?.status === "syncing" || isManualSyncing;
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const [categoryMap, setCategoryMap] = useState<Map<string, string>>(() => new Map());
   const [categoryUnreadCounts, setCategoryUnreadCounts] = useState<Map<string, number>>(() => new Map());
@@ -229,6 +231,15 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
     const isTrashView = activeLabel === "trash";
     const isDraftsView = activeLabel === "drafts";
     const ids = [...selectedThreadIds];
+    const targetThreads = ids
+      .map((id) => threads.find((t) => t.id === id))
+      .filter((t): t is Thread => Boolean(t));
+    if (
+      hasGroupedThreads(targetThreads) &&
+      !(await confirmGroupedThreadDelete(targetThreads, isTrashView || isDraftsView))
+    ) {
+      return;
+    }
     removeThreads(ids);
     try {
       for (const id of ids) {
@@ -314,16 +325,18 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
     [bundleRules],
   );
 
-  // Memoize visible threads (excludes bundled/held threads in "All" inbox view)
+  // Memoize visible threads (excludes bundled/held threads in "All" inbox view when not searching)
   const visibleThreads = useMemo(() => {
-    if (activeLabel !== "inbox" || activeCategory !== "All") return filteredThreads;
+    if (searchThreadIds !== null || activeLabel !== "inbox" || activeCategory !== "All") {
+      return filteredThreads;
+    }
     return filteredThreads.filter((t) => {
       const cat = categoryMap.get(t.id);
       if (cat && bundledCategorySet.has(cat)) return false;
       if (heldThreadIds.has(t.id)) return false;
       return true;
     });
-  }, [filteredThreads, activeLabel, activeCategory, categoryMap, bundledCategorySet, heldThreadIds]);
+  }, [filteredThreads, searchThreadIds, activeLabel, activeCategory, categoryMap, bundledCategorySet, heldThreadIds]);
 
   const mapDbThreads = useCallback(async (dbThreads: Awaited<ReturnType<typeof getThreadsForAccount>>): Promise<Thread[]> => {
     return Promise.all(
@@ -380,6 +393,9 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
   }, [activeAccountId, activeLabel, activeCategory, clearSearch]);
 
   const smartFolderOffsetRef = useRef(0);
+  const loadedSearchSetRef = useRef<Set<string> | null>(null);
+  const prevSearchThreadIdsRef = useRef<Set<string> | null>(null);
+  const prevContextKeyRef = useRef<string>("");
 
   const loadThreads = useCallback(async (opts?: { silent?: boolean }) => {
     if (!activeAccountId) {
@@ -397,6 +413,47 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
         yearFilter !== null || monthFilter !== null
           ? { year: yearFilter, month: monthFilter }
           : undefined;
+
+      // If user is currently viewing search results (e.g. filter change or sync completion),
+      // fetch matching hits and load all matching threads directly from SQLite.
+      const activeSearch = useThreadStore.getState().searchQuery;
+      if (activeSearch.trim().length >= 2) {
+        const scopeLabelId = resolveSidebarLabelId(activeLabel);
+        const hits = await searchMessages(
+          activeSearch,
+          activeAccountId,
+          SEARCH_RESULT_LIMIT,
+          dateFilter,
+          readFilter,
+          scopeLabelId,
+        );
+        if (useThreadStore.getState().searchQuery !== activeSearch) return;
+        const hitThreadIds = new Set<string>();
+        const hitMessageIds = new Map<string, string>();
+        for (const hit of hits) {
+          hitThreadIds.add(hit.thread_id);
+          if (!hitMessageIds.has(hit.thread_id)) {
+            hitMessageIds.set(hit.thread_id, hit.message_id);
+          }
+        }
+        const dbThreads = await getThreadsByIds(
+          activeAccountId,
+          [...hitThreadIds],
+          { labelId: scopeLabelId || undefined, readFilter },
+        );
+        if (useThreadStore.getState().searchQuery !== activeSearch) return;
+        const mapped = await mapDbThreads(dbThreads);
+        if (useThreadStore.getState().searchQuery !== activeSearch) return;
+        loadedSearchSetRef.current = hitThreadIds;
+        setThreads(mapped);
+        setHasMore(false);
+        useThreadStore.getState().setSearch(
+          activeSearch,
+          hitThreadIds,
+          hitMessageIds,
+        );
+        return;
+      }
 
       // Smart folder query path
       if (isSmartFolder && activeSmartFolder) {
@@ -442,38 +499,6 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
         setThreads(mapped);
         setHasMore(dbThreads.length === PAGE_SIZE);
       }
-
-      // If user is currently viewing search results, refresh search hits quietly
-      // without clearing or overwriting their search input.
-      const activeSearch = useThreadStore.getState().searchQuery;
-      if (activeSearch.trim().length >= 2) {
-        try {
-          const hits = await searchMessages(
-            activeSearch,
-            activeAccountId,
-            100,
-            dateFilter,
-            readFilter,
-          );
-          if (useThreadStore.getState().searchQuery === activeSearch) {
-            const hitThreadIds = new Set<string>();
-            const hitMessageIds = new Map<string, string>();
-            for (const hit of hits) {
-              hitThreadIds.add(hit.thread_id);
-              if (!hitMessageIds.has(hit.thread_id)) {
-                hitMessageIds.set(hit.thread_id, hit.message_id);
-              }
-            }
-            useThreadStore.getState().setSearch(
-              activeSearch,
-              hitThreadIds,
-              hitMessageIds,
-            );
-          }
-        } catch {
-          // Keep existing search state if refresh lookup fails
-        }
-      }
     } catch (err) {
       console.error("Failed to load threads:", err);
     } finally {
@@ -484,7 +509,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
   }, [activeAccountId, activeLabel, activeCategory, yearFilter, monthFilter, readFilter, isSmartFolder, activeSmartFolder, setThreads, setLoading, mapDbThreads]);
 
   const loadMore = useCallback(async () => {
-    if (!activeAccountId || loadingMore || !hasMore) return;
+    if (!activeAccountId || loadingMore || !hasMore || searchThreadIds !== null) return;
 
     setLoadingMore(true);
     try {
@@ -546,11 +571,72 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
     } finally {
       setLoadingMore(false);
     }
-  }, [activeAccountId, activeLabel, activeCategory, yearFilter, monthFilter, readFilter, isSmartFolder, activeSmartFolder, threads, loadingMore, hasMore, setThreads, mapDbThreads]);
+  }, [activeAccountId, activeLabel, activeCategory, yearFilter, monthFilter, readFilter, isSmartFolder, activeSmartFolder, threads, loadingMore, hasMore, searchThreadIds, setThreads, mapDbThreads]);
 
   useEffect(() => {
     loadThreads();
   }, [loadThreads]);
+
+  // Load full matching threads from SQLite whenever searchThreadIds changes so results
+  // beyond the initial 50-thread page are always displayed, and restore folder view on clear.
+  useEffect(() => {
+    const contextKey = `${activeAccountId ?? ""}|${activeLabel}|${activeCategory}`;
+    const contextChanged = prevContextKeyRef.current !== contextKey;
+    prevContextKeyRef.current = contextKey;
+
+    const prevIds = prevSearchThreadIdsRef.current;
+    prevSearchThreadIdsRef.current = searchThreadIds;
+
+    if (contextChanged) {
+      loadedSearchSetRef.current = null;
+      return;
+    }
+
+    if (!activeAccountId) return;
+
+    if (searchThreadIds === null) {
+      loadedSearchSetRef.current = null;
+      if (prevIds !== null) {
+        void loadThreads({ silent: true });
+      }
+      return;
+    }
+
+    if (loadedSearchSetRef.current === searchThreadIds) {
+      return;
+    }
+
+    let cancelled = false;
+    const fetchSearchThreads = async () => {
+      try {
+        if (searchThreadIds.size === 0) {
+          loadedSearchSetRef.current = searchThreadIds;
+          setThreads([]);
+          setHasMore(false);
+          return;
+        }
+        const scopeLabelId = resolveSidebarLabelId(activeLabel);
+        const dbThreads = await getThreadsByIds(
+          activeAccountId,
+          [...searchThreadIds],
+          { labelId: scopeLabelId || undefined, readFilter },
+        );
+        if (cancelled || useThreadStore.getState().searchThreadIds !== searchThreadIds) return;
+        const mapped = await mapDbThreads(dbThreads);
+        if (cancelled || useThreadStore.getState().searchThreadIds !== searchThreadIds) return;
+        loadedSearchSetRef.current = searchThreadIds;
+        setThreads(mapped);
+        setHasMore(false);
+      } catch (err) {
+        console.error("Failed to load searched threads:", err);
+      }
+    };
+
+    void fetchSearchThreads();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeAccountId, activeLabel, activeCategory, searchThreadIds, readFilter, setThreads, mapDbThreads, loadThreads]);
 
   useEffect(() => {
     const currentYear = new Date().getFullYear();
@@ -732,7 +818,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
         <SearchBar />
       </div>
 
-        {/* Header */}
+      {/* Header */}
       <div className="px-4 py-2 border-b border-border-primary flex items-center justify-between gap-2">
         <div className="min-w-0">
           <h2 className="text-sm font-semibold text-text-primary capitalize flex items-center gap-1.5">
@@ -745,7 +831,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
                   : LABEL_MAP[activeLabel] !== undefined
                     ? t(`nav.${activeLabel}` as TranslationKey)
                     : userLabels.find((l) => l.id === activeLabel)?.name ??
-                      (activeLabel.startsWith("folder-") ? activeLabel.slice(7) : activeLabel)}
+                    (activeLabel.startsWith("folder-") ? activeLabel.slice(7) : activeLabel)}
             </span>
           </h2>
           <span className="text-xs text-text-tertiary">
@@ -797,7 +883,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
           <button
             type="button"
             onClick={handleManualSync}
-            disabled={!activeAccountId || isManualSyncing}
+            disabled={!activeAccountId || isAccountSyncing}
             title={
               yearFilter !== null && monthFilter !== null
                 ? t("emailList.syncYearMonth", { year: yearFilter, month: String(monthFilter).padStart(2, "0") })
@@ -814,8 +900,26 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
             }
             className="p-1 text-xs bg-bg-tertiary text-text-secondary hover:text-text-primary hover:bg-bg-hover rounded border border-border-primary disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
           >
-            <RefreshCw size={13} className={isManualSyncing ? "animate-spin text-accent" : ""} />
+            <RefreshCw size={13} className={isAccountSyncing ? "animate-spin text-accent" : ""} />
           </button>
+          {activeAccountId && activeAccountSync?.status === "syncing" && (
+            <div className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-medium rounded bg-accent/15 text-accent border border-accent/25 shrink-0">
+              <span className="tabular-nums">{activeAccountSync.text}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  void import("@/services/gmail/syncManager").then(({ cancelAccountSync }) =>
+                    cancelAccountSync?.(activeAccountId),
+                  );
+                }}
+                title={t("syncModal.stopSync")}
+                aria-label={t("syncModal.stopSync")}
+                className="p-0.5 rounded hover:bg-danger/20 hover:text-danger transition-colors cursor-pointer"
+              >
+                <Square size={9} className="fill-current" />
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
@@ -914,7 +1018,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
       <div ref={scrollContainerRef} className="flex-1 overflow-y-auto">
         {isLoading && threads.length === 0 ? (
           <EmailListSkeleton />
-        ) : filteredThreads.length === 0 && bundleRules.length === 0 ? (
+        ) : filteredThreads.length === 0 && (searchThreadIds !== null || bundleRules.length === 0) ? (
           <EmptyStateForContext
             searchQuery={searchQuery}
             activeAccountId={activeAccountId}
@@ -926,7 +1030,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
         ) : (
           <>
             {/* Bundle rows for "All" inbox view */}
-            {activeLabel === "inbox" && activeCategory === "All" && bundleRules.map((rule) => {
+            {searchThreadIds === null && activeLabel === "inbox" && activeCategory === "All" && bundleRules.map((rule) => {
               const summary = bundleSummaries.get(rule.category);
               if (!summary || summary.count === 0) return null;
               const isExpanded = expandedBundles.has(rule.category);

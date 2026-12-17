@@ -4,12 +4,17 @@ import { render, screen, fireEvent } from "@testing-library/react";
 const mockAuditAccountSync = vi.fn();
 const mockSyncMissingForFolder = vi.fn();
 
+const mockStoreState = {
+  activeAccountId: "acc-1",
+  accounts: [
+    { id: "acc-1", email: "me@example.com", provider: "imap" },
+    { id: "acc-2", email: "second@example.com", provider: "gmail" },
+  ],
+};
+
 vi.mock("@/stores/accountStore", () => ({
   useAccountStore: (selector: (s: Record<string, unknown>) => unknown) =>
-    selector({
-      activeAccountId: "acc-1",
-      accounts: [{ id: "acc-1", email: "me@example.com", provider: "imap" }],
-    }),
+    selector(mockStoreState),
 }));
 
 vi.mock("@/services/sync/syncAudit", () => ({
@@ -100,5 +105,14 @@ describe("SyncAuditSection", () => {
       expect(mockSyncMissingForFolder).toHaveBeenCalledWith("acc-1", "INBOX");
       expect(screen.getByText(/All synced \(150 \/ 150 messages\)/)).toBeInTheDocument();
     });
+  });
+
+  it("follows controlled accountId prop without showing a separate selector dropdown", () => {
+    const { rerender } = render(<SyncAuditSection accountId="acc-1" />);
+    expect(screen.queryByRole("combobox")).toBeNull();
+    expect(screen.getByText(/me@example\.com/)).toBeInTheDocument();
+
+    rerender(<SyncAuditSection accountId="acc-2" />);
+    expect(screen.getByText(/second@example\.com/)).toBeInTheDocument();
   });
 });

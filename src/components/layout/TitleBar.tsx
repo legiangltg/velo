@@ -67,15 +67,18 @@ function AccountTabAvatar({ account, isActive }: { account: Account; isActive?: 
 function AccountTabSyncBadge({
   sync,
   onInspect,
+  onStop,
   onDismiss,
 }: {
   sync: AccountSyncState;
   onInspect: () => void;
+  onStop?: () => void;
   onDismiss?: () => void;
 }) {
   const { t } = useTranslation();
   const isError = sync.status === "error";
   const isDone = sync.status === "done";
+  const isSyncing = sync.status === "syncing";
   const pillColor = isError
     ? "bg-danger/15 text-danger"
     : isDone
@@ -100,6 +103,20 @@ function AccountTabSyncBadge({
         )}
         {!isDone && <span className="tabular-nums">{sync.text}</span>}
       </button>
+      {isSyncing && onStop && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onStop();
+          }}
+          className="pr-1.5 py-0.5 hover:text-danger transition-colors cursor-pointer"
+          title={t("syncModal.stopSync")}
+          aria-label={t("syncModal.stopSync")}
+        >
+          <Square size={8} className="fill-current" />
+        </button>
+      )}
       {isError && onDismiss && (
         <button
           type="button"
@@ -306,6 +323,11 @@ export function TitleBar({ onAddAccount, onDismissAccountSync }: TitleBarProps) 
                       <AccountTabSyncBadge
                         sync={sync}
                         onInspect={() => setInspectSyncAccountId(account.id)}
+                        onStop={() => {
+                          void import("@/services/gmail/syncManager").then(({ cancelAccountSync }) =>
+                            cancelAccountSync?.(account.id),
+                          );
+                        }}
                         onDismiss={
                           onDismissAccountSync
                             ? () => onDismissAccountSync(account.id)

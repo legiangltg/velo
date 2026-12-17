@@ -17,6 +17,7 @@ import {
   deleteThreadIfEmpty,
   deleteEmptyThreadsForAccount,
   getThreadsForAccount,
+  getThreadsByIds,
   getAvailableThreadYears,
   recomputeThreadStats,
 } from "./threads";
@@ -280,5 +281,65 @@ describe("threads service - folder-aware queries and recompute", () => {
     mockDb.select.mockResolvedValueOnce([]);
     await getThreadsForCategory("acc-1", "Updates", 50, 0, undefined, "read");
     expect(mockDb.select.mock.calls[3]![0]).toContain("AND t.is_read = 1");
+  });
+
+  it("fetches matching threads by IDs across chunks, excludes TRASH/SPAM by default, and sorts descending", async () => {
+    const olderThread = {
+      id: "t-old",
+      account_id: "acc-1",
+      subject: "Old mail",
+      snippet: "to hienhv",
+      last_message_at: 1000,
+      message_count: 1,
+      is_read: 1,
+      is_starred: 0,
+      is_important: 0,
+      has_attachments: 0,
+      is_snoozed: 0,
+      snooze_until: null,
+      is_pinned: 0,
+      is_muted: 0,
+      from_name: "Giang",
+      from_address: "giang@example.com",
+      to_addresses: "hienhv@example.com",
+    };
+    const newerThread = {
+      ...olderThread,
+      id: "t-new",
+      subject: "New mail",
+      last_message_at: 5000,
+    };
+
+    mockDb.select.mockResolvedValueOnce([olderThread, newerThread]);
+    const rows = await getThreadsByIds("acc-1", ["t-old", "t-new", "t-old"], { labelId: "SENT" });
+
+    expect(rows.map((r) => r.id)).toEqual(["t-new", "t-old"]);
+    const [sql, params] = mockDb.select.mock.calls[0]!;
+    expect(sql).toContain("AND t.id IN ($2, $3)");
+    expect(sql).toContain("AND tl.label_id = $4");
+    expect(sql).toContain("l.id = 'SENT'");
+    expect(params).toEqual(["acc-1", "t-old", "t-new", "SENT", 2, 0]);
+  });
+
+  it("excludes TRASH/SPAM across all mail when labelId is omitted in getThreadsByIds", async () => {
+    mockDb.select.mockResolvedValueOnce([]);
+    await getThreadsByIds("acc-1", ["t-all"], { labelId: undefined });
+
+    const [sql, params] = mockDb.select.mock.calls[0]!;
+    expect(sql).toContain("tl.label_id IN ('TRASH', 'SPAM')");
+    expect(params).toEqual(["acc-1", "t-all", 1, 0]);
+  });
+
+  it("scopes getThreadsByIds to TRASH when viewing trash and returns empty array for empty input", async () => {
+    expect(await getThreadsByIds("acc-1", [])).toEqual([]);
+    expect(mockDb.select).not.toHaveBeenCalled();
+
+    mockDb.select.mockResolvedValueOnce([]);
+    await getThreadsByIds("acc-1", ["t-trash"], { labelId: "TRASH", readFilter: "unread" });
+
+    const [sql, params] = mockDb.select.mock.calls[0]!;
+    expect(sql).toContain("tl.label_id = $3");
+    expect(sql).toContain("AND t.is_read = 0");
+    expect(params).toEqual(["acc-1", "t-trash", "TRASH", 1, 0]);
   });
 });

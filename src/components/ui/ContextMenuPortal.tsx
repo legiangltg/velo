@@ -1,7 +1,8 @@
 import { useState, useEffect } from "react";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { useContextMenuStore } from "@/stores/contextMenuStore";
-import { useThreadStore } from "@/stores/threadStore";
+import { useThreadStore, type Thread } from "@/stores/threadStore";
+import { confirmGroupedThreadDelete, hasGroupedThreads } from "@/stores/confirmDialogStore";
 import { useAccountStore } from "@/stores/accountStore";
 import { getActiveLabel } from "@/router/navigate";
 import { useComposerStore } from "@/stores/composerStore";
@@ -306,6 +307,15 @@ function ThreadMenu({
   };
 
   const handleDelete = async () => {
+    const targetThreads = targetIds
+      .map((id) => threads.find((t) => t.id === id))
+      .filter((t): t is Thread => Boolean(t));
+    if (
+      hasGroupedThreads(targetThreads) &&
+      !(await confirmGroupedThreadDelete(targetThreads, isTrashView || isDraftsView))
+    ) {
+      return;
+    }
     for (const id of targetIds) {
       if (isTrashView) {
         await permanentDeleteThread(activeAccountId, id, []);
@@ -330,6 +340,15 @@ function ThreadMenu({
   };
 
   const handlePermanentDelete = async () => {
+    const targetThreads = targetIds
+      .map((id) => threads.find((t) => t.id === id))
+      .filter((t): t is Thread => Boolean(t));
+    if (
+      hasGroupedThreads(targetThreads) &&
+      !(await confirmGroupedThreadDelete(targetThreads, true))
+    ) {
+      return;
+    }
     for (const id of targetIds) {
       if (isDraftsView) {
         const account = useAccountStore.getState().accounts.find((a) => a.id === activeAccountId);

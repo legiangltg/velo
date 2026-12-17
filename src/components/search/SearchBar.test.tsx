@@ -12,6 +12,21 @@ let mockSearchThreadIds: Set<string> | null = null;
 let mockSearchMessageIds: Map<string, string> | null = null;
 
 vi.mock("@/services/db/search", () => ({
+  SEARCH_RESULT_LIMIT: 500,
+  resolveSidebarLabelId: (activeLabel: string) => {
+    if (activeLabel.startsWith("smart-folder:")) return "";
+    const map: Record<string, string> = {
+      inbox: "INBOX",
+      starred: "STARRED",
+      sent: "SENT",
+      drafts: "DRAFT",
+      trash: "TRASH",
+      spam: "SPAM",
+      snoozed: "SNOOZED",
+      all: "",
+    };
+    return map[activeLabel] ?? activeLabel;
+  },
   searchMessages: (...args: unknown[]) => mockSearchMessages(...args),
 }));
 
@@ -195,9 +210,59 @@ describe("SearchBar", () => {
       await Promise.resolve();
     });
 
-    expect(mockSearchMessages).toHaveBeenCalledWith("invoice", "acc-1", 100, {
-      year: 2025,
-      month: 4,
+    expect(mockSearchMessages).toHaveBeenCalledWith(
+      "invoice",
+      "acc-1",
+      500,
+      {
+        year: 2025,
+        month: 4,
+      },
+      undefined,
+      "INBOX",
+    );
+  });
+
+  it("passes SENT scope when searching inside sent folder and empty scope in all mail", async () => {
+    vi.useFakeTimers();
+    mockActiveLabel = "sent";
+    mockSearchMessages.mockResolvedValueOnce([{ thread_id: "t-1", message_id: "m-1" }]);
+
+    const { rerender } = render(<SearchBar />);
+    const input = screen.getByRole("textbox") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "to:hienhv" } });
+
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+      await Promise.resolve();
     });
+
+    expect(mockSearchMessages).toHaveBeenCalledWith(
+      "to:hienhv",
+      "acc-1",
+      500,
+      undefined,
+      undefined,
+      "SENT",
+    );
+
+    mockActiveLabel = "all";
+    mockSearchMessages.mockResolvedValueOnce([{ thread_id: "t-2", message_id: "m-2" }]);
+    rerender(<SearchBar />);
+    fireEvent.change(input, { target: { value: "to:hienhv " } });
+
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+      await Promise.resolve();
+    });
+
+    expect(mockSearchMessages).toHaveBeenLastCalledWith(
+      "to:hienhv ",
+      "acc-1",
+      500,
+      undefined,
+      undefined,
+      "",
+    );
   });
 });

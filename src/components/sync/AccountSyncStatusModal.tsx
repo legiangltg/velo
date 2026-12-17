@@ -1,4 +1,4 @@
-import { AlertCircle, Check, Loader2 } from "lucide-react";
+import { AlertCircle, Check, Loader2, Square } from "lucide-react";
 import { Modal } from "@/components/ui/Modal";
 import { SyncAuditPanel } from "@/components/settings/SyncAuditSection";
 import { useAccountStore, type Account } from "@/stores/accountStore";
@@ -45,7 +45,7 @@ export function AccountSyncStatusModal({
         <div className="p-4 space-y-3">
           {syncStatus && (
             <div
-              className={`flex items-center gap-2 text-xs px-3 py-2 rounded-md border ${
+              className={`flex items-center justify-between gap-2 text-xs px-3 py-2 rounded-md border ${
                 syncStatus.status === "error"
                   ? "bg-danger/10 border-danger/20 text-danger"
                   : syncStatus.status === "done"
@@ -53,16 +53,32 @@ export function AccountSyncStatusModal({
                     : "bg-accent/10 border-accent/20 text-accent"
               }`}
             >
-              {syncStatus.status === "error" ? (
-                <AlertCircle size={14} className="shrink-0" />
-              ) : syncStatus.status === "done" ? (
-                <Check size={14} className="shrink-0" />
-              ) : (
-                <Loader2 size={14} className="shrink-0 animate-spin" />
+              <div className="flex items-center gap-2 min-w-0">
+                {syncStatus.status === "error" ? (
+                  <AlertCircle size={14} className="shrink-0" />
+                ) : syncStatus.status === "done" ? (
+                  <Check size={14} className="shrink-0" />
+                ) : (
+                  <Loader2 size={14} className="shrink-0 animate-spin" />
+                )}
+                <span className="truncate tabular-nums">
+                  {syncStatus.detail ?? syncStatus.text}
+                </span>
+              </div>
+              {syncStatus.status === "syncing" && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void import("@/services/gmail/syncManager").then(({ cancelAccountSync }) =>
+                      cancelAccountSync?.(account.id),
+                    );
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-danger/15 text-danger hover:bg-danger/25 text-[11px] font-medium shrink-0 cursor-pointer transition-colors"
+                >
+                  <Square size={10} className="fill-current" />
+                  {t("syncModal.stopSync")}
+                </button>
               )}
-              <span className="truncate">
-                {syncStatus.detail ?? syncStatus.text}
-              </span>
             </div>
           )}
           <SyncAuditPanel

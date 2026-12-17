@@ -384,6 +384,44 @@ pub async fn fetch_messages(
     })
 }
 
+/// Fetch only UID and IMAP FLAGS for a set of UIDs (lightweight status sync).
+pub async fn fetch_flags(
+    session: &mut ImapSession,
+    folder: &str,
+    uid_range: &str,
+) -> Result<Vec<ImapMessageFlags>, String> {
+    tokio::time::timeout(IMAP_CMD_TIMEOUT, session.select(folder))
+        .await
+        .map_err(|_| format!("SELECT {folder} timed out after {}s", IMAP_CMD_TIMEOUT.as_secs()))?
+        .map_err(|e| format!("SELECT {folder} failed: {e}"))?;
+
+    let raw_fetches = tokio::time::timeout(IMAP_CMD_TIMEOUT, async {
+        let stream = session
+            .uid_fetch(uid_range, "(UID FLAGS)")
+            .await
+            .map_err(|e| format!("UID FETCH FLAGS {folder} failed: {e}"))?;
+        Ok::<_, String>(stream.collect::<Vec<_>>().await)
+    })
+    .await
+    .map_err(|_| format!("UID FETCH FLAGS {folder} timed out after {}s", IMAP_CMD_TIMEOUT.as_secs()))??;
+
+    let mut out = Vec::new();
+    for item in raw_fetches {
+        if let Ok(fetch) = item {
+            if let Some(uid) = fetch.uid {
+                let flags: Vec<_> = fetch.flags().collect();
+                out.push(ImapMessageFlags {
+                    uid,
+                    is_read: flags.iter().any(|f| matches!(f, Flag::Seen)),
+                    is_starred: flags.iter().any(|f| matches!(f, Flag::Flagged)),
+                    is_draft: flags.iter().any(|f| matches!(f, Flag::Draft)),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Fetch a single message body by UID.
 pub async fn fetch_message_body(
     session: &mut ImapSession,
@@ -2313,13 +2351,15 @@ impl ImapIdleManager {
         }
     }
 
-    pub async fn start_watcher<F>(
+    pub async fn start_watcher<F, G>(
         &self,
         account_id: String,
         config: ImapConfig,
         on_new_mail: F,
+        on_auth_error: G,
     ) where
         F: Fn() + Send + Sync + 'static,
+        G: Fn() + Send + Sync + 'static,
     {
         let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
         {
@@ -2343,6 +2383,15 @@ impl ImapIdleManager {
                     }
                     Err(e) => {
                         log::warn!("[IMAP IDLE] Connect failed for {account_id}: {e}");
+                        let lower = e.to_lowercase();
+                        if config.auth_method == "oauth2"
+                            && (lower.contains("authenticate")
+                                || lower.contains("xoauth2")
+                                || lower.contains("auth"))
+                        {
+                            on_auth_error();
+                            break;
+                        }
                         tokio::select! {
                             _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {},
                             _ = stop_rx.changed() => break,
@@ -2367,7 +2416,7 @@ impl ImapIdleManager {
                     continue;
                 }
 
-                // Inner IDLE loop on the live INBOX session (RFC 2177: refresh every 10 min)
+                // Inner IDLE loop on the live INBOX session (RFC 2177: refresh every 5 min)
                 loop {
                     if *stop_rx.borrow() {
                         let _ = session.logout().await;
@@ -2387,10 +2436,10 @@ impl ImapIdleManager {
                         }
                     }
 
-                    // Wait up to 10 minutes for server unilateral update or cancellation
+                    // Wait up to 5 minutes for server unilateral update or cancellation
                     let outcome = {
                         let (idle_fut, stop_src) =
-                            idle.wait_with_timeout(Duration::from_secs(10 * 60));
+                            idle.wait_with_timeout(Duration::from_secs(5 * 60));
                         tokio::select! {
                             res = idle_fut => Some(res),
                             _ = stop_rx.changed() => {

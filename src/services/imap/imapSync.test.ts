@@ -74,6 +74,9 @@ vi.mock("../db/pendingOperations", () => ({
 vi.mock("../oauth/oauthTokenManager", () => ({
   ensureFreshToken: vi.fn(),
 }));
+vi.mock("../filters/filterEngine", () => ({
+  applyFiltersToMessages: vi.fn(),
+}));
 
 import { imapMessageToParsedMessage, imapInitialSync, imapDeltaSync, imapSyncPeriod, imapSyncFolderMissing, formatImapDate, computeSinceDate, isConnectionError } from "./imapSync";
 import {
@@ -1392,5 +1395,50 @@ describe("imapSyncPeriod", () => {
     expect(imapFetchMessages).toHaveBeenCalledWith(expect.anything(), "INBOX", [1]);
     expect(res.fetched).toBe(1);
     expect(upsertMessage).toHaveBeenCalledWith(expect.objectContaining({ id: "imap-acc-period-INBOX-1" }));
+  });
+
+  it("emits +1 per-email syncedEmails increments and halts cleanly on AbortSignal", async () => {
+    const inboxFolder = createMockImapFolder({ name: "Inbox", path: "INBOX", raw_path: "INBOX", special_use: "\\Inbox", exists: 2 });
+    const sentFolder = createMockImapFolder({ name: "Sent", path: "Sent", raw_path: "Sent", special_use: "\\Sent", exists: 1 });
+    vi.mocked(imapListFolders).mockResolvedValue([inboxFolder, sentFolder]);
+    vi.mocked(imapSearchFolder).mockImplementation(async (_cfg, folderPath) => ({
+      uids: folderPath === "INBOX" ? [1, 2] : [10],
+      folder_status: createMockImapFolderStatus({ uidvalidity: 88, exists: folderPath === "INBOX" ? 2 : 1 }),
+    }));
+    vi.mocked(getSyncedImapUidsForFolder).mockResolvedValue([]);
+
+    const controller = new AbortController();
+    const syncedSteps: number[] = [];
+
+    vi.mocked(imapFetchMessages).mockImplementation(async (_cfg, folderPath) => {
+      if (folderPath === "INBOX") {
+        return createMockImapFetchResult([
+          createMockImapMessage({ uid: 2, folder: "INBOX", message_id: "m2@test", date: 1700000200 }),
+          createMockImapMessage({ uid: 1, folder: "INBOX", message_id: "m1@test", date: 1700000100 }),
+        ]);
+      }
+      return createMockImapFetchResult([
+        createMockImapMessage({ uid: 10, folder: "Sent", message_id: "s10@test", date: 1700000300 }),
+      ]);
+    });
+
+    await imapInitialSync(
+      "acc-period",
+      0,
+      (progress) => {
+        if (progress.phase === "messages" && typeof progress.syncedEmails === "number") {
+          syncedSteps.push(progress.syncedEmails);
+          if (progress.syncedEmails === 2) {
+            controller.abort();
+          }
+        }
+      },
+      controller.signal,
+    );
+
+    expect(syncedSteps).toContain(1);
+    expect(syncedSteps).toContain(2);
+    // Sent folder should not be fetched after aborting
+    expect(imapFetchMessages).toHaveBeenCalledTimes(1);
   });
 });

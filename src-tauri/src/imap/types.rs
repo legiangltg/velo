@@ -111,3 +111,11 @@ pub struct RenamedImapFolder {
     pub raw_path: String,
     pub name: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImapMessageFlags {
+    pub uid: u32,
+    pub is_read: bool,
+    pub is_starred: bool,
+    pub is_draft: bool,
+}

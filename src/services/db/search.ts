@@ -3,9 +3,32 @@ import { parseSearchQuery, hasSearchOperators } from "../search/searchParser";
 import {
   buildSearchQuery,
   appendMessageDateFilterClauses,
+  appendSearchScopeClauses,
   type SearchDateFilter,
 } from "../search/searchQueryBuilder";
 import type { ThreadReadFilter } from "./threads";
+
+export const SEARCH_RESULT_LIMIT = 500;
+
+export const SIDEBAR_LABEL_MAP: Record<string, string> = {
+  inbox: "INBOX",
+  starred: "STARRED",
+  sent: "SENT",
+  drafts: "DRAFT",
+  trash: "TRASH",
+  spam: "SPAM",
+  snoozed: "SNOOZED",
+  all: "",
+};
+
+/**
+ * Resolve sidebar activeLabel to the corresponding SQLite label_id.
+ * Returns "" for All Mail and smart folders (searches across all non-Trash/Spam mail).
+ */
+export function resolveSidebarLabelId(activeLabel: string): string {
+  if (activeLabel.startsWith("smart-folder:")) return "";
+  return SIDEBAR_LABEL_MAP[activeLabel] ?? activeLabel;
+}
 
 export interface SearchResult {
   message_id: string;
@@ -48,6 +71,7 @@ export async function searchMessages(
   limit = 50,
   dateFilter?: SearchDateFilter,
   readFilter?: ThreadReadFilter,
+  scopeLabelId?: string,
 ): Promise<SearchResult[]> {
   const db = await getDb();
 
@@ -71,7 +95,7 @@ export async function searchMessages(
       const safeAdjusted = adjusted.freeText
         ? { ...adjusted, freeText: buildSafeFtsQuery(adjusted.freeText) }
         : adjusted;
-      const { sql, params } = buildSearchQuery(safeAdjusted, accountId, limit, dateFilter);
+      const { sql, params } = buildSearchQuery(safeAdjusted, accountId, limit, dateFilter, 0, scopeLabelId);
       try {
         return await db.select<SearchResult[]>(sql, params);
       } catch (err) {
@@ -82,7 +106,7 @@ export async function searchMessages(
             freeText: "",
             body: adjusted.body ?? adjusted.freeText,
           };
-          const fallback = buildSearchQuery(fallbackParsed, accountId, limit, dateFilter);
+          const fallback = buildSearchQuery(fallbackParsed, accountId, limit, dateFilter, 0, scopeLabelId);
           return db.select<SearchResult[]>(fallback.sql, fallback.params);
         }
         throw err;
@@ -111,6 +135,7 @@ export async function searchMessages(
     }
 
     paramIdx = appendMessageDateFilterClauses(dateFilter, whereClauses, params, paramIdx);
+    paramIdx = appendSearchScopeClauses(scopeLabelId, whereClauses, params, paramIdx);
     params.push(limit);
 
     try {
@@ -162,6 +187,7 @@ export async function searchMessages(
   }
 
   likeIdx = appendMessageDateFilterClauses(dateFilter, likeClauses, likeParams, likeIdx);
+  likeIdx = appendSearchScopeClauses(scopeLabelId, likeClauses, likeParams, likeIdx);
   likeParams.push(limit);
 
   const likeHits = await db.select<SearchResult[]>(

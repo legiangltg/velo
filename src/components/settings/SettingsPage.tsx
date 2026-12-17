@@ -26,6 +26,12 @@ import {
   updateAccountOAuthCredentials,
   type DbAccount,
 } from "@/services/db/accounts";
+import {
+  getPendingOpsCount,
+  getFailedOpsCount,
+  retryFailedOperations,
+  clearFailedOperations,
+} from "@/services/db/pendingOperations";
 import { THUNDERBIRD_MICROSOFT_CLIENT_ID } from "@/services/oauth/providers";
 import { removeClient, reauthorizeAccount } from "@/services/gmail/tokenManager";
 import { triggerSync, forceFullSync, resyncAccount } from "@/services/gmail/syncManager";
@@ -175,6 +181,7 @@ export function SettingsPage() {
   const setReduceMotion = useUIStore((s) => s.setReduceMotion);
   const accounts = useAccountStore((s) => s.accounts);
   const activeAccountId = useAccountStore((s) => s.activeAccountId);
+  const syncStatusByAccount = useAccountStore((s) => s.syncStatusByAccount) ?? {};
   const setActiveAccount = useAccountStore((s) => s.setActiveAccount);
   const removeAccountFromStore = useAccountStore((s) => s.removeAccount);
   const [selectedDbAccount, setSelectedDbAccount] = useState<DbAccount | null>(null);
@@ -182,6 +189,8 @@ export function SettingsPage() {
   const activeTab = (tab && tabs.some((t) => t.id === tab) ? tab : "general") as SettingsTab;
   const setActiveTab = (t: SettingsTab) => navigateToSettings(t);
   const [notificationsEnabled, setNotificationsEnabled] = useState(true);
+  const [notifTestStatus, setNotifTestStatus] = useState<"idle" | "sent" | "error">("idle");
+  const [notifTestError, setNotifTestError] = useState<string | null>(null);
   const [undoSendDelay, setUndoSendDelay] = useState("5");
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
@@ -194,7 +203,7 @@ export function SettingsPage() {
   const [yahooClientSecret, setYahooClientSecret] = useState("");
   const [yahooSettingsSaved, setYahooSettingsSaved] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
-  const [syncPeriodDays, setSyncPeriodDays] = useState("365");
+  const [syncPeriodDays, setSyncPeriodDays] = useState("0");
   const [blockRemoteImages, setBlockRemoteImages] = useState(true);
   const [phishingDetectionEnabled, setPhishingDetectionEnabled] = useState(true);
   const [phishingSensitivity, setPhishingSensitivity] = useState<"low" | "default" | "high">("default");
@@ -373,6 +382,8 @@ export function SettingsPage() {
     const newVal = !notificationsEnabled;
     setNotificationsEnabled(newVal);
     await setSetting("notifications_enabled", newVal ? "true" : "false");
+    const { setNotificationsEnabled: syncNotifFlag } = await import("@/services/notifications/notificationManager");
+    syncNotifFlag(newVal);
   }, [notificationsEnabled]);
 
   const handleUndoDelayChange = useCallback(async (value: string) => {
@@ -412,7 +423,7 @@ export function SettingsPage() {
       ]);
       if (cancelled) return;
       setSelectedDbAccount(dbAcct);
-      setSyncPeriodDays(perAccountSyncDays ?? globalSyncDays ?? "365");
+      setSyncPeriodDays(perAccountSyncDays ?? globalSyncDays ?? "0");
 
       const kind = getAccountOAuthKind(dbAcct);
       if (kind === "google") {
@@ -1065,6 +1076,35 @@ export function SettingsPage() {
                       checked={notificationsEnabled}
                       onToggle={handleNotificationsToggle}
                     />
+                    <div className="flex items-center gap-3 pt-1">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        icon={<Bell size={13} />}
+                        onClick={async () => {
+                          setNotifTestStatus("idle");
+                          setNotifTestError(null);
+                          try {
+                            const { sendTestNotification } = await import("@/services/notifications/notificationManager");
+                            await sendTestNotification();
+                            setNotifTestStatus("sent");
+                            setTimeout(() => setNotifTestStatus("idle"), 3000);
+                          } catch (err) {
+                            setNotifTestStatus("error");
+                            setNotifTestError(err instanceof Error ? err.message : String(err));
+                          }
+                        }}
+                        disabled={!notificationsEnabled}
+                      >
+                        {t("settings.notifications.testButton")}
+                      </Button>
+                      {notifTestStatus === "sent" && (
+                        <span className="text-xs text-accent">{t("settings.notifications.testSent")}</span>
+                      )}
+                      {notifTestStatus === "error" && notifTestError && (
+                        <span className="text-xs text-danger">{notifTestError}</span>
+                      )}
+                    </div>
                     <ToggleRow
                       label={t("settings.notifications.smart")}
                       description={t("settings.notifications.smartDesc")}
@@ -1538,19 +1578,42 @@ export function SettingsPage() {
                             : t("settings.accounts.sync")
                         }
                       >
-                        <div className="flex items-center justify-between">
-                          <span className="text-sm text-text-secondary">
-                            {t("settings.accounts.checkNewMail")}
-                          </span>
-                          <Button
-                            variant="primary"
-                            size="md"
-                            icon={<RefreshCw size={14} className={isSyncing ? "animate-spin" : ""} />}
-                            onClick={handleManualSync}
-                            disabled={isSyncing || accounts.length === 0}
-                          >
-                            {isSyncing ? t("syncModal.syncing") : t("settings.accounts.syncNow")}
-                          </Button>
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <span className="text-sm text-text-secondary">
+                              {t("settings.accounts.checkNewMail")}
+                            </span>
+                            {selectedAccountId && syncStatusByAccount[selectedAccountId]?.status === "syncing" && (
+                              <p className="text-xs text-accent tabular-nums mt-0.5">
+                                {syncStatusByAccount[selectedAccountId]?.detail ?? syncStatusByAccount[selectedAccountId]?.text}
+                              </p>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2">
+                            {selectedAccountId && (syncStatusByAccount[selectedAccountId]?.status === "syncing" || isSyncing) && (
+                              <Button
+                                variant="danger"
+                                size="md"
+                                onClick={() => {
+                                  void import("@/services/gmail/syncManager").then(({ cancelAccountSync }) =>
+                                    cancelAccountSync?.(selectedAccountId),
+                                  );
+                                  setIsSyncing(false);
+                                }}
+                              >
+                                {t("syncModal.stopSync")}
+                              </Button>
+                            )}
+                            <Button
+                              variant="primary"
+                              size="md"
+                              icon={<RefreshCw size={14} className={isSyncing ? "animate-spin" : ""} />}
+                              onClick={handleManualSync}
+                              disabled={isSyncing || accounts.length === 0}
+                            >
+                              {isSyncing ? t("syncModal.syncing") : t("settings.accounts.syncNow")}
+                            </Button>
+                          </div>
                         </div>
                         <div className="flex items-center justify-between">
                           <div>
@@ -2057,12 +2120,13 @@ function SyncOfflineSection({
   accountEmail?: string | null;
 }) {
   const { t } = useTranslation();
+  const manualOffline = useUIStore((s) => s.manualOffline);
+  const setManualOffline = useUIStore((s) => s.setManualOffline);
   const [pendingCount, setPendingCount] = useState(0);
   const [failedCount, setFailedCount] = useState(0);
   const [loading, setLoading] = useState(false);
 
   const loadCounts = useCallback(async () => {
-    const { getPendingOpsCount, getFailedOpsCount } = await import("@/services/db/pendingOperations");
     const targetId = accountId ?? undefined;
     setPendingCount(await getPendingOpsCount(targetId));
     setFailedCount(await getFailedOpsCount(targetId));
@@ -2075,7 +2139,6 @@ function SyncOfflineSection({
   const handleRetryFailed = async () => {
     setLoading(true);
     try {
-      const { retryFailedOperations } = await import("@/services/db/pendingOperations");
       await retryFailedOperations(accountId ?? undefined);
       await loadCounts();
     } finally {
@@ -2086,7 +2149,6 @@ function SyncOfflineSection({
   const handleClearFailed = async () => {
     setLoading(true);
     try {
-      const { clearFailedOperations } = await import("@/services/db/pendingOperations");
       await clearFailedOperations(accountId ?? undefined);
       await loadCounts();
     } finally {
@@ -2103,6 +2165,13 @@ function SyncOfflineSection({
       }
     >
       <div className="space-y-3">
+        <ToggleRow
+          label={t("settings.accounts.offlineMode")}
+          description={t("settings.accounts.offlineModeDesc")}
+          checked={manualOffline}
+          onToggle={() => setManualOffline(!manualOffline)}
+        />
+
         <div className="flex items-center justify-between">
           <div>
             <span className="text-sm text-text-secondary">{t("settings.accounts.pendingOps")}</span>

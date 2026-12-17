@@ -31,6 +31,7 @@ vi.mock("@/router/navigate", () => ({
 
 const mockAuditAccountSync = vi.fn();
 const mockSyncMissingForFolder = vi.fn();
+const mockCancelAccountSync = vi.fn();
 
 vi.mock("@/services/sync/syncAudit", () => ({
   auditAccountSync: (...args: unknown[]) => mockAuditAccountSync(...args),
@@ -38,6 +39,7 @@ vi.mock("@/services/sync/syncAudit", () => ({
 
 vi.mock("@/services/gmail/syncManager", () => ({
   syncMissingForFolder: (...args: unknown[]) => mockSyncMissingForFolder(...args),
+  cancelAccountSync: (...args: unknown[]) => mockCancelAccountSync(...args),
 }));
 
 vi.mock("@/services/db/settings", () => ({
@@ -224,5 +226,25 @@ describe("TitleBar account tabs & per-account sync status", () => {
       '["acc-2","acc-1"]',
     );
     expect(sorted.map((a) => a.id)).toEqual(["acc-2", "acc-1"]);
+  });
+
+  it("renders a Stop sync button on syncing account tabs and cancels sync on click", async () => {
+    useAccountStore.setState({
+      syncStatusByAccount: {
+        "acc-1": { status: "syncing", text: "+12/500", detail: "Synced +12 emails (12/500)", syncedCount: 12, totalCount: 500 },
+      },
+    });
+
+    render(<TitleBar onAddAccount={vi.fn()} />);
+
+    const tab1 = screen.getByRole("tab", { name: /Admin Hilo/i });
+    expect(within(tab1.parentElement!).getByText("+12/500")).toBeInTheDocument();
+
+    const stopBtn = within(tab1.parentElement!).getByRole("button", { name: "Stop sync" });
+    fireEvent.click(stopBtn);
+
+    await vi.waitFor(() => {
+      expect(mockCancelAccountSync).toHaveBeenCalledWith("acc-1");
+    });
   });
 });

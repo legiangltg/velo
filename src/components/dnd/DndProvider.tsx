@@ -8,7 +8,8 @@ import {
   type DragStartEvent,
   type DragEndEvent,
 } from "@dnd-kit/core";
-import { useThreadStore } from "@/stores/threadStore";
+import { useThreadStore, type Thread } from "@/stores/threadStore";
+import { confirmGroupedThreadDelete, hasGroupedThreads } from "@/stores/confirmDialogStore";
 import { useAccountStore } from "@/stores/accountStore";
 import {
   addThreadLabel,
@@ -99,6 +100,19 @@ export function DndProvider({ children }: DndProviderProps) {
     const targetLabel = over.id as string;
     const change = resolveLabelChange(targetLabel, dragData.sourceLabel);
     if (!change) return;
+
+    if (targetLabel === "trash") {
+      const allThreads = useThreadStore.getState().threads;
+      const targetThreads = dragData.threadIds
+        .map((id) => allThreads.find((t) => t.id === id))
+        .filter((t): t is Thread => Boolean(t));
+      if (
+        hasGroupedThreads(targetThreads) &&
+        !(await confirmGroupedThreadDelete(targetThreads, false))
+      ) {
+        return;
+      }
+    }
 
     try {
       const account = useAccountStore.getState().accounts.find((a) => a.id === activeAccountId);

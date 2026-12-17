@@ -5,6 +5,14 @@ const mockDeleteDraftAction = vi.fn(() => Promise.resolve({ success: true }));
 const mockPermanentDeleteThread = vi.fn(() => Promise.resolve({ success: true }));
 const mockCloseComposer = vi.fn();
 
+const mockEditorFocus = vi.fn();
+const mockEditorSetContent = vi.fn();
+const mockEditorObj = {
+  getHTML: () => "<p>Hello</p>",
+  commands: { setContent: mockEditorSetContent, focus: mockEditorFocus },
+  view: { dom: { addEventListener: vi.fn(), removeEventListener: vi.fn() } },
+};
+
 let mockComposerState = {
   isOpen: true,
   mode: "new" as const,
@@ -17,6 +25,7 @@ let mockComposerState = {
   inReplyToMessageId: null as string | null,
   showCcBcc: false,
   draftId: "imap-acct-1-Drafts-42" as string | null,
+  sessionNonce: 1,
   attachments: [] as unknown[],
   lastSavedAt: null as number | null,
   isSaving: false,
@@ -41,11 +50,7 @@ let mockComposerState = {
 };
 
 vi.mock("@tiptap/react", () => ({
-  useEditor: () => ({
-    getHTML: () => "<p>Hello</p>",
-    commands: { setContent: vi.fn() },
-    view: { dom: { addEventListener: vi.fn(), removeEventListener: vi.fn() } },
-  }),
+  useEditor: () => mockEditorObj,
   EditorContent: () => <div data-testid="editor-content" />,
 }));
 
@@ -194,5 +199,35 @@ describe("Composer Delete draft permanently button", () => {
 
     expect(screen.queryByRole("button", { name: "Delete draft permanently" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Discard" })).toBeInTheDocument();
+  });
+
+  it("does not steal focus or reset editor when auto-save sets draftId mid-session", async () => {
+    mockComposerState = {
+      ...mockComposerState,
+      draftId: null,
+      threadId: null,
+      sessionNonce: 5,
+    };
+
+    const { rerender } = render(<Composer />);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(mockEditorFocus).toHaveBeenCalledTimes(1);
+    expect(mockEditorSetContent).toHaveBeenCalledTimes(1);
+
+    mockEditorFocus.mockClear();
+    mockEditorSetContent.mockClear();
+
+    // Simulate auto-save assigning a draftId while user is typing a 2nd CC email
+    mockComposerState = {
+      ...mockComposerState,
+      draftId: "server-draft-999",
+      cc: ["first@example.com"],
+      sessionNonce: 5,
+    };
+    rerender(<Composer />);
+    await new Promise((r) => setTimeout(r, 60));
+
+    expect(mockEditorFocus).not.toHaveBeenCalled();
+    expect(mockEditorSetContent).not.toHaveBeenCalled();
   });
 });

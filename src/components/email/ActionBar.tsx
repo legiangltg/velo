@@ -14,6 +14,7 @@ import { Archive, Trash2, RotateCcw, MailOpen, Mail, Star, Clock, Ban, Pin, Mail
 import type { DbMessage } from "@/services/db/messages";
 import { insertFollowUpReminder, getFollowUpForThread, cancelFollowUpForThread } from "@/services/db/followUpReminders";
 import { Button } from "@/components/ui/Button";
+import { confirmGroupedThreadDelete, hasGroupedThreads } from "@/stores/confirmDialogStore";
 import { useTranslation } from "@/i18n";
 
 interface ActionBarProps {
@@ -92,6 +93,14 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
     if (!activeAccountId) return;
     const isTrashView = activeLabel === "trash";
     const isDraftsView = activeLabel === "drafts";
+    const effectiveMessageCount = Math.max(thread.messageCount, messages?.length ?? 0);
+    const targetForConfirm = [{ messageCount: effectiveMessageCount }];
+    if (
+      hasGroupedThreads(targetForConfirm) &&
+      !(await confirmGroupedThreadDelete(targetForConfirm, isTrashView || isDraftsView))
+    ) {
+      return;
+    }
     if (isTrashView) {
       await permanentDeleteThread(activeAccountId, thread.id, []);
       await deleteThreadFromDb(activeAccountId, thread.id);

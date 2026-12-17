@@ -56,18 +56,22 @@ export function EmailRenderer({
 
     (async () => {
       try {
-        const { getEmailProvider } = await import("@/services/email/providerFactory");
-        const provider = await getEmailProvider(accountId);
+        const { fetchAttachmentBytes } = await import("@/utils/attachmentDownload");
         const resolved = new Map<string, string>();
 
         await Promise.all(
           cidAttachments.map(async (att) => {
             try {
-              const response = await provider.fetchAttachment(
+              const bytes = await fetchAttachmentBytes(
+                accountId,
                 messageId,
                 att.gmail_attachment_id!,
               );
-              const base64 = response.data.replace(/-/g, "+").replace(/_/g, "/");
+              let binary = "";
+              for (let i = 0; i < bytes.length; i++) {
+                binary += String.fromCharCode(bytes[i]!);
+              }
+              const base64 = btoa(binary);
               resolved.set(att.content_id!, `data:${att.mime_type ?? "image/png"};base64,${base64}`);
             } catch {
               // Skip individual failures

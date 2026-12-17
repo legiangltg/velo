@@ -8,6 +8,7 @@ use tauri_plugin_autostart::MacosLauncher;
 
 mod commands;
 mod imap;
+mod notifications;
 mod oauth;
 mod portable;
 mod smtp;
@@ -121,6 +122,7 @@ pub fn run() {
             commands::imap_test_connection,
             commands::imap_list_folders,
             commands::imap_fetch_messages,
+            commands::imap_fetch_flags,
             commands::imap_fetch_new_uids,
             commands::imap_search_all_uids,
             commands::imap_fetch_message_body,
@@ -143,6 +145,7 @@ pub fn run() {
             commands::imap_stop_idle,
             commands::check_windows_hello_available,
             commands::verify_windows_hello,
+            commands::show_desktop_notification,
             commands::smtp_send_email,
             commands::smtp_test_connection,
         ])
@@ -168,6 +171,8 @@ pub fn run() {
                 }
                 app.handle().plugin(log_builder.build())?;
             }
+
+            notifications::ensure_windows_registered(app.handle());
 
             #[cfg(not(target_os = "linux"))]
             {

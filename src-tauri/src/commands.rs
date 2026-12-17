@@ -2,7 +2,7 @@ use crate::imap::client as imap_client;
 use crate::imap::types::{
     DeltaCheckRequest, DeltaCheckResult, ImapConfig, ImapFetchResult, ImapFolder,
     ImapFolderSearchResult, ImapFolderStatus, ImapFolderSyncResult, ImapMessage,
-    RenamedImapFolder,
+    ImapMessageFlags, RenamedImapFolder,
 };
 use crate::smtp::client as smtp_client;
 use crate::smtp::types::{SmtpConfig, SmtpSendResult};
@@ -382,6 +382,30 @@ pub async fn smtp_test_connection(config: SmtpConfig) -> Result<SmtpSendResult, 
 }
 
 #[tauri::command]
+pub async fn imap_fetch_flags(
+    pool: State<'_, ImapSessionPoolState>,
+    config: ImapConfig,
+    folder: String,
+    uids: Vec<u32>,
+) -> Result<Vec<ImapMessageFlags>, String> {
+    if uids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let uid_set: String = uids
+        .iter()
+        .map(|u| u.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    pool.0
+        .with_session(&config, |session| {
+            let folder_ref = folder.clone();
+            let uid_set_ref = uid_set.clone();
+            Box::pin(async move { imap_client::fetch_flags(session, &folder_ref, &uid_set_ref).await })
+        })
+        .await
+}
+
+#[tauri::command]
 pub async fn imap_start_idle(
     app: AppHandle,
     state: State<'_, ImapIdleState>,
@@ -389,17 +413,32 @@ pub async fn imap_start_idle(
     config: ImapConfig,
 ) -> Result<(), String> {
     let emitted_account_id = account_id.clone();
+    let app_for_auth = app.clone();
+    let auth_account_id = account_id.clone();
     state
         .0
-        .start_watcher(account_id, config, move || {
-            let _ = app.emit(
-                "imap-idle-new-mail",
-                ImapIdleEventPayload {
-                    account_id: emitted_account_id.clone(),
-                    folder: "INBOX".to_string(),
-                },
-            );
-        })
+        .start_watcher(
+            account_id,
+            config,
+            move || {
+                let _ = app.emit(
+                    "imap-idle-new-mail",
+                    ImapIdleEventPayload {
+                        account_id: emitted_account_id.clone(),
+                        folder: "INBOX".to_string(),
+                    },
+                );
+            },
+            move || {
+                let _ = app_for_auth.emit(
+                    "imap-idle-auth-error",
+                    ImapIdleEventPayload {
+                        account_id: auth_account_id.clone(),
+                        folder: "INBOX".to_string(),
+                    },
+                );
+            },
+        )
         .await;
     Ok(())
 }
@@ -488,4 +527,17 @@ pub async fn verify_windows_hello(
         let _ = (window, reason);
         Ok(false)
     }
+}
+
+// ---------- Desktop Notification command ----------
+
+#[tauri::command]
+pub async fn show_desktop_notification(
+    app: AppHandle,
+    title: String,
+    body: String,
+    silent: Option<bool>,
+) -> Result<(), String> {
+    crate::notifications::show_desktop_notification(app, title, body, silent.unwrap_or(false))
+        .await
 }

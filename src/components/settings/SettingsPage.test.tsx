@@ -379,11 +379,11 @@ describe("SettingsPage Accounts OAuth visibility per account", () => {
       expect(screen.getByText(/Sync — alice@gmail\.com/)).toBeInTheDocument();
       expect(screen.getByText(/Sync Period — alice@gmail\.com/)).toBeInTheDocument();
       expect(screen.getByText(/Sync & Offline — alice@gmail\.com/)).toBeInTheDocument();
+      expect(mockSyncAuditAccountId).toHaveBeenCalledWith("acc-google-oauth");
+      expect(mockGetPendingOpsCount).toHaveBeenCalledWith("acc-google-oauth");
+      expect(mockGetFailedOpsCount).toHaveBeenCalledWith("acc-google-oauth");
+      expect((screen.getByLabelText("Sync emails from") as HTMLSelectElement).value).toBe("90");
     });
-
-    expect(mockSyncAuditAccountId).toHaveBeenCalledWith("acc-google-oauth");
-    expect(mockGetPendingOpsCount).toHaveBeenCalledWith("acc-google-oauth");
-    expect(mockGetFailedOpsCount).toHaveBeenCalledWith("acc-google-oauth");
 
     // Manual Sync targets only the selected account
     fireEvent.click(screen.getByRole("button", { name: "Sync Now" }));
@@ -393,7 +393,6 @@ describe("SettingsPage Accounts OAuth visibility per account", () => {
 
     // Changing sync period persists per-account setting
     const select = screen.getByLabelText("Sync emails from") as HTMLSelectElement;
-    expect(select.value).toBe("90");
     fireEvent.change(select, { target: { value: "0" } });
     await vi.waitFor(() => {
       expect(mockSetSetting).toHaveBeenCalledWith("sync_period_days_acc-google-oauth", "0");

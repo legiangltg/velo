@@ -454,10 +454,16 @@ export function ThreadView({ thread }: ThreadViewProps) {
               </span>
             )}
           </h1>
-          <div className="text-xs text-text-tertiary mt-1">
-            {messages.length === 1
-              ? t("thread.messagesOne", { count: messages.length })
-              : t("thread.messagesMany", { count: messages.length })}
+          <div className="mt-1.5">
+            {messages.length > 1 ? (
+              <span className="inline-flex items-center px-2.5 py-0.5 text-xs font-semibold text-accent bg-accent/15 border border-accent/30 rounded-full">
+                {t("thread.messagesMany", { count: messages.length })}
+              </span>
+            ) : (
+              <span className="text-xs text-text-tertiary">
+                {t("thread.messagesOne", { count: messages.length })}
+              </span>
+            )}
           </div>
         </div>
 

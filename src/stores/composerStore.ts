@@ -24,6 +24,7 @@ export interface ComposerState {
   inReplyToMessageId: string | null;
   showCcBcc: boolean;
   draftId: string | null;
+  sessionNonce: number;
   undoSendTimer: ReturnType<typeof setTimeout> | null;
   undoSendVisible: boolean;
   attachments: ComposerAttachment[];
@@ -78,6 +79,7 @@ export const useComposerStore = create<ComposerState>((set) => ({
   inReplyToMessageId: null,
   showCcBcc: false,
   draftId: null,
+  sessionNonce: 0,
   undoSendTimer: null,
   undoSendVisible: false,
   attachments: [],
@@ -89,7 +91,7 @@ export const useComposerStore = create<ComposerState>((set) => ({
   signatureId: null,
 
   openComposer: (opts) =>
-    set({
+    set((state) => ({
       isOpen: true,
       mode: opts?.mode ?? "new",
       to: opts?.to ?? [],
@@ -101,6 +103,7 @@ export const useComposerStore = create<ComposerState>((set) => ({
       inReplyToMessageId: opts?.inReplyToMessageId ?? null,
       showCcBcc: (opts?.cc?.length ?? 0) > 0 || (opts?.bcc?.length ?? 0) > 0,
       draftId: opts?.draftId ?? null,
+      sessionNonce: state.sessionNonce + 1,
       viewMode: "modal",
       fromEmail: null,
       attachments: [],
@@ -108,7 +111,7 @@ export const useComposerStore = create<ComposerState>((set) => ({
       isSaving: false,
       signatureHtml: "",
       signatureId: null,
-    }),
+    })),
   closeComposer: () =>
     set({
       isOpen: false,

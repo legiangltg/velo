@@ -284,34 +284,37 @@ export function SyncAuditSection({ accountId }: { accountId?: string | null } = 
   const accounts = useAccountStore((s) => s.accounts);
   const activeAccountId = useAccountStore((s) => s.activeAccountId);
   const mailAccounts = accounts.filter((a) => a.provider !== "caldav");
-  const preferredAccountId =
-    accountId && mailAccounts.some((a) => a.id === accountId)
-      ? accountId
-      : activeAccountId && mailAccounts.some((a) => a.id === activeAccountId)
-        ? activeAccountId
-        : mailAccounts[0]?.id ?? "";
 
-  const [selectedAccountId, setSelectedAccountId] = useState<string>(preferredAccountId);
+  const [uncontrolledId, setUncontrolledId] = useState<string>(
+    () => activeAccountId ?? mailAccounts[0]?.id ?? "",
+  );
 
   useEffect(() => {
-    if (accountId && mailAccounts.some((a) => a.id === accountId)) {
-      setSelectedAccountId(accountId);
-    } else if (
-      (!selectedAccountId || !mailAccounts.some((a) => a.id === selectedAccountId)) &&
+    if (accountId !== undefined) return;
+    if (
+      (!uncontrolledId || !mailAccounts.some((a) => a.id === uncontrolledId)) &&
       mailAccounts[0]?.id
     ) {
-      setSelectedAccountId(preferredAccountId);
+      setUncontrolledId(activeAccountId ?? mailAccounts[0].id);
     }
-  }, [accountId, preferredAccountId, mailAccounts, selectedAccountId]);
+  }, [accountId, activeAccountId, mailAccounts, uncontrolledId]);
 
   if (mailAccounts.length === 0) return null;
 
+  const isControlled = accountId !== undefined;
+  const resolvedId = isControlled
+    ? (mailAccounts.find((a) => a.id === accountId)?.id ?? mailAccounts[0]?.id ?? "")
+    : (mailAccounts.find((a) => a.id === uncontrolledId)?.id ?? mailAccounts[0]?.id ?? "");
+  const resolvedAccount = mailAccounts.find((a) => a.id === resolvedId) ?? mailAccounts[0];
+
+  if (!resolvedAccount) return null;
+
   const accountSelector =
-    mailAccounts.length > 1 ? (
+    !isControlled && mailAccounts.length > 1 ? (
       <select
         aria-label={t("syncAudit.accountSelectAria")}
-        value={selectedAccountId}
-        onChange={(e) => setSelectedAccountId(e.target.value)}
+        value={resolvedAccount.id}
+        onChange={(e) => setUncontrolledId(e.target.value)}
         className="bg-bg-tertiary text-text-primary text-xs px-2.5 py-1.5 rounded-md border border-border-primary focus:border-accent outline-none"
       >
         {mailAccounts.map((a) => (
@@ -322,16 +325,18 @@ export function SyncAuditSection({ accountId }: { accountId?: string | null } = 
       </select>
     ) : (
       <span className="text-xs font-medium text-text-primary">
-        {mailAccounts[0]?.email}
+        {resolvedAccount.email}
       </span>
     );
 
   return (
     <div className="mb-6">
       <h3 className="text-xs font-semibold text-text-tertiary uppercase tracking-wider mb-3">
-        {t("syncAudit.sectionTitle")}
+        {isControlled
+          ? `${t("syncAudit.sectionTitle")} — ${resolvedAccount.email}`
+          : t("syncAudit.sectionTitle")}
       </h3>
-      <SyncAuditPanel accountId={selectedAccountId} headerLeft={accountSelector} />
+      <SyncAuditPanel accountId={resolvedAccount.id} headerLeft={accountSelector} />
     </div>
   );
 }
