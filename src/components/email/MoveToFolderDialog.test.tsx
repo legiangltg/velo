@@ -209,4 +209,19 @@ describe("MoveToFolderDialog", () => {
     expect(screen.getByText("select")).toBeInTheDocument();
     expect(screen.getByText("close")).toBeInTheDocument();
   });
+
+  it("closes on window Escape even when input is not focused, on glass-backdrop click, and on Close button", () => {
+    const onClose = vi.fn();
+    const { container } = render(<MoveToFolderDialog {...defaultProps} onClose={onClose} />);
+
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    const glassBackdrop = container.querySelector(".glass-backdrop")!;
+    fireEvent.click(glassBackdrop);
+    expect(onClose).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(onClose).toHaveBeenCalledTimes(3);
+  });
 });

@@ -72,6 +72,15 @@ vi.mock("@/services/db/settings", () => ({
   setSecureSetting: (...args: unknown[]) => mockSetSecureSetting(...args),
 }));
 
+vi.mock("@/services/db/connection", () => ({
+  getDb: vi.fn(() =>
+    Promise.resolve({
+      select: vi.fn().mockResolvedValue([]),
+      execute: vi.fn().mockResolvedValue({ rowsAffected: 0 }),
+    }),
+  ),
+}));
+
 vi.mock("@/services/gmail/tokenManager", () => ({
   removeClient: vi.fn(),
   reauthorizeAccount: vi.fn(),
@@ -126,6 +135,16 @@ vi.mock("@/services/db/pendingOperations", () => ({
   getFailedOpsCount: (...args: unknown[]) => mockGetFailedOpsCount(...args),
   retryFailedOperations: vi.fn(),
   clearFailedOperations: vi.fn(),
+}));
+
+vi.mock("@/services/security/appLock", () => ({
+  getAppLockConfig: vi.fn().mockResolvedValue({
+    enabled: false,
+    hasPin: false,
+    windowsHelloEnabled: false,
+    timeoutMinutes: 5,
+  }),
+  checkWindowsHelloAvailable: vi.fn().mockResolvedValue(false),
 }));
 
 import { SettingsPage, getAccountOAuthKind } from "./SettingsPage";
@@ -200,6 +219,7 @@ describe("SettingsPage Accounts OAuth visibility per account", () => {
     vi.clearAllMocks();
     mockTab = "accounts";
     useUIStore.getState().setLanguage("en");
+    mockGetAccount.mockResolvedValue(null);
     mockGetSetting.mockResolvedValue(null);
     mockGetSecureSetting.mockResolvedValue(null);
   });
@@ -354,6 +374,35 @@ describe("SettingsPage Accounts OAuth visibility per account", () => {
       expect(mockSetSetting).toHaveBeenCalledWith("claude_model", "claude-sonnet-4-5");
       expect(mockSetSetting).toHaveBeenCalledWith("claude_base_url", "https://proxy.example.com/v1");
       expect(mockSetSecureSetting).toHaveBeenCalledWith("claude_api_key", "sk-custom-key");
+    });
+  });
+
+  it("renders separate Quick Replies toggles for received (on by default) and sent (off by default) emails", async () => {
+    mockTab = "ai";
+    useUIStore.getState().setLanguage("en");
+    mockGetSetting.mockResolvedValue(null);
+    mockGetSecureSetting.mockResolvedValue(null);
+
+    render(<SettingsPage />);
+
+    const receivedSwitch = await screen.findByRole("switch", {
+      name: "Quick replies for received emails",
+    });
+    const sentSwitch = screen.getByRole("switch", {
+      name: "Quick replies for sent emails",
+    });
+
+    expect(receivedSwitch).toHaveAttribute("aria-checked", "true");
+    expect(sentSwitch).toHaveAttribute("aria-checked", "false");
+
+    fireEvent.click(receivedSwitch);
+    await vi.waitFor(() => {
+      expect(mockSetSetting).toHaveBeenCalledWith("ai_quick_replies_received", "false");
+    });
+
+    fireEvent.click(sentSwitch);
+    await vi.waitFor(() => {
+      expect(mockSetSetting).toHaveBeenCalledWith("ai_quick_replies_sent", "true");
     });
   });
 

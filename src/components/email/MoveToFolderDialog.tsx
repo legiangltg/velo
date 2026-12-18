@@ -1,4 +1,4 @@
-import { useState, useRef, useCallback, useMemo } from "react";
+import { useState, useRef, useCallback, useMemo, useEffect } from "react";
 import { CSSTransition } from "react-transition-group";
 import { useLabelStore } from "@/stores/labelStore";
 import { useAccountStore } from "@/stores/accountStore";
@@ -21,6 +21,7 @@ import {
   Search,
   Tag,
   Folder,
+  X,
 } from "lucide-react";
 
 interface MoveToFolderDialogProps {
@@ -54,6 +55,7 @@ export function MoveToFolderDialog({
   const [selectedIdx, setSelectedIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
+  const backdropRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const labels = useLabelStore((s) => s.labels);
   const activeAccountId = useAccountStore((s) => s.activeAccountId);
@@ -171,13 +173,28 @@ export function MoveToFolderDialog({
         if (dest) {
           handleSelect(dest);
         }
-      } else if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
       }
     },
-    [filtered, selectedIdx, handleSelect, onClose],
+    [filtered, selectedIdx, handleSelect],
   );
+
+  // Always close on Escape at window level even if focus is outside the input
+  useEffect(() => {
+    if (!isOpen) return;
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onWindowKeyDown, true);
+    const rafId = requestAnimationFrame(() => inputRef.current?.focus());
+    return () => {
+      window.removeEventListener("keydown", onWindowKeyDown, true);
+      cancelAnimationFrame(rafId);
+    };
+  }, [isOpen, onClose]);
 
   const scrollToIndex = (index: number) => {
     const list = listRef.current;
@@ -206,10 +223,10 @@ export function MoveToFolderDialog({
         ref={overlayRef}
         className="fixed inset-0 z-50 flex items-start justify-center pt-[20vh]"
         onClick={(e) => {
-          if (e.target === e.currentTarget) onClose();
+          if (e.target === e.currentTarget || e.target === backdropRef.current) onClose();
         }}
       >
-        <div className="glass-backdrop absolute inset-0" />
+        <div ref={backdropRef} className="glass-backdrop absolute inset-0" />
         <div
           className="relative bg-bg-primary border border-border-primary rounded-lg glass-modal w-full max-w-md overflow-hidden"
           onKeyDown={handleKeyDown}
@@ -229,6 +246,14 @@ export function MoveToFolderDialog({
               className="flex-1 bg-transparent text-sm text-text-primary placeholder:text-text-tertiary outline-none"
               autoFocus
             />
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close"
+              className="p-1 text-text-tertiary hover:text-text-primary hover:bg-bg-hover rounded transition-colors shrink-0"
+            >
+              <X size={14} />
+            </button>
           </div>
 
           {/* Destination list */}

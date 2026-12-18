@@ -348,4 +348,44 @@ describe("labelStore system and IMAP guards", () => {
     expect(mockDbDeleteLabel).toHaveBeenCalledWith("imap1", "folder-Clients", "Clients");
     expect(mockGetGmailClient).not.toHaveBeenCalled();
   });
+
+  it("cleans up local DB automatically when server returns not-found on deleteLabel", async () => {
+    const client = createMockGmailClient();
+    client.deleteLabel = vi.fn().mockRejectedValue(new Error("Gmail API error: 404 Not Found"));
+    mockGetGmailClient.mockResolvedValue(client as unknown as Awaited<ReturnType<typeof getGmailClient>>);
+    mockGetLabels.mockResolvedValue([]);
+    useLabelStore.setState({
+      labels: [{ id: "Label_Orphan", accountId: "acc1", name: "Orphan", type: "user", colorBg: null, colorFg: null, sortOrder: 0 }],
+    });
+
+    await useLabelStore.getState().deleteLabel("acc1", "Label_Orphan");
+    expect(mockDbDeleteLabel).toHaveBeenCalledWith("acc1", "Label_Orphan");
+  });
+
+  it("supports localOnly deletion without calling remote server", async () => {
+    useAccountStore.setState({
+      accounts: [{ id: "imap1", email: "me@example.com", displayName: "Me", avatarUrl: null, isActive: true, provider: "imap" }],
+      activeAccountId: "imap1",
+    });
+    mockGetLabels.mockResolvedValue([]);
+    useLabelStore.setState({
+      labels: [
+        {
+          id: "folder-Stuck",
+          accountId: "imap1",
+          name: "Stuck",
+          type: "user",
+          colorBg: null,
+          colorFg: null,
+          sortOrder: 0,
+          imapFolderPath: "Stuck",
+        },
+      ],
+    });
+
+    await useLabelStore.getState().deleteLabel("imap1", "folder-Stuck", { localOnly: true });
+    expect(mockImapDeleteFolder).not.toHaveBeenCalled();
+    expect(mockGetGmailClient).not.toHaveBeenCalled();
+    expect(mockDbDeleteLabel).toHaveBeenCalledWith("imap1", "folder-Stuck", "Stuck");
+  });
 });

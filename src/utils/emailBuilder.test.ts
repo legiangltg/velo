@@ -166,6 +166,22 @@ describe("emailBuilder", () => {
     expect(decoded.replace(/\r\n/g, "")).not.toContain("\r");
     expect(decoded).toContain("Subject: Line break subject\r\n");
   });
+
+  it("extracts inline data-URI images with single quotes, uppercase attributes, and extra MIME parameters", () => {
+    const raw = buildRawEmail({
+      from: "sender@example.com",
+      to: ["to@example.com"],
+      subject: "Inline images",
+      htmlBody: `<p>Reply</p><blockquote><IMG alt="shot" SRC='data:image/png;name=shot.png;base64,QUJD'></blockquote>`,
+    });
+
+    const decoded = decodeBase64Url(raw);
+    expect(decoded).toContain("multipart/related");
+    expect(decoded).toContain("Content-Type: image/png");
+    expect(decoded).toContain("Content-Disposition: inline");
+    expect(decoded).toContain("QUJD");
+    expect(decoded).not.toContain("data:image/png");
+  });
 });
 
 function decodeBase64Url(encoded: string): string {

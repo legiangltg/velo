@@ -44,6 +44,15 @@ export function useActiveLabel(): string {
     if (match.routeId === "/calendar") {
       return "calendar";
     }
+    if (match.routeId === "/attachments") {
+      return "attachments";
+    }
+    if (match.routeId === "/notes") {
+      return "notes";
+    }
+    if (match.routeId === "/tasks") {
+      return "tasks";
+    }
     if (match.routeId === "/help/$topic" || match.routeId === "/help") {
       return "help";
     }

@@ -17,6 +17,7 @@ import { getEnabledQuickStepsForAccount, type DbQuickStep } from "@/services/db/
 import { executeQuickStep } from "@/services/quickSteps/executor";
 import type { QuickStep, QuickStepAction } from "@/services/quickSteps/types";
 import { SnoozeDialog } from "../email/SnoozeDialog";
+import { buildReplyAllRecipients } from "@/utils/emailUtils";
 import {
   Reply,
   ReplyAll,
@@ -32,6 +33,7 @@ import {
   Ban,
   Tag,
   FolderInput,
+  StickyNote,
   ExternalLink,
   Pencil,
   Copy,
@@ -260,19 +262,19 @@ function ThreadMenu({
     const lastMessage = messages[messages.length - 1];
     if (!lastMessage) return;
     const replyTo = lastMessage.reply_to ?? lastMessage.from_address;
-    const allRecipients = new Set<string>();
-    if (replyTo) allRecipients.add(replyTo);
-    if (lastMessage.to_addresses) {
-      lastMessage.to_addresses.split(",").forEach((a) => allRecipients.add(a.trim()));
-    }
-    const ccList: string[] = [];
-    if (lastMessage.cc_addresses) {
-      lastMessage.cc_addresses.split(",").forEach((a) => ccList.push(a.trim()));
-    }
+    const accountEmail = useAccountStore
+      .getState()
+      .accounts?.find((a) => a.id === activeAccountId)?.email;
+    const { to, cc } = buildReplyAllRecipients({
+      replyTo,
+      toAddresses: lastMessage.to_addresses,
+      ccAddresses: lastMessage.cc_addresses,
+      selfEmails: accountEmail ? [accountEmail] : [],
+    });
     openComposer({
       mode: "replyAll",
-      to: Array.from(allRecipients),
-      cc: ccList,
+      to,
+      cc,
       subject: `Re: ${lastMessage.subject ?? ""}`,
       bodyHtml: buildReplyQuoteHtml(lastMessage),
       threadId: lastMessage.thread_id,
@@ -511,11 +513,11 @@ function ThreadMenu({
     { id: "sep-1", label: "", separator: true },
     ...(isTrashed
       ? [{
-          id: "restore",
-          label: t("contextMenu.restore"),
-          icon: RotateCcw,
-          action: handleRestore,
-        }]
+        id: "restore",
+        label: t("contextMenu.restore"),
+        icon: RotateCcw,
+        action: handleRestore,
+      }]
       : []),
     {
       id: "archive",
@@ -534,12 +536,12 @@ function ThreadMenu({
     },
     ...(!isTrashView
       ? [{
-          id: "permanent-delete",
-          label: isDraftsView ? t("contextMenu.deleteDraft") : t("contextMenu.deletePermanently"),
-          icon: Trash2,
-          danger: true,
-          action: handlePermanentDelete,
-        }]
+        id: "permanent-delete",
+        label: isDraftsView ? t("contextMenu.deleteDraft") : t("contextMenu.deletePermanently"),
+        icon: Trash2,
+        danger: true,
+        action: handlePermanentDelete,
+      }]
       : []),
     {
       id: "toggle-read",
@@ -602,6 +604,18 @@ function ThreadMenu({
       },
     },
     {
+      id: "thread-note",
+      label: t("action.addNote"),
+      icon: StickyNote,
+      disabled: isMulti,
+      action: () => {
+        useThreadStore.getState().selectThread?.(thread.id);
+        setTimeout(() => {
+          window.dispatchEvent(new CustomEvent("velo-open-thread-note", { detail: { threadId: thread.id } }));
+        }, 0);
+      },
+    },
+    {
       id: "move-to-category",
       label: t("contextMenu.category"),
       icon: Layers,
@@ -661,18 +675,18 @@ function ThreadMenu({
     },
     ...(isMulti
       ? [{
-          id: "compare",
-          label: t("contextMenu.compareEmails", { count: targetIds.length }),
-          icon: Columns2,
-          disabled: targetIds.length > 4,
-          action: () => {
-            openCompareWindow(
-              activeAccountId,
-              targetIds,
-              t("compare.windowTitle", { count: targetIds.length }),
-            );
-          },
-        }]
+        id: "compare",
+        label: t("contextMenu.compareEmails", { count: targetIds.length }),
+        icon: Columns2,
+        disabled: targetIds.length > 4,
+        action: () => {
+          openCompareWindow(
+            activeAccountId,
+            targetIds,
+            t("compare.windowTitle", { count: targetIds.length }),
+          );
+        },
+      }]
       : []),
   ];
 
@@ -720,19 +734,19 @@ function MessageMenu({
 
   const handleReplyAll = () => {
     const replyAddr = replyTo ?? fromAddress;
-    const allRecipients = new Set<string>();
-    if (replyAddr) allRecipients.add(replyAddr);
-    if (toAddresses) {
-      toAddresses.split(",").forEach((a) => allRecipients.add(a.trim()));
-    }
-    const ccList: string[] = [];
-    if (ccAddresses) {
-      ccAddresses.split(",").forEach((a) => ccList.push(a.trim()));
-    }
+    const accountEmail = accountId
+      ? useAccountStore.getState().accounts?.find((a) => a.id === accountId)?.email
+      : undefined;
+    const { to, cc } = buildReplyAllRecipients({
+      replyTo: replyAddr,
+      toAddresses,
+      ccAddresses,
+      selfEmails: accountEmail ? [accountEmail] : [],
+    });
     openComposer({
       mode: "replyAll",
-      to: Array.from(allRecipients),
-      cc: ccList,
+      to,
+      cc,
       subject: `Re: ${subject ?? ""}`,
       bodyHtml: buildReplyQuoteHtml(msg),
       threadId,

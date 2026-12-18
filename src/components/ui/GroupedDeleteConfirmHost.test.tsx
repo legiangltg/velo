@@ -1,15 +1,21 @@
-import { describe, it, expect, beforeEach } from "vitest";
-import { render, screen, fireEvent, act } from "@testing-library/react";
+import { describe, it, expect, beforeEach, vi } from "vitest";
+import { render, screen, fireEvent, act, waitFor } from "@testing-library/react";
 import { GroupedDeleteConfirmHost } from "./GroupedDeleteConfirmHost";
 import {
   confirmGroupedThreadDelete,
+  confirmPermanentThreadDelete,
   hasGroupedThreads,
+  notifyLabelDeleteFailed,
   useConfirmDialogStore,
 } from "@/stores/confirmDialogStore";
+import { useLabelStore } from "@/stores/labelStore";
 
 describe("GroupedDeleteConfirmHost & confirmGroupedThreadDelete", () => {
   beforeEach(() => {
-    useConfirmDialogStore.setState({ groupedDeleteRequest: null });
+    useConfirmDialogStore.setState({
+      groupedDeleteRequest: null,
+      labelDeleteErrorRequest: null,
+    });
   });
 
   it("detects grouped threads when any thread has messageCount > 1", () => {
@@ -62,5 +68,55 @@ describe("GroupedDeleteConfirmHost & confirmGroupedThreadDelete", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Delete Permanently" }));
     expect(await resultPromise).toBe(true);
+  });
+
+  it("shows server error notification when label deletion fails and supports Remove locally only", async () => {
+    const mockDeleteLabel = vi.fn().mockResolvedValue(undefined);
+    useLabelStore.setState({ deleteLabel: mockDeleteLabel });
+
+    render(<GroupedDeleteConfirmHost />);
+
+    act(() => {
+      notifyLabelDeleteFailed({
+        accountId: "acc-1",
+        labelId: "folder-Work",
+        labelName: "Work",
+        errorMessage: "Folder not empty",
+      });
+    });
+
+    expect(screen.getByText('Could not delete "Work" on server')).toBeInTheDocument();
+    expect(screen.getByText(/Folder not empty/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove locally only" }));
+
+    await waitFor(() => {
+      expect(mockDeleteLabel).toHaveBeenCalledWith("acc-1", "folder-Work", { localOnly: true });
+    });
+  });
+
+  it("prompts confirmation when permanently deleting ungrouped threads", async () => {
+    render(<GroupedDeleteConfirmHost />);
+
+    let singlePromise!: Promise<boolean>;
+    act(() => {
+      singlePromise = confirmPermanentThreadDelete([{ messageCount: 1 }], 1);
+    });
+    expect(screen.getByText("Delete permanently?")).toBeInTheDocument();
+    expect(
+      screen.getByText("This email will be permanently deleted and cannot be recovered. Are you sure?"),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(await singlePromise).toBe(false);
+
+    let multiPromise!: Promise<boolean>;
+    act(() => {
+      multiPromise = confirmPermanentThreadDelete([{ messageCount: 1 }, { messageCount: 1 }], 2);
+    });
+    expect(
+      screen.getByText("These 2 selected emails will be permanently deleted and cannot be recovered. Are you sure?"),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Delete Permanently" }));
+    expect(await multiPromise).toBe(true);
   });
 });

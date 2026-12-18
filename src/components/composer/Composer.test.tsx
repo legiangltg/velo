@@ -4,18 +4,27 @@ import { render, screen, fireEvent } from "@testing-library/react";
 const mockDeleteDraftAction = vi.fn(() => Promise.resolve({ success: true }));
 const mockPermanentDeleteThread = vi.fn(() => Promise.resolve({ success: true }));
 const mockCloseComposer = vi.fn();
+const mockGetMessagesForThread = vi.fn();
+const mockGetAttachmentsForMessage = vi.fn();
+const mockResolveCidImagesInHtml = vi.fn();
+const mockLoadForwardAttachments = vi.fn();
+const mockAddAttachment = vi.fn();
+const mockIsAiAvailable = vi.fn();
+const mockGenerateAutoDraft = vi.fn();
+const mockRegenerateAutoDraft = vi.fn();
 
 const mockEditorFocus = vi.fn();
 const mockEditorSetContent = vi.fn();
+let mockEditorHtml = "<p>Hello</p>";
 const mockEditorObj = {
-  getHTML: () => "<p>Hello</p>",
+  getHTML: () => mockEditorHtml,
   commands: { setContent: mockEditorSetContent, focus: mockEditorFocus },
   view: { dom: { addEventListener: vi.fn(), removeEventListener: vi.fn() } },
 };
 
 let mockComposerState = {
   isOpen: true,
-  mode: "new" as const,
+  mode: "new" as "new" | "reply" | "replyAll" | "forward",
   to: ["alice@example.com"],
   cc: [] as string[],
   bcc: [] as string[],
@@ -30,7 +39,8 @@ let mockComposerState = {
   lastSavedAt: null as number | null,
   isSaving: false,
   fromEmail: null as string | null,
-  viewMode: "modal" as const,
+  viewMode: "modal" as "modal" | "fullpage",
+  isMinimized: false,
   signatureHtml: "",
   signatureId: null as string | null,
   closeComposer: mockCloseComposer,
@@ -41,7 +51,8 @@ let mockComposerState = {
   setShowCcBcc: vi.fn(),
   setFromEmail: vi.fn(),
   setViewMode: vi.fn(),
-  addAttachment: vi.fn(),
+  setIsMinimized: vi.fn(),
+  addAttachment: mockAddAttachment,
   setBodyHtml: vi.fn(),
   setSignatureHtml: vi.fn(),
   setSignatureId: vi.fn(),
@@ -54,14 +65,57 @@ vi.mock("@tiptap/react", () => ({
   EditorContent: () => <div data-testid="editor-content" />,
 }));
 
-vi.mock("./editorConfig", () => ({
-  PROSE_EDITOR_CLASS: "prose",
-  createComposerExtensions: () => [],
-  insertImageFilesIntoEditor: vi.fn(),
-}));
+vi.mock("./editorConfig", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./editorConfig")>();
+  return {
+    ...actual,
+    PROSE_EDITOR_CLASS: "prose",
+    createComposerExtensions: () => [],
+    insertImageFilesIntoEditor: vi.fn(),
+  };
+});
 
 vi.mock("./AddressInput", () => ({
-  AddressInput: ({ label }: { label: string }) => <div>{label}</div>,
+  AddressInput: ({
+    label,
+    fieldId,
+    onDragAddressStart,
+    onDragAddressEnd,
+    onDropAddress,
+  }: {
+    label: string;
+    fieldId?: string;
+    onDragAddressStart?: (payload: { field: string; address: string; index: number }) => void;
+    onDragAddressEnd?: () => void;
+    onDropAddress?: (
+      payload: { field: string; address: string; index: number },
+      targetField: string,
+      targetIndex?: number,
+    ) => void;
+  }) => (
+    <div data-testid={`addr-${fieldId ?? label}`}>
+      <span>{label}</span>
+      {onDragAddressStart && (
+        <button
+          type="button"
+          data-testid={`drag-start-${fieldId}`}
+          onClick={() => onDragAddressStart({ field: fieldId ?? "to", address: "alice@example.com", index: 0 })}
+        />
+      )}
+      {onDragAddressEnd && (
+        <button type="button" data-testid={`drag-end-${fieldId}`} onClick={onDragAddressEnd} />
+      )}
+      {onDropAddress && (
+        <button
+          type="button"
+          data-testid={`drop-from-to-${fieldId}`}
+          onClick={() =>
+            onDropAddress({ field: "to", address: "alice@example.com", index: 0 }, fieldId ?? "cc")
+          }
+        />
+      )}
+    </div>
+  ),
 }));
 vi.mock("./EditorToolbar", () => ({
   EditorToolbar: () => null,
@@ -139,11 +193,42 @@ vi.mock("@/services/db/templates", () => ({
   getTemplatesForAccount: vi.fn(() => Promise.resolve([])),
 }));
 
+vi.mock("@/services/db/messages", () => ({
+  getMessagesForThread: (...args: unknown[]) => mockGetMessagesForThread(...args),
+}));
+
+vi.mock("@/services/db/attachments", () => ({
+  getAttachmentsForMessage: (...args: unknown[]) => mockGetAttachmentsForMessage(...args),
+}));
+
+vi.mock("@/utils/quoteHydration", () => ({
+  resolveCidImagesInHtml: (...args: unknown[]) => mockResolveCidImagesInHtml(...args),
+  loadForwardAttachments: (...args: unknown[]) => mockLoadForwardAttachments(...args),
+}));
+
+vi.mock("@/services/ai/providerManager", () => ({
+  isAiAvailable: (...args: unknown[]) => mockIsAiAvailable(...args),
+}));
+
+vi.mock("@/services/ai/writingStyleService", () => ({
+  generateAutoDraft: (...args: unknown[]) => mockGenerateAutoDraft(...args),
+  regenerateAutoDraft: (...args: unknown[]) => mockRegenerateAutoDraft(...args),
+}));
+
 import { Composer } from "./Composer";
+import { mergeReplyDraftHtml } from "./editorConfig";
 
 describe("Composer Delete draft permanently button", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockEditorHtml = "<p>Hello</p>";
+    mockIsAiAvailable.mockResolvedValue(false);
+    mockGetMessagesForThread.mockResolvedValue([]);
+    mockGetAttachmentsForMessage.mockResolvedValue([]);
+    mockResolveCidImagesInHtml.mockImplementation((_acct: string, _msg: string, html: string) =>
+      Promise.resolve(html),
+    );
+    mockLoadForwardAttachments.mockResolvedValue([]);
     mockComposerState = {
       ...mockComposerState,
       isOpen: true,
@@ -229,5 +314,249 @@ describe("Composer Delete draft permanently button", () => {
 
     expect(mockEditorFocus).not.toHaveBeenCalled();
     expect(mockEditorSetContent).not.toHaveBeenCalled();
+  });
+});
+
+describe("Composer AI Draft Reply button", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockEditorHtml = '<p></p><blockquote><p>On Mon, Alice wrote:</p><p>Hi?</p></blockquote>';
+    mockIsAiAvailable.mockResolvedValue(true);
+    mockGetMessagesForThread.mockResolvedValue([
+      {
+        id: "m-1",
+        account_id: "acct-1",
+        thread_id: "t-reply-1",
+        from_address: "alice@example.com",
+        from_name: "Alice",
+        subject: "Question",
+        body_text: "Hi, can we meet tomorrow?",
+        date: 1700000000000,
+      },
+    ]);
+    mockGenerateAutoDraft.mockResolvedValue("<p>Hi Alice, tomorrow works for me.</p>");
+    mockRegenerateAutoDraft.mockResolvedValue("<p>Hi Alice, let us meet tomorrow at 10am.</p>");
+    mockComposerState = {
+      ...mockComposerState,
+      isOpen: true,
+      mode: "reply",
+      threadId: "t-reply-1",
+      inReplyToMessageId: "m-1",
+      draftId: null,
+      sessionNonce: 10,
+    };
+  });
+
+  it("shows AI Draft Reply button in reply mode when AI is available, generates draft preserving quote, and supports regeneration", async () => {
+    render(<Composer />);
+
+    const draftBtn = await screen.findByRole("button", { name: "AI Draft Reply" });
+    fireEvent.click(draftBtn);
+
+    await vi.waitFor(() => {
+      expect(mockGenerateAutoDraft).toHaveBeenCalledWith(
+        "t-reply-1",
+        "acct-1",
+        expect.arrayContaining([expect.objectContaining({ id: "m-1" })]),
+        "reply",
+      );
+      expect(mockEditorSetContent).toHaveBeenCalledWith(
+        "<p>Hi Alice, tomorrow works for me.</p><blockquote><p>On Mon, Alice wrote:</p><p>Hi?</p></blockquote>",
+      );
+    });
+
+    const regenBtn = await screen.findByRole("button", { name: "Regenerate AI Draft" });
+    fireEvent.click(regenBtn);
+
+    await vi.waitFor(() => {
+      expect(mockRegenerateAutoDraft).toHaveBeenCalledWith(
+        "t-reply-1",
+        "acct-1",
+        expect.arrayContaining([expect.objectContaining({ id: "m-1" })]),
+        "reply",
+      );
+      expect(mockEditorSetContent).toHaveBeenLastCalledWith(
+        "<p>Hi Alice, let us meet tomorrow at 10am.</p><blockquote><p>On Mon, Alice wrote:</p><p>Hi?</p></blockquote>",
+      );
+    });
+  });
+
+  it("hides AI Draft Reply button in new message mode", async () => {
+    mockComposerState = {
+      ...mockComposerState,
+      mode: "new",
+      threadId: null,
+    };
+
+    render(<Composer />);
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(screen.queryByRole("button", { name: "AI Draft Reply" })).not.toBeInTheDocument();
+  });
+
+  it("preserves quoted reply block in mergeReplyDraftHtml and wraps plain text", () => {
+    const merged = mergeReplyDraftHtml(
+      "<p></p><blockquote><p>Original</p></blockquote>",
+      "Thanks!\n\nBest regards",
+    );
+    expect(merged).toBe("<p>Thanks!</p><p>Best regards</p><blockquote><p>Original</p></blockquote>");
+  });
+
+  it("hydrates cid: inline images and attaches original files when opening Composer in forward mode", async () => {
+    mockEditorHtml = '<p></p><hr><img src="cid:pic1@example.com">';
+    mockGetAttachmentsForMessage.mockResolvedValue([
+      {
+        id: "att-1",
+        message_id: "m-orig",
+        account_id: "acct-1",
+        filename: "pic1.png",
+        mime_type: "image/png",
+        size: 3,
+        gmail_attachment_id: "p-1",
+        content_id: "pic1@example.com",
+        is_inline: 1,
+        local_path: null,
+      },
+      {
+        id: "att-2",
+        message_id: "m-orig",
+        account_id: "acct-1",
+        filename: "photo.jpg",
+        mime_type: "image/jpeg",
+        size: 4,
+        gmail_attachment_id: "p-2",
+        content_id: null,
+        is_inline: 0,
+        local_path: null,
+      },
+    ]);
+    mockResolveCidImagesInHtml.mockResolvedValue(
+      '<p></p><hr><img src="data:image/png;base64,AQID">',
+    );
+    mockLoadForwardAttachments.mockResolvedValue([
+      {
+        filename: "photo.jpg",
+        mimeType: "image/jpeg",
+        size: 4,
+        content: "BAUGBw==",
+        bytes: new Uint8Array([4, 5, 6, 7]),
+      },
+    ]);
+    mockComposerState = {
+      ...mockComposerState,
+      isOpen: true,
+      mode: "forward",
+      threadId: "t-fwd-1",
+      inReplyToMessageId: "m-orig",
+      bodyHtml: '<p></p><hr><img src="cid:pic1@example.com">',
+      attachments: [],
+      sessionNonce: 99,
+    };
+
+    render(<Composer />);
+
+    await vi.waitFor(() => {
+      expect(mockResolveCidImagesInHtml).toHaveBeenCalled();
+      expect(mockEditorSetContent).toHaveBeenCalledWith(
+        '<p></p><hr><img src="data:image/png;base64,AQID">',
+        { emitUpdate: false },
+      );
+      expect(mockAddAttachment).toHaveBeenCalledWith(
+        expect.objectContaining({
+          filename: "photo.jpg",
+          mimeType: "image/jpeg",
+          content: "BAUGBw==",
+        }),
+      );
+    });
+  });
+
+  it("moves email chips between To, Cc, and Bcc and auto-reveals Cc/Bcc while dragging", () => {
+    mockComposerState = {
+      ...mockComposerState,
+      isOpen: true,
+      mode: "new",
+      to: ["alice@example.com", "bob@example.com"],
+      cc: [],
+      bcc: [],
+      showCcBcc: false,
+      sessionNonce: 120,
+    };
+
+    render(<Composer />);
+
+    // Dragging from To reveals Cc / Bcc automatically
+    fireEvent.click(screen.getByTestId("drag-start-to"));
+    expect(mockComposerState.setShowCcBcc).toHaveBeenCalledWith(true);
+
+    // Simulate Cc/Bcc now visible and drop alice@example.com from To -> Cc
+    mockComposerState = {
+      ...mockComposerState,
+      showCcBcc: true,
+    };
+    render(<Composer />);
+    fireEvent.click(screen.getAllByTestId("drop-from-to-cc")[0]!);
+
+    expect(mockComposerState.setTo).toHaveBeenCalledWith(["bob@example.com"]);
+    expect(mockComposerState.setCc).toHaveBeenCalledWith(["alice@example.com"]);
+  });
+
+  it("does not close composer or block background clicks in modal mode, and never closes on fullpage backdrop click", () => {
+    mockComposerState = {
+      ...mockComposerState,
+      isOpen: true,
+      viewMode: "modal",
+      isMinimized: false,
+      sessionNonce: 130,
+    };
+
+    const { rerender } = render(<Composer />);
+
+    const overlay = screen.getByTestId("composer-overlay");
+    expect(overlay.className).toContain("pointer-events-none");
+    expect(screen.queryByTestId("composer-backdrop")).not.toBeInTheDocument();
+
+    fireEvent.click(overlay);
+    expect(mockCloseComposer).not.toHaveBeenCalled();
+
+    mockComposerState = {
+      ...mockComposerState,
+      viewMode: "fullpage",
+    };
+    rerender(<Composer />);
+
+    const backdrop = screen.getByTestId("composer-backdrop");
+    fireEvent.click(backdrop);
+    expect(mockCloseComposer).not.toHaveBeenCalled();
+  });
+
+  it("supports minimizing to a docked bar and restoring without closing or unmounting editor state", () => {
+    mockComposerState = {
+      ...mockComposerState,
+      isOpen: true,
+      viewMode: "modal",
+      isMinimized: false,
+      subject: "Follow up",
+      sessionNonce: 131,
+    };
+
+    const { rerender } = render(<Composer />);
+    const minBtn = screen.getByRole("button", { name: "Minimize" });
+    fireEvent.click(minBtn);
+    expect(mockComposerState.setIsMinimized).toHaveBeenCalledWith(true);
+
+    mockComposerState = {
+      ...mockComposerState,
+      isMinimized: true,
+    };
+    rerender(<Composer />);
+
+    expect(screen.getByTestId("composer-body").className).toContain("hidden");
+    expect(screen.getByText("Follow up")).toBeInTheDocument();
+
+    const restoreBtn = screen.getByRole("button", { name: "Restore" });
+    fireEvent.click(restoreBtn);
+    expect(mockComposerState.setIsMinimized).toHaveBeenCalledWith(false);
+    expect(mockCloseComposer).not.toHaveBeenCalled();
   });
 });

@@ -10,9 +10,12 @@ import { useContextMenuStore } from "@/stores/contextMenuStore";
 import { markThreadRead, ungroupMessageFromThread, deleteSingleMessage } from "@/services/emailActions";
 import { getSetting } from "@/services/db/settings";
 import { getAllowlistedSenders } from "@/services/db/imageAllowlist";
+import { getThreadNote } from "@/services/db/threadNotes";
 import { VolumeX } from "lucide-react";
 import { escapeHtml, sanitizeHtml } from "@/utils/sanitize";
 import { isNoReplyAddress } from "@/utils/noReply";
+import { buildReplyAllRecipients } from "@/utils/emailUtils";
+import { ThreadNoteBanner, THREAD_NOTE_CHANGED_EVENT } from "./ThreadNoteBanner";
 import { ThreadSummary } from "./ThreadSummary";
 import { SmartReplySuggestions } from "./SmartReplySuggestions";
 import { InlineReply } from "./InlineReply";
@@ -62,10 +65,15 @@ async function handlePopOut(thread: Thread) {
 export function ThreadView({ thread }: ThreadViewProps) {
   const { t } = useTranslation();
   const activeAccountId = useAccountStore((s) => s.activeAccountId);
+  const accounts = useAccountStore((s) => s.accounts);
+  const activeAccountEmail =
+    accounts?.find((a) => a.id === activeAccountId)?.email ?? null;
   const contactSidebarVisible = useUIStore((s) => s.contactSidebarVisible);
   const toggleContactSidebar = useUIStore((s) => s.toggleContactSidebar);
   const taskSidebarVisible = useUIStore((s) => s.taskSidebarVisible);
   const [showTaskExtract, setShowTaskExtract] = useState(false);
+  const [threadNote, setThreadNote] = useState<string | null>(null);
+  const [isEditingNote, setIsEditingNote] = useState(false);
   const updateThread = useThreadStore((s) => s.updateThread);
   const searchMessageIds = useThreadStore((s) => s.searchMessageIds);
   const targetMessage = useThreadStore((s) => s.targetMessage);
@@ -168,25 +176,22 @@ export function ThreadView({ thread }: ThreadViewProps) {
   const handleReplyAll = useCallback(() => {
     if (!lastMessage) return;
     const replyTo = lastMessage.reply_to ?? lastMessage.from_address;
-    const allRecipients = new Set<string>();
-    if (replyTo) allRecipients.add(replyTo);
-    if (lastMessage.to_addresses) {
-      lastMessage.to_addresses.split(",").forEach((a) => allRecipients.add(a.trim()));
-    }
-    const ccList: string[] = [];
-    if (lastMessage.cc_addresses) {
-      lastMessage.cc_addresses.split(",").forEach((a) => ccList.push(a.trim()));
-    }
+    const { to, cc } = buildReplyAllRecipients({
+      replyTo,
+      toAddresses: lastMessage.to_addresses,
+      ccAddresses: lastMessage.cc_addresses,
+      selfEmails: activeAccountEmail ? [activeAccountEmail] : [],
+    });
     openComposer({
       mode: "replyAll",
-      to: Array.from(allRecipients),
-      cc: ccList,
+      to,
+      cc,
       subject: `Re: ${lastMessage.subject ?? ""}`,
       bodyHtml: buildReplyQuoteHtml(lastMessage),
       threadId: lastMessage.thread_id,
       inReplyToMessageId: lastMessage.id,
     });
-  }, [lastMessage, openComposer]);
+  }, [lastMessage, openComposer, activeAccountEmail]);
 
   const handleForward = useCallback(() => {
     if (!lastMessage) return;
@@ -244,21 +249,40 @@ export function ThreadView({ thread }: ThreadViewProps) {
     setTimeout(() => document.body.removeChild(iframe), 1000);
   }, [messages, thread.subject]);
 
-  // Message-level keyboard navigation (ArrowUp / ArrowDown)
+  // Message-level keyboard navigation (ArrowUp / ArrowDown) & quick-jump index
   const [focusedMsgIdx, setFocusedMsgIdx] = useState(-1);
   const messageRefs = useRef<(HTMLDivElement | null)[]>([]);
+  const scrollBlockRef = useRef<"nearest" | "start">("nearest");
 
   // Reset focused index when thread changes
   useEffect(() => {
     setFocusedMsgIdx(-1);
+    scrollBlockRef.current = "nearest";
   }, [thread.id]);
 
   // Scroll focused message into view
   useEffect(() => {
     if (focusedMsgIdx >= 0 && messageRefs.current[focusedMsgIdx]) {
-      messageRefs.current[focusedMsgIdx]!.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      messageRefs.current[focusedMsgIdx]!.scrollIntoView({
+        behavior: "smooth",
+        block: scrollBlockRef.current,
+      });
     }
   }, [focusedMsgIdx]);
+
+  const handleJumpToMessage = useCallback(
+    (idx: number) => {
+      if (idx < 0 || idx >= messages.length) return;
+      scrollBlockRef.current = "start";
+      if (focusedMsgIdx === idx) {
+        messageRefs.current[idx]?.scrollIntoView({ behavior: "smooth", block: "start" });
+        return;
+      }
+      setFocusedMsgIdx(idx);
+      messageRefs.current[idx]?.scrollIntoView({ behavior: "smooth", block: "start" });
+    },
+    [focusedMsgIdx, messages.length],
+  );
 
   // Scroll the clicked/target message into view when opening a grouped thread
   useEffect(() => {
@@ -283,12 +307,14 @@ export function ThreadView({ thread }: ThreadViewProps) {
 
       if (e.key === "ArrowDown") {
         e.preventDefault();
+        scrollBlockRef.current = "nearest";
         setFocusedMsgIdx((prev) => {
           const next = prev + 1;
           return next < messages.length ? next : prev;
         });
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
+        scrollBlockRef.current = "nearest";
         setFocusedMsgIdx((prev) => {
           const next = prev - 1;
           return next >= 0 ? next : prev;
@@ -316,6 +342,45 @@ export function ThreadView({ thread }: ThreadViewProps) {
     window.addEventListener("velo-view-raw-message", handler);
     return () => window.removeEventListener("velo-view-raw-message", handler);
   }, []);
+
+  // Load private note for thread & react to external note changes
+  useEffect(() => {
+    setIsEditingNote(false);
+    if (!activeAccountId) {
+      setThreadNote(null);
+      return;
+    }
+    let cancelled = false;
+    getThreadNote(activeAccountId, thread.id)
+      .then((row) => {
+        if (!cancelled) setThreadNote(row?.note ?? null);
+      })
+      .catch(() => {
+        if (!cancelled) setThreadNote(null);
+      });
+
+    const onNoteChanged = (e: Event) => {
+      const detail = (e as CustomEvent).detail as
+        | { accountId: string; threadId: string; note: string | null }
+        | undefined;
+      if (detail && detail.accountId === activeAccountId && detail.threadId === thread.id) {
+        setThreadNote(detail.note);
+      }
+    };
+    const onOpenNote = (e: Event) => {
+      const detail = (e as CustomEvent).detail as { threadId?: string } | undefined;
+      if (detail?.threadId === thread.id) {
+        setIsEditingNote(true);
+      }
+    };
+    window.addEventListener(THREAD_NOTE_CHANGED_EVENT, onNoteChanged);
+    window.addEventListener("velo-open-thread-note", onOpenNote);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(THREAD_NOTE_CHANGED_EVENT, onNoteChanged);
+      window.removeEventListener("velo-open-thread-note", onOpenNote);
+    };
+  }, [activeAccountId, thread.id]);
 
   // Listen for extract-task event from keyboard shortcut
   useEffect(() => {
@@ -421,6 +486,10 @@ export function ThreadView({ thread }: ThreadViewProps) {
   // Get the primary sender for the contact sidebar
   const primarySender = lastMessage?.from_address ?? null;
   const primarySenderName = lastMessage?.from_name ?? null;
+  const rawCurrentIdx = focusedMsgIdx >= 0 ? focusedMsgIdx : defaultExpandedIdx;
+  const currentMsgIdx =
+    rawCurrentIdx >= 0 && rawCurrentIdx < messages.length ? rawCurrentIdx : -1;
+  const visibleIndexCount = Math.min(messages.length, 15);
 
   return (
     <div className="flex h-full @container relative">
@@ -433,6 +502,8 @@ export function ThreadView({ thread }: ThreadViewProps) {
           defaultReplyMode={defaultReplyMode}
           contactSidebarVisible={contactSidebarVisible}
           taskSidebarVisible={taskSidebarVisible}
+          hasNote={Boolean(threadNote)}
+          noteOpen={isEditingNote}
           onReply={handleReply}
           onReplyAll={handleReplyAll}
           onForward={handleForward}
@@ -441,6 +512,7 @@ export function ThreadView({ thread }: ThreadViewProps) {
           onPopOut={() => handlePopOut(thread)}
           onToggleContactSidebar={toggleContactSidebar}
           onToggleTaskSidebar={() => useUIStore.getState().toggleTaskSidebar()}
+          onToggleNote={() => setIsEditingNote((v) => !v)}
           onSplit={reloadMessages}
         />
 
@@ -454,11 +526,39 @@ export function ThreadView({ thread }: ThreadViewProps) {
               </span>
             )}
           </h1>
-          <div className="mt-1.5">
+          <div className="mt-1.5 flex items-center flex-wrap gap-1.5">
             {messages.length > 1 ? (
-              <span className="inline-flex items-center px-2.5 py-0.5 text-xs font-semibold text-accent bg-accent/15 border border-accent/30 rounded-full">
-                {t("thread.messagesMany", { count: messages.length })}
-              </span>
+              <>
+                <span className="inline-flex items-center px-2.5 py-0.5 text-xs font-semibold text-accent bg-accent/15 border border-accent/30 rounded-full">
+                  {t("thread.messagesMany", { count: messages.length })}
+                </span>
+                <div
+                  className="inline-flex items-center flex-wrap gap-1"
+                  role="navigation"
+                  aria-label={t("thread.messageIndexNav")}
+                >
+                  {Array.from({ length: visibleIndexCount }, (_, idx) => {
+                    const isCurrent = idx === currentMsgIdx;
+                    return (
+                      <button
+                        key={messages[idx]?.id ?? idx}
+                        type="button"
+                        onClick={() => handleJumpToMessage(idx)}
+                        aria-current={isCurrent ? "true" : undefined}
+                        aria-label={t("thread.jumpToMessage", { index: idx + 1 })}
+                        title={t("thread.jumpToMessage", { index: idx + 1 })}
+                        className={`min-w-[1.5rem] h-6 px-1.5 text-xs rounded-md tabular-nums transition-colors ${
+                          isCurrent
+                            ? "bg-accent text-white font-bold border border-accent shadow-sm ring-2 ring-accent/30"
+                            : "bg-bg-secondary text-text-secondary hover:bg-bg-hover hover:text-text-primary border border-border-primary font-medium"
+                        }`}
+                      >
+                        {idx + 1}
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
             ) : (
               <span className="text-xs text-text-tertiary">
                 {t("thread.messagesOne", { count: messages.length })}
@@ -466,6 +566,18 @@ export function ThreadView({ thread }: ThreadViewProps) {
             )}
           </div>
         </div>
+
+        {/* Email Private Note */}
+        {activeAccountId && (
+          <ThreadNoteBanner
+            accountId={activeAccountId}
+            threadId={thread.id}
+            noteText={threadNote}
+            isEditing={isEditingNote}
+            onEditingChange={setIsEditingNote}
+            onNoteChange={setThreadNote}
+          />
+        )}
 
         {/* AI Summary */}
         {activeAccountId && (
@@ -495,6 +607,10 @@ export function ThreadView({ thread }: ThreadViewProps) {
                 onContextMenu={(e) => handleMessageContextMenu(e, msg)}
                 onUngroup={handleUngroupMessage}
                 onDeleteMessage={handleDeleteSingleMessage}
+                onSelect={() => {
+                  scrollBlockRef.current = "nearest";
+                  setFocusedMsgIdx(i);
+                }}
               />
             ))}
           </ErrorBoundary>

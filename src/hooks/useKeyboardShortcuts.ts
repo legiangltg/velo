@@ -270,7 +270,7 @@ async function executeAction(actionId: string): Promise<void> {
       navigateToLabel("attachments");
       break;
     case "nav.escape": {
-      if (useComposerStore.getState().isOpen) {
+      if (useComposerStore.getState().isOpen && !useComposerStore.getState().isMinimized) {
         useComposerStore.getState().closeComposer();
       } else if (useThreadStore.getState().selectedThreadIds.size > 0) {
         useThreadStore.getState().clearMultiSelect();

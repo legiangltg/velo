@@ -176,22 +176,34 @@ export async function getRecentSentMessages(
 /**
  * Delete local placeholder rows (imap_uid IS NULL, e.g. optimistically moved/sent
  * messages) once the real server copy with the same RFC Message-ID has synced.
+ * Returns the earliest preserved positive `date` (ms) from deleted placeholders so
+ * IMAP servers that reset INTERNALDATE on MOVE do not overwrite the original date.
  */
 export async function deleteMovedPlaceholdersByMessageId(
   accountId: string,
   messageIdHeader: string,
-): Promise<void> {
+): Promise<number | null> {
   const bare = messageIdHeader.trim().replace(/^<|>$/g, "");
-  if (!bare) return;
+  if (!bare) return null;
   const bracketed = `<${bare}>`;
 
   const db = await getDb();
-  const placeholderThreads = await db.select<{ thread_id: string }[]>(
-    `SELECT DISTINCT thread_id FROM messages
+  const placeholderRows = await db.select<{ thread_id: string; date?: number | null }[]>(
+    `SELECT DISTINCT thread_id, date FROM messages
      WHERE account_id = $1 AND imap_uid IS NULL
        AND (message_id_header = $2 OR message_id_header = $3)`,
     [accountId, bare, bracketed],
   );
+
+  let preservedDate: number | null = null;
+  for (const row of placeholderRows) {
+    if (typeof row.date === "number" && Number.isFinite(row.date) && row.date > 0) {
+      const dateMs = row.date > 100_000_000_000 ? row.date : row.date * 1000;
+      if (preservedDate === null || dateMs < preservedDate) {
+        preservedDate = dateMs;
+      }
+    }
+  }
 
   await db.execute(
     `DELETE FROM messages
@@ -200,7 +212,8 @@ export async function deleteMovedPlaceholdersByMessageId(
     [accountId, bare, bracketed],
   );
 
-  for (const { thread_id: threadId } of placeholderThreads) {
+  const uniqueThreadIds = new Set(placeholderRows.map((r) => r.thread_id));
+  for (const threadId of uniqueThreadIds) {
     await db.execute(
       `DELETE FROM thread_labels
        WHERE account_id = $1 AND thread_id = $2
@@ -214,6 +227,8 @@ export async function deleteMovedPlaceholdersByMessageId(
       [accountId, threadId],
     );
   }
+
+  return preservedDate;
 }
 
 /**

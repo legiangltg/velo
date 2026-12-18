@@ -6,6 +6,7 @@ import { useUIStore } from "@/stores/uiStore";
 import { useComposerStore } from "@/stores/composerStore";
 import { useAccountStore } from "@/stores/accountStore";
 import { useLabelStore, type Label } from "@/stores/labelStore";
+import { notifyLabelDeleteFailed } from "@/stores/confirmDialogStore";
 import { useContextMenuStore } from "@/stores/contextMenuStore";
 import { useSmartFolderStore } from "@/stores/smartFolderStore";
 import { useActiveLabel, useActiveCategory } from "@/hooks/useRouteNavigation";
@@ -38,6 +39,7 @@ import {
   Search,
   MailOpen,
   Paperclip,
+  StickyNote,
   FolderSearch,
   Loader2,
   type LucideIcon,
@@ -62,6 +64,7 @@ export const ALL_NAV_ITEMS: { id: string; label: string; icon: LucideIcon }[] = 
   { id: "tasks", label: "Tasks", icon: CheckSquare },
   { id: "calendar", label: "Calendar", icon: Calendar },
   { id: "attachments", label: "Attachments", icon: Paperclip },
+  { id: "notes", label: "Notes", icon: StickyNote },
   { id: "smart-folders", label: "Smart Folders", icon: FolderSearch },
   { id: "labels", label: "Labels", icon: Tag },
 ];
@@ -348,10 +351,16 @@ export function Sidebar({ collapsed }: SidebarProps) {
     try {
       await deleteLabel(activeAccountId, labelId);
       if (editingLabelId === labelId) setEditingLabelId(null);
-    } catch {
-      // Silently fail in sidebar — user can use Settings for detailed errors
+    } catch (err) {
+      const target = labels.find((l) => l.id === labelId);
+      notifyLabelDeleteFailed({
+        accountId: activeAccountId,
+        labelId,
+        labelName: target?.name ?? labelId,
+        errorMessage: err instanceof Error ? err.message : String(err),
+      });
     }
-  }, [activeAccountId, deleteLabel, editingLabelId]);
+  }, [activeAccountId, deleteLabel, editingLabelId, labels]);
 
   const handleFormDone = useCallback(() => {
     setEditingLabelId(null);

@@ -10,6 +10,7 @@ import {
 } from "@/services/ai/aiService";
 import { useComposerStore } from "@/stores/composerStore";
 import { useTranslation } from "@/i18n";
+import { mergeReplyDraftHtml } from "./editorConfig";
 
 interface AiAssistPanelProps {
   editor: Editor | null;
@@ -33,9 +34,10 @@ export function AiAssistPanel({ editor, isReplyMode, threadMessages }: AiAssistP
   if (available === null) return null;
   if (!available) return null;
 
-  const applyToEditor = (html: string) => {
+  const applyToEditor = (html: string, preserveQuote = false) => {
     if (!editor) return;
-    editor.chain().focus().setContent(html).run();
+    const nextHtml = preserveQuote ? mergeReplyDraftHtml(editor.getHTML(), html) : html;
+    editor.chain().focus().setContent(nextHtml).run();
     setBodyHtml(editor.getHTML());
   };
 
@@ -60,7 +62,7 @@ export function AiAssistPanel({ editor, isReplyMode, threadMessages }: AiAssistP
     setError(null);
     try {
       const result = await generateReply(threadMessages, prompt.trim() || undefined);
-      applyToEditor(result);
+      applyToEditor(result, true);
       setPrompt("");
     } catch (err) {
       setError(err instanceof Error ? err.message : t("ai.assistError"));

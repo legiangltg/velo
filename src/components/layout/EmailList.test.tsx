@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor, act } from "@testing-library/react";
+import { render, screen, waitFor, act, fireEvent } from "@testing-library/react";
 import { EmailList } from "./EmailList";
+import { GroupedDeleteConfirmHost } from "../ui/GroupedDeleteConfirmHost";
 import { useThreadStore } from "@/stores/threadStore";
 import { useAccountStore } from "@/stores/accountStore";
 import { useUIStore } from "@/stores/uiStore";
@@ -8,6 +9,9 @@ import { useUIStore } from "@/stores/uiStore";
 const mockGetThreadsForAccount = vi.fn();
 const mockGetThreadsByIds = vi.fn();
 const mockSearchMessages = vi.fn();
+const mockPermanentDeleteThread = vi.fn().mockResolvedValue({ success: true });
+const mockTrashThread = vi.fn().mockResolvedValue({ success: true });
+const mockDeleteThread = vi.fn().mockResolvedValue(undefined);
 
 vi.mock("@/services/db/threads", () => ({
   getThreadsForAccount: (...args: unknown[]) => mockGetThreadsForAccount(...args),
@@ -15,7 +19,15 @@ vi.mock("@/services/db/threads", () => ({
   getThreadsByIds: (...args: unknown[]) => mockGetThreadsByIds(...args),
   getAvailableThreadYears: vi.fn().mockResolvedValue([2026]),
   getThreadLabelIds: vi.fn().mockResolvedValue(["SENT"]),
-  deleteThread: vi.fn().mockResolvedValue(undefined),
+  deleteThread: (...args: unknown[]) => mockDeleteThread(...args),
+}));
+
+vi.mock("@/services/emailActions", () => ({
+  archiveThread: vi.fn().mockResolvedValue({ success: true }),
+  trashThread: (...args: unknown[]) => mockTrashThread(...args),
+  untrashThread: vi.fn().mockResolvedValue({ success: true }),
+  permanentDeleteThread: (...args: unknown[]) => mockPermanentDeleteThread(...args),
+  spamThread: vi.fn().mockResolvedValue({ success: true }),
 }));
 
 vi.mock("@/services/db/search", () => ({
@@ -191,5 +203,43 @@ describe("EmailList search beyond initial 50-thread page", () => {
       expect(screen.queryByTestId("thread-t-old-1")).not.toBeInTheDocument();
       expect(screen.getByTestId("thread-t-recent")).toBeInTheDocument();
     });
+  });
+
+  it("shows permanent delete button in multi-select bar outside Trash and deletes permanently after confirmation", async () => {
+    mockGetThreadsForAccount.mockResolvedValue([
+      makeDbThread("t-1", "Mail 1", 2000),
+      makeDbThread("t-2", "Mail 2", 1000),
+    ]);
+
+    render(
+      <>
+        <EmailList />
+        <GroupedDeleteConfirmHost />
+      </>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("thread-t-1")).toBeInTheDocument();
+    });
+
+    act(() => {
+      useThreadStore.setState({ selectedThreadIds: new Set(["t-1", "t-2"]) });
+    });
+
+    expect(screen.getByRole("button", { name: "Delete selected" })).toBeInTheDocument();
+    const permBtn = screen.getByRole("button", { name: "Delete selected permanently" });
+    expect(permBtn).toBeInTheDocument();
+
+    fireEvent.click(permBtn);
+    expect(screen.getByText("Delete permanently?")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Delete Permanently" }));
+
+    await waitFor(() => {
+      expect(mockPermanentDeleteThread).toHaveBeenCalledWith("acc-1", "t-1", []);
+      expect(mockPermanentDeleteThread).toHaveBeenCalledWith("acc-1", "t-2", []);
+      expect(mockDeleteThread).toHaveBeenCalledWith("acc-1", "t-1");
+      expect(mockDeleteThread).toHaveBeenCalledWith("acc-1", "t-2");
+    });
+    expect(mockTrashThread).not.toHaveBeenCalled();
   });
 });

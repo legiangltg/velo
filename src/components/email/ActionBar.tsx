@@ -10,11 +10,15 @@ import { snoozeThread } from "@/services/snooze/snoozeManager";
 import { getGmailClient } from "@/services/gmail/tokenManager";
 import { SnoozeDialog } from "./SnoozeDialog";
 import { FollowUpDialog } from "./FollowUpDialog";
-import { Archive, Trash2, RotateCcw, MailOpen, Mail, Star, Clock, Ban, Pin, MailMinus, BellRing, VolumeX, Reply, ReplyAll, Forward, FolderInput, Printer, Download, ExternalLink, PanelRightClose, PanelRightOpen, ListTodo, Split } from "lucide-react";
+import { Archive, Trash2, RotateCcw, MailOpen, Mail, Star, Clock, Ban, Pin, MailMinus, BellRing, StickyNote, VolumeX, Reply, ReplyAll, Forward, FolderInput, Printer, Download, ExternalLink, PanelRightClose, PanelRightOpen, ListTodo, Split, X } from "lucide-react";
 import type { DbMessage } from "@/services/db/messages";
 import { insertFollowUpReminder, getFollowUpForThread, cancelFollowUpForThread } from "@/services/db/followUpReminders";
 import { Button } from "@/components/ui/Button";
-import { confirmGroupedThreadDelete, hasGroupedThreads } from "@/stores/confirmDialogStore";
+import {
+  confirmGroupedThreadDelete,
+  confirmPermanentThreadDelete,
+  hasGroupedThreads,
+} from "@/stores/confirmDialogStore";
 import { useTranslation } from "@/i18n";
 
 interface ActionBarProps {
@@ -24,6 +28,8 @@ interface ActionBarProps {
   defaultReplyMode?: "reply" | "replyAll";
   contactSidebarVisible?: boolean;
   taskSidebarVisible?: boolean;
+  hasNote?: boolean;
+  noteOpen?: boolean;
   onReply?: () => void;
   onReplyAll?: () => void;
   onForward?: () => void;
@@ -32,6 +38,7 @@ interface ActionBarProps {
   onPopOut?: () => void;
   onToggleContactSidebar?: () => void;
   onToggleTaskSidebar?: () => void;
+  onToggleNote?: () => void;
   onSplit?: () => void;
 }
 
@@ -39,7 +46,7 @@ function Separator() {
   return <div className="w-px h-5 bg-border-secondary mx-1 shrink-0" />;
 }
 
-export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply", contactSidebarVisible, taskSidebarVisible, onReply, onReplyAll, onForward, onPrint, onExport, onPopOut, onToggleContactSidebar, onToggleTaskSidebar, onSplit }: ActionBarProps) {
+export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply", contactSidebarVisible, taskSidebarVisible, hasNote, noteOpen, onReply, onReplyAll, onForward, onPrint, onExport, onPopOut, onToggleContactSidebar, onToggleTaskSidebar, onToggleNote, onSplit }: ActionBarProps) {
   const { t } = useTranslation();
   const updateThread = useThreadStore((s) => s.updateThread);
   const removeThread = useThreadStore((s) => s.removeThread);
@@ -120,6 +127,16 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
     } else {
       await trashThread(activeAccountId, thread.id, []);
     }
+  };
+
+  const handlePermanentDelete = async () => {
+    if (!activeAccountId) return;
+    const effectiveMessageCount = Math.max(thread.messageCount, messages?.length ?? 0);
+    if (!(await confirmPermanentThreadDelete([{ messageCount: effectiveMessageCount }], 1))) {
+      return;
+    }
+    await permanentDeleteThread(activeAccountId, thread.id, []);
+    await deleteThreadFromDb(activeAccountId, thread.id);
   };
 
   const handleSnooze = async (until: number) => {
@@ -290,6 +307,25 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
           title={isTrashView ? `${t("action.deletePermanent")} (#)` : `${t("action.delete")} (#)`}
           className={isTrashView ? "text-error hover:text-error" : ""}
         />
+        {!isTrashView && activeLabel !== "drafts" && (
+          <Button
+            variant="secondary"
+            iconOnly
+            icon={
+              <span className="relative inline-flex items-center justify-center">
+                <Trash2 size={15} />
+                <X
+                  size={8}
+                  strokeWidth={3}
+                  className="absolute -top-1 -right-1 bg-bg-primary text-error rounded-full"
+                />
+              </span>
+            }
+            onClick={handlePermanentDelete}
+            title={t("action.deletePermanent")}
+            className="text-error hover:text-error"
+          />
+        )}
         <Button
           variant="secondary"
           iconOnly
@@ -355,6 +391,16 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
             icon={<BellRing size={15} />}
             onClick={() => setShowFollowUp(true)}
             title={t("action.remindFollowUp")}
+          />
+        )}
+        {onToggleNote && (
+          <Button
+            variant="secondary"
+            iconOnly
+            icon={<StickyNote size={15} className={hasNote ? "fill-current" : ""} />}
+            onClick={onToggleNote}
+            title={hasNote ? t("action.editNote") : t("action.addNote")}
+            className={hasNote || noteOpen ? "text-amber-500" : ""}
           />
         )}
         {hasUnsubscribe && (

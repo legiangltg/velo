@@ -84,10 +84,21 @@ interface InlineImage {
  */
 function extractInlineImages(html: string): { html: string; images: InlineImage[] } {
   const images: InlineImage[] = [];
+  const baseStamp = Date.now();
   const processed = html.replace(
-    /<img([^>]*)\ssrc="data:([^;]+);base64,([^"]+)"([^>]*)>/g,
-    (_match, before: string, mime: string, data: string, after: string) => {
-      const cid = `inline_${Date.now()}_${images.length}@velomail`;
+    /<img([^>]*?)\ssrc\s*=\s*(?:"data:([^;"'\s]+)(?:;[^"']*?)?;base64,([^"]+)"|'data:([^;"'\s]+)(?:;[^"']*?)?;base64,([^']+)')([^>]*)>/gi,
+    (
+      _match,
+      before: string,
+      dMime: string | undefined,
+      dData: string | undefined,
+      sMime: string | undefined,
+      sData: string | undefined,
+      after: string,
+    ) => {
+      const mime = (dMime ?? sMime ?? "image/png").trim();
+      const data = (dData ?? sData ?? "").replace(/\s+/g, "");
+      const cid = `inline_${baseStamp}_${images.length}@velomail`;
       images.push({ cid, mimeType: mime, base64: data });
       return `<img${before} src="cid:${cid}"${after}>`;
     },

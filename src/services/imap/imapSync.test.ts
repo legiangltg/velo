@@ -102,6 +102,7 @@ import { withTransaction } from "../db/connection";
 import {
   upsertMessage,
   updateMessageThreadIds,
+  deleteMovedPlaceholdersByMessageId,
   pruneVanishedFolderMessages,
   getSyncedImapUidsForFolder,
 } from "../db/messages";
@@ -1440,5 +1441,53 @@ describe("imapSyncPeriod", () => {
     expect(syncedSteps).toContain(2);
     // Sent folder should not be fetched after aborting
     expect(imapFetchMessages).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves original placeholder date when IMAP MOVE resets INTERNALDATE on untrash", async () => {
+    const originalDateMs = 1700000000000;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const inboxFolder = createMockImapFolder({
+      name: "Inbox",
+      path: "INBOX",
+      raw_path: "INBOX",
+      special_use: "\\Inbox",
+      exists: 1,
+    });
+    vi.mocked(imapListFolders).mockResolvedValue([inboxFolder]);
+    vi.mocked(getAllFolderSyncStates).mockResolvedValue([
+      {
+        account_id: "acc-iso",
+        folder_path: "INBOX",
+        uidvalidity: 10,
+        last_uid: 99,
+        modseq: null,
+        last_sync_at: nowSec - 100,
+      },
+    ]);
+    vi.mocked(imapDeltaCheck).mockResolvedValue([
+      { folder: "INBOX", uidvalidity: 10, new_uids: [100], uidvalidity_changed: false },
+    ]);
+    vi.mocked(imapFetchMessages).mockResolvedValue(
+      createMockImapFetchResult([
+        createMockImapMessage({
+          uid: 100,
+          folder: "INBOX",
+          message_id: "<restored-msg@example.com>",
+          subject: "Restored mail",
+          date: nowSec, // Server reset date/INTERNALDATE to move time
+        }),
+      ]),
+    );
+    vi.mocked(deleteMovedPlaceholdersByMessageId).mockResolvedValueOnce(originalDateMs);
+
+    await imapDeltaSync("acc-iso");
+
+    expect(upsertMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: "imap-acc-iso-INBOX-100",
+        date: originalDateMs,
+        internalDate: originalDateMs,
+      }),
+    );
   });
 });

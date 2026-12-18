@@ -147,11 +147,12 @@ describe("messages service", () => {
 
   describe("deleteMovedPlaceholdersByMessageId", () => {
     it("matches both bare and angle-bracketed Message-IDs and cleans up empty placeholder threads", async () => {
-      mockDb.select.mockResolvedValueOnce([{ thread_id: "imap-sent-123" }]);
+      mockDb.select.mockResolvedValueOnce([{ thread_id: "imap-sent-123", date: 1700000500000 }]);
       const { deleteMovedPlaceholdersByMessageId } = await import("./messages");
 
-      await deleteMovedPlaceholdersByMessageId("acc-1", "abc123@example.com");
+      const preserved = await deleteMovedPlaceholdersByMessageId("acc-1", "abc123@example.com");
 
+      expect(preserved).toBe(1700000500000);
       expect(mockDb.execute).toHaveBeenCalledWith(
         expect.stringContaining("DELETE FROM messages"),
         ["acc-1", "abc123@example.com", "<abc123@example.com>"],

@@ -1,6 +1,6 @@
 import { useState, useCallback, useEffect, useRef } from "react";
 import { useEditor, EditorContent } from "@tiptap/react";
-import { Reply, ReplyAll, Forward, Send, Maximize2, RotateCcw, X, Loader2, Baseline } from "lucide-react";
+import { Reply, ReplyAll, Forward, Send, Maximize2, RotateCcw, X, Loader2, Baseline, Sparkles } from "lucide-react";
 import {
   PROSE_EDITOR_CLASS,
   buildForwardQuoteHtml,
@@ -10,6 +10,8 @@ import {
 } from "@/components/composer/editorConfig";
 import { EditorToolbar } from "@/components/composer/EditorToolbar";
 import { sanitizeHtml } from "@/utils/sanitize";
+import { buildReplyAllRecipients } from "@/utils/emailUtils";
+import { resolveCidImagesInHtml, loadForwardAttachments } from "@/utils/quoteHydration";
 import { useAccountStore } from "@/stores/accountStore";
 import { useComposerStore } from "@/stores/composerStore";
 import { useUIStore } from "@/stores/uiStore";
@@ -24,6 +26,8 @@ import {
   regenerateAutoDraft,
   type AutoDraftMode,
 } from "@/services/ai/writingStyleService";
+import { isAiAvailable } from "@/services/ai/providerManager";
+import { useTranslation } from "@/i18n";
 import type { DbMessage } from "@/services/db/messages";
 import type { Thread } from "@/stores/threadStore";
 
@@ -38,11 +42,14 @@ interface InlineReplyProps {
 }
 
 export function InlineReply({ thread, messages, accountId, noReply, onSent }: InlineReplyProps) {
+  const { t } = useTranslation();
   const [mode, setMode] = useState<ReplyMode | null>(null);
   const [sending, setSending] = useState(false);
   const [signatureHtml, setSignatureHtml] = useState("");
   const [autoDraftLoading, setAutoDraftLoading] = useState(false);
   const [hasAutoDraft, setHasAutoDraft] = useState(false);
+  const [autoDraftError, setAutoDraftError] = useState<string | null>(null);
+  const [aiAvailable, setAiAvailable] = useState(false);
   const [showToolbar, setShowToolbar] = useState(true);
   const accounts = useAccountStore((s) => s.accounts);
   const activeAccount = accounts.find((a) => a.id === accountId);
@@ -110,6 +117,7 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
   const activateMode = useCallback((newMode: ReplyMode) => {
     setMode(newMode);
     setHasAutoDraft(false);
+    setAutoDraftError(null);
     autoDraftAbortRef.current = true; // Cancel any in-flight draft
     if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
     focusTimerRef.current = setTimeout(() => editor?.commands.focus(), 50);
@@ -119,6 +127,26 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
       loadAutoDraft(newMode);
     }
   }, [editor, loadAutoDraft]);
+
+  // Track AI availability (reacting to Settings changes)
+  useEffect(() => {
+    let cancelled = false;
+    const refreshAvailability = () => {
+      isAiAvailable()
+        .then((avail) => {
+          if (!cancelled) setAiAvailable(avail);
+        })
+        .catch(() => {
+          if (!cancelled) setAiAvailable(false);
+        });
+    };
+    refreshAvailability();
+    window.addEventListener("velo-ai-settings-changed", refreshAvailability);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("velo-ai-settings-changed", refreshAvailability);
+    };
+  }, []);
 
   // Load default signature
   useEffect(() => {
@@ -158,23 +186,12 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
     }
 
     // replyAll
-    const allTo = new Set<string>();
-    if (replyTo) allTo.add(replyTo);
-    if (lastMessage.to_addresses) {
-      lastMessage.to_addresses.split(",").forEach((a) => allTo.add(a.trim()));
-    }
-    // Remove self from recipients
-    if (activeAccount?.email) allTo.delete(activeAccount.email);
-
-    const ccList: string[] = [];
-    if (lastMessage.cc_addresses) {
-      lastMessage.cc_addresses.split(",").forEach((a) => {
-        const trimmed = a.trim();
-        if (trimmed && trimmed !== activeAccount?.email) ccList.push(trimmed);
-      });
-    }
-
-    return { to: Array.from(allTo), cc: ccList };
+    return buildReplyAllRecipients({
+      replyTo,
+      toAddresses: lastMessage.to_addresses,
+      ccAddresses: lastMessage.cc_addresses,
+      selfEmails: activeAccount?.email ? [activeAccount.email] : [],
+    });
   }, [lastMessage, mode, activeAccount?.email]);
 
   const getSubject = useCallback((): string => {
@@ -191,9 +208,19 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
     setSending(true);
     try {
       let html = editor.getHTML();
+      if (mode === "forward" && lastMessage) {
+        html += buildForwardQuoteHtml(lastMessage);
+      }
       if (signatureHtml) {
         html += `<div style="margin-top:16px;border-top:1px solid #e5e5e5;padding-top:12px">${sanitizeHtml(signatureHtml)}</div>`;
       }
+      if (lastMessage && /\bcid:/i.test(html)) {
+        html = await resolveCidImagesInHtml(accountId, lastMessage.id, html);
+      }
+      const forwardAttachments =
+        mode === "forward" && lastMessage
+          ? await loadForwardAttachments(accountId, lastMessage.id, lastMessage.body_html)
+          : [];
 
       const raw = buildRawEmail({
         from: activeAccount.email,
@@ -203,6 +230,14 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
         htmlBody: html,
         inReplyTo: lastMessage?.id,
         threadId: thread.id,
+        attachments:
+          forwardAttachments.length > 0
+            ? forwardAttachments.map((a) => ({
+                filename: a.filename,
+                mimeType: a.mimeType,
+                content: a.content,
+              }))
+            : undefined,
       });
 
       // Get undo send delay
@@ -269,26 +304,34 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
     setMode(null);
   }, [editor, lastMessage, getRecipients, getSubject, mode, thread.id, openComposer]);
 
-  const handleRegenerateDraft = useCallback(async () => {
-    if (!editor || !mode || mode === "forward") return;
-    autoDraftAbortRef.current = false;
-    setAutoDraftLoading(true);
-    try {
-      const draft = await regenerateAutoDraft(thread.id, accountId, messages, mode);
-      if (autoDraftAbortRef.current || !draft) return;
-      editor.commands.setContent(draft);
-      setHasAutoDraft(true);
-    } catch (err) {
-      console.warn("Auto-draft regeneration failed:", err);
-    } finally {
-      setAutoDraftLoading(false);
-    }
-  }, [editor, mode, thread.id, accountId, messages]);
+  const handleGenerateManualDraft = useCallback(
+    async (regenerate: boolean) => {
+      if (!editor || !mode || mode === "forward") return;
+      autoDraftAbortRef.current = false;
+      setAutoDraftLoading(true);
+      setAutoDraftError(null);
+      try {
+        const draft = regenerate
+          ? await regenerateAutoDraft(thread.id, accountId, messages, mode)
+          : await generateAutoDraft(thread.id, accountId, messages, mode);
+        if (autoDraftAbortRef.current || !draft) return;
+        editor.commands.setContent(draft);
+        setHasAutoDraft(true);
+      } catch (err) {
+        console.warn("AI draft generation failed:", err);
+        setAutoDraftError(t("composer.aiDraftError"));
+      } finally {
+        setAutoDraftLoading(false);
+      }
+    },
+    [editor, mode, thread.id, accountId, messages, t],
+  );
 
   const handleClearDraft = useCallback(() => {
     if (!editor) return;
     editor.commands.setContent("");
     setHasAutoDraft(false);
+    setAutoDraftError(null);
     editor.commands.focus();
   }, [editor]);
 
@@ -421,7 +464,7 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
           <div className="absolute inset-0 flex items-center justify-center bg-bg-primary/60 backdrop-blur-[1px]">
             <div className="flex items-center gap-2 text-xs text-text-secondary">
               <Loader2 size={14} className="animate-spin" />
-              Generating draft...
+              {t("composer.aiDrafting")}
             </div>
           </div>
         )}
@@ -429,7 +472,7 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
 
       {/* Footer */}
       <div className="flex items-center justify-between px-3 py-2 border-t border-border-secondary bg-bg-secondary">
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 flex-wrap">
           <button
             type="button"
             onClick={() => setShowToolbar((v) => !v)}
@@ -451,18 +494,32 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
             <Maximize2 size={12} />
             Expand
           </button>
+          {aiAvailable && mode !== "forward" && !hasAutoDraft && (
+            <button
+              type="button"
+              onClick={() => handleGenerateManualDraft(false)}
+              disabled={autoDraftLoading}
+              title={t("composer.aiDraftReply")}
+              className="flex items-center gap-1 px-2 py-1 text-xs text-accent hover:bg-accent/10 rounded transition-colors disabled:opacity-50"
+            >
+              {autoDraftLoading ? <Loader2 size={11} className="animate-spin" /> : <Sparkles size={11} />}
+              {t("composer.aiDraftReply")}
+            </button>
+          )}
           {hasAutoDraft && mode !== "forward" && (
             <>
               <button
-                onClick={handleRegenerateDraft}
+                type="button"
+                onClick={() => handleGenerateManualDraft(true)}
                 disabled={autoDraftLoading}
-                title="Regenerate AI draft"
+                title={t("composer.aiRegenerateDraft")}
                 className="flex items-center gap-1 px-2 py-1 text-xs text-text-tertiary hover:text-accent transition-colors disabled:opacity-50"
               >
                 <RotateCcw size={11} />
-                Regenerate
+                {t("composer.aiRegenerateDraft")}
               </button>
               <button
+                type="button"
                 onClick={handleClearDraft}
                 title="Clear AI draft"
                 className="flex items-center gap-1 px-2 py-1 text-xs text-text-tertiary hover:text-danger transition-colors"
@@ -471,6 +528,9 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
                 Clear
               </button>
             </>
+          )}
+          {autoDraftError && (
+            <span className="text-xs text-danger ml-1">{autoDraftError}</span>
           )}
         </div>
         <button

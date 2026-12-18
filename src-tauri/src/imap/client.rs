@@ -1876,9 +1876,26 @@ fn parse_message(
 
     let message_id = message.message_id().map(|s| s.to_string());
     let subject = message.subject().map(|s| s.to_string());
+    let received_date = message
+        .header_values(mail_parser::HeaderName::Received)
+        .filter_map(|v| match v {
+            mail_parser::HeaderValue::Received(r) => r.date.as_ref().map(|d| d.to_timestamp()),
+            _ => None,
+        })
+        .find(|&ts| ts > 0);
+    let resent_date = message
+        .header_values(mail_parser::HeaderName::ResentDate)
+        .filter_map(|v| match v {
+            mail_parser::HeaderValue::DateTime(d) => Some(d.to_timestamp()),
+            _ => None,
+        })
+        .find(|&ts| ts > 0);
     let date = message
         .date()
         .map(|d| d.to_timestamp())
+        .filter(|&ts| ts > 0)
+        .or(resent_date)
+        .or(received_date)
         .or(internal_date)
         .unwrap_or(0);
 
@@ -2715,5 +2732,15 @@ mod tests {
         let att_idx2 = parsed2.attachments[0];
         let extracted2 = extract_part_bytes(raw_unpadded.as_bytes(), &parsed2.parts[att_idx2]).unwrap();
         assert_eq!(extracted2, original_bytes);
+    }
+
+    #[test]
+    fn test_parse_message_prefers_received_header_over_move_internal_date() {
+        let raw = b"From: alice@example.com\r\nSubject: Restored\r\nReceived: from mail.example.com; Tue, 10 Nov 2026 09:00:00 +0000\r\n\r\nBody";
+        let parser = MessageParser::default();
+        let move_internal_date = Some(1797517000i64);
+        let parsed = parse_message(&parser, raw, 100, "INBOX", raw.len() as u32, true, false, false, move_internal_date).unwrap();
+        assert_ne!(parsed.date, 1797517000i64);
+        assert!(parsed.date > 1700000000 && parsed.date < 1797517000);
     }
 }

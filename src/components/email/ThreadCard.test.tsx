@@ -125,4 +125,17 @@ describe("ThreadCard", () => {
     expect(badge.className).toContain("text-accent");
     expect(badge.className).toContain("bg-accent/15");
   });
+
+  it("renders note indicator icon with note preview tooltip when notePreview is present", () => {
+    render(
+      <ThreadCard
+        thread={makeThread()}
+        isSelected={false}
+        onClick={onClick}
+        notePreview="Follow up about invoice"
+      />,
+    );
+
+    expect(screen.getByTitle("Follow up about invoice")).toBeInTheDocument();
+  });
 });

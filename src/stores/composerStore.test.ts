@@ -238,4 +238,22 @@ describe("composerStore", () => {
     useComposerStore.getState().openComposer();
     expect(useComposerStore.getState().viewMode).toBe("modal");
   });
+
+  it("manages isMinimized and resets it on openComposer, closeComposer, and fullpage expansion", () => {
+    expect(useComposerStore.getState().isMinimized).toBe(false);
+
+    useComposerStore.getState().setIsMinimized(true);
+    expect(useComposerStore.getState().isMinimized).toBe(true);
+
+    useComposerStore.getState().setViewMode("fullpage");
+    expect(useComposerStore.getState().isMinimized).toBe(false);
+
+    useComposerStore.getState().setIsMinimized(true);
+    useComposerStore.getState().closeComposer();
+    expect(useComposerStore.getState().isMinimized).toBe(false);
+
+    useComposerStore.getState().setIsMinimized(true);
+    useComposerStore.getState().openComposer();
+    expect(useComposerStore.getState().isMinimized).toBe(false);
+  });
 });

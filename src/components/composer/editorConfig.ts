@@ -145,3 +145,26 @@ export function buildForwardQuoteHtml(msg: QuoteMessageLike): string {
   const body = renderQuoteBody(msg);
   return `<p></p><hr><p><strong>---------- Forwarded message ---------</strong><br>From: ${from}<br>Date: ${date}<br>Subject: ${escapeHtml(msg.subject ?? "")}<br>To: ${escapeHtml(msg.to_addresses ?? "")}</p>${body}`;
 }
+
+/**
+ * Merge an AI-generated reply draft above any existing quoted reply block
+ * so the quoted original thread below stays intact.
+ */
+export function mergeReplyDraftHtml(existingHtml: string, draftHtml: string): string {
+  const trimmed = draftHtml.trim();
+  if (!trimmed) return existingHtml;
+
+  const normalizedDraft = /<[a-z][\s\S]*>/i.test(trimmed)
+    ? trimmed
+    : trimmed
+        .split(/\r?\n\r?\n/)
+        .map((para) => `<p>${escapeHtml(para).replace(/\r?\n/g, "<br>")}</p>`)
+        .join("");
+
+  const quoteMatch = /<blockquote[\s>]/i.exec(existingHtml);
+  if (quoteMatch) {
+    return `${normalizedDraft}${existingHtml.slice(quoteMatch.index)}`;
+  }
+
+  return normalizedDraft;
+}

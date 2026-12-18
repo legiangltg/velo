@@ -5,7 +5,11 @@ import { CategoryTabs } from "../email/CategoryTabs";
 import { SearchBar } from "../search/SearchBar";
 import { EmailListSkeleton } from "../ui/Skeleton";
 import { useThreadStore, type Thread } from "@/stores/threadStore";
-import { confirmGroupedThreadDelete, hasGroupedThreads } from "@/stores/confirmDialogStore";
+import {
+  confirmGroupedThreadDelete,
+  confirmPermanentThreadDelete,
+  hasGroupedThreads,
+} from "@/stores/confirmDialogStore";
 import { useAccountStore } from "@/stores/accountStore";
 import { useUIStore } from "@/stores/uiStore";
 import { useActiveLabel, useSelectedThreadId, useActiveCategory } from "@/hooks/useRouteNavigation";
@@ -20,6 +24,8 @@ import {
 } from "@/services/db/threads";
 import { getCategoriesForThreads, getCategoryUnreadCounts } from "@/services/db/threadCategories";
 import { getActiveFollowUpThreadIds } from "@/services/db/followUpReminders";
+import { getThreadNotesForThreads } from "@/services/db/threadNotes";
+import { THREAD_NOTE_CHANGED_EVENT } from "@/components/email/ThreadNoteBanner";
 import { getBundleRules, getHeldThreadIds, getBundleSummaries, type DbBundleRule } from "@/services/db/bundleRules";
 import { getGmailClient } from "@/services/gmail/tokenManager";
 import { deleteDraftsForThread } from "@/services/gmail/draftDeletion";
@@ -129,6 +135,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
   const [categoryMap, setCategoryMap] = useState<Map<string, string>>(() => new Map());
   const [categoryUnreadCounts, setCategoryUnreadCounts] = useState<Map<string, number>>(() => new Map());
   const [followUpThreadIds, setFollowUpThreadIds] = useState<Set<string>>(() => new Set());
+  const [noteMap, setNoteMap] = useState<Map<string, string>>(() => new Map());
   const [bundleRules, setBundleRules] = useState<DbBundleRule[]>([]);
   const [heldThreadIds, setHeldThreadIds] = useState<Set<string>>(() => new Set());
   const [expandedBundles, setExpandedBundles] = useState<Set<string>>(() => new Set());
@@ -260,6 +267,26 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
       }
     } catch (err) {
       console.error("Bulk delete failed:", err);
+    }
+  };
+
+  const handleBulkPermanentDelete = async () => {
+    if (!activeAccountId || multiSelectCount === 0) return;
+    const ids = [...selectedThreadIds];
+    const targetThreads = ids
+      .map((id) => threads.find((t) => t.id === id))
+      .filter((t): t is Thread => Boolean(t));
+    if (!(await confirmPermanentThreadDelete(targetThreads, ids.length))) {
+      return;
+    }
+    removeThreads(ids);
+    try {
+      for (const id of ids) {
+        await permanentDeleteThread(activeAccountId, id, []);
+        await deleteThreadFromDb(activeAccountId, id);
+      }
+    } catch (err) {
+      console.error("Bulk permanent delete failed:", err);
     }
   };
 
@@ -672,6 +699,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
       setCategoryMap(new Map());
       setCategoryUnreadCounts(new Map());
       setFollowUpThreadIds(new Set());
+      setNoteMap(new Map());
       setBundleRules([]);
       setHeldThreadIds(new Set());
       setBundleSummaries(new Map());
@@ -709,7 +737,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
           setCategoryUnreadCounts(new Map());
         }
 
-        // Follow-up indicators
+        // Follow-up & note indicators
         if (threadIds.length > 0) {
           promises.push(
             getActiveFollowUpThreadIds(activeAccountId, threadIds).then((result) => {
@@ -718,8 +746,16 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
               if (!cancelled) setFollowUpThreadIds(new Set());
             }),
           );
+          promises.push(
+            getThreadNotesForThreads(activeAccountId, threadIds).then((result) => {
+              if (!cancelled) setNoteMap(result);
+            }).catch(() => {
+              if (!cancelled) setNoteMap(new Map());
+            }),
+          );
         } else {
           setFollowUpThreadIds(new Set());
+          setNoteMap(new Map());
         }
 
         // Bundle rules + held threads (only for inbox)
@@ -771,6 +807,24 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
       el.scrollIntoView({ block: "nearest" });
     }
   }, [selectedThreadId]);
+
+  // Update note badge map live when notes are added/edited/deleted
+  useEffect(() => {
+    const handler = (e: Event) => {
+      const detail = (e as CustomEvent).detail as
+        | { accountId: string; threadId: string; note: string | null }
+        | undefined;
+      if (!detail || detail.accountId !== activeAccountId) return;
+      setNoteMap((prev) => {
+        const next = new Map(prev);
+        if (detail.note) next.set(detail.threadId, detail.note);
+        else next.delete(detail.threadId);
+        return next;
+      });
+    };
+    window.addEventListener(THREAD_NOTE_CHANGED_EVENT, handler);
+    return () => window.removeEventListener(THREAD_NOTE_CHANGED_EVENT, handler);
+  }, [activeAccountId]);
 
   // Listen for sync completion to reload (debounced to avoid waterfall from multiple emitters)
   useEffect(() => {
@@ -992,10 +1046,26 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
             <button
               onClick={handleBulkDelete}
               title={activeLabel === "trash" ? t("emailList.deletePermanentTooltip") : t("emailList.deleteTooltip")}
+              aria-label={activeLabel === "trash" ? t("emailList.deletePermanentTooltip") : t("emailList.deleteTooltip")}
               className="p-1.5 text-text-secondary hover:text-error hover:bg-bg-hover rounded transition-colors"
             >
               <Trash2 size={14} />
             </button>
+            {activeLabel !== "trash" && activeLabel !== "drafts" && (
+              <button
+                onClick={handleBulkPermanentDelete}
+                title={t("emailList.deletePermanentTooltip")}
+                aria-label={t("emailList.deletePermanentTooltip")}
+                className="relative p-1.5 text-error bg-error/10 hover:bg-error/20 border border-error/25 rounded transition-colors"
+              >
+                <Trash2 size={14} />
+                <X
+                  size={8}
+                  strokeWidth={3}
+                  className="absolute -top-1 -right-1 bg-bg-primary text-error rounded-full"
+                />
+              </button>
+            )}
             <button
               onClick={handleBulkSpam}
               title={activeLabel === "spam" ? t("emailList.notSpamTooltip") : t("emailList.reportSpamTooltip")}
@@ -1080,6 +1150,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
                         onContextMenu={handleThreadContextMenu}
                         category={rule.category}
                         hasFollowUp={followUpThreadIds.has(thread.id)}
+                        notePreview={noteMap.get(thread.id)}
                       />
                     </div>
                   ))}
@@ -1109,6 +1180,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
                     category={categoryMap.get(thread.id)}
                     showCategoryBadge={activeLabel === "inbox" && activeCategory === "All"}
                     hasFollowUp={followUpThreadIds.has(thread.id)}
+                    notePreview={noteMap.get(thread.id)}
                   />
                 </div>
               );

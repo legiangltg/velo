@@ -36,6 +36,11 @@ export function navigateToLabel(
     return;
   }
 
+  if (label === "notes") {
+    router.navigate({ to: "/notes" });
+    return;
+  }
+
   if (label === "calendar") {
     router.navigate({ to: "/calendar" });
     return;

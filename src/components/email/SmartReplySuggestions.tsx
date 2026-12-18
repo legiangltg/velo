@@ -3,6 +3,9 @@ import { Sparkles, RefreshCw } from "lucide-react";
 import { isAiAvailable } from "@/services/ai/providerManager";
 import { generateSmartReplies, getSmartRepliesCacheType } from "@/services/ai/aiService";
 import { deleteAiCache } from "@/services/db/aiCache";
+import { getSetting } from "@/services/db/settings";
+import { getAliasesForAccount } from "@/services/db/sendAsAliases";
+import { useAccountStore } from "@/stores/accountStore";
 import { useComposerStore } from "@/stores/composerStore";
 import type { DbMessage } from "@/services/db/messages";
 import { useTranslation } from "@/i18n";
@@ -14,20 +17,67 @@ interface SmartReplySuggestionsProps {
   noReply?: boolean;
 }
 
+export async function isLatestMessageSentByAccount(
+  accountId: string,
+  messages: DbMessage[],
+): Promise<boolean> {
+  const lastMessage = messages[messages.length - 1];
+  if (!lastMessage?.from_address) return false;
+
+  const sender = lastMessage.from_address.trim().toLowerCase();
+  const account = useAccountStore.getState().accounts.find((a) => a.id === accountId);
+  if (account?.email && account.email.trim().toLowerCase() === sender) {
+    return true;
+  }
+
+  try {
+    const aliases = await getAliasesForAccount(accountId);
+    return aliases.some((a) => a.email.trim().toLowerCase() === sender);
+  } catch {
+    return false;
+  }
+}
+
 export function SmartReplySuggestions({ threadId, accountId, messages, noReply }: SmartReplySuggestionsProps) {
   const { t, language } = useTranslation();
   const [replies, setReplies] = useState<string[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [available, setAvailable] = useState(false);
-  const checkedRef = useRef(false);
+  const [settingsVersion, setSettingsVersion] = useState(0);
   const loadingRef = useRef(false);
   const openComposer = useComposerStore((s) => s.openComposer);
 
   useEffect(() => {
-    if (checkedRef.current) return;
-    checkedRef.current = true;
-    isAiAvailable().then(setAvailable);
+    const handler = () => setSettingsVersion((v) => v + 1);
+    window.addEventListener("velo-ai-settings-changed", handler);
+    return () => window.removeEventListener("velo-ai-settings-changed", handler);
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (messages.length === 0 || noReply) {
+      setAvailable(false);
+      return;
+    }
+
+    const checkAvailability = async () => {
+      const [aiOk, receivedSetting, sentSetting, isSent] = await Promise.all([
+        isAiAvailable(),
+        getSetting("ai_quick_replies_received"),
+        getSetting("ai_quick_replies_sent"),
+        isLatestMessageSentByAccount(accountId, messages),
+      ]);
+      if (cancelled) return;
+      const allowReceived = receivedSetting !== "false";
+      const allowSent = sentSetting === "true";
+      setAvailable(aiOk && (isSent ? allowSent : allowReceived));
+    };
+
+    void checkAvailability();
+    return () => {
+      cancelled = true;
+    };
+  }, [accountId, threadId, messages, noReply, settingsVersion]);
 
   const loadReplies = useCallback(async () => {
     if (loadingRef.current) return;
@@ -50,9 +100,9 @@ export function SmartReplySuggestions({ threadId, accountId, messages, noReply }
 
   // Auto-load when available
   useEffect(() => {
-    if (!available || messages.length === 0 || replies !== null || loadingRef.current) return;
+    if (!available || noReply || messages.length === 0 || replies !== null || loadingRef.current) return;
     loadReplies();
-  }, [available, messages.length, replies, loadReplies]);
+  }, [available, noReply, messages.length, replies, loadReplies]);
 
   const handleRefresh = useCallback(async () => {
     await deleteAiCache(accountId, threadId, getSmartRepliesCacheType(language));

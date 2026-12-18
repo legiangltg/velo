@@ -14,6 +14,7 @@ const HelpPage = lazy(() => import("@/components/help/HelpPage").then((m) => ({ 
 const CalendarPage = lazy(() => import("@/components/calendar/CalendarPage").then((m) => ({ default: m.CalendarPage })));
 const TasksPage = lazy(() => import("@/components/tasks/TasksPage").then((m) => ({ default: m.TasksPage })));
 const AttachmentLibrary = lazy(() => import("@/components/attachments/AttachmentLibrary").then((m) => ({ default: m.AttachmentLibrary })));
+const NotesPage = lazy(() => import("@/components/notes/NotesPage").then((m) => ({ default: m.NotesPage })));
 
 // ---------- Search param validation ----------
 const VALID_CATEGORIES = ["Primary", "Updates", "Promotions", "Social", "Newsletters"] as const;
@@ -163,6 +164,23 @@ export const attachmentsRoute = createRoute({
   component: AttachmentLibraryWrapper,
 });
 
+// ---------- /notes ----------
+function NotesPageWrapper() {
+  return (
+    <ErrorBoundary name="NotesPage">
+      <Suspense fallback={<div className="flex-1 flex items-center justify-center text-text-tertiary text-sm">Loading notes...</div>}>
+        <NotesPage />
+      </Suspense>
+    </ErrorBoundary>
+  );
+}
+
+export const notesRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "notes",
+  component: NotesPageWrapper,
+});
+
 // ---------- /tasks ----------
 function TasksPageWrapper() {
   return (
@@ -212,6 +230,7 @@ export const routeTree = rootRoute.addChildren([
   settingsIndexRoute,
   settingsTabRoute,
   attachmentsRoute,
+  notesRoute,
   tasksRoute,
   calendarRoute,
   helpIndexRoute,

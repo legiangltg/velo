@@ -233,6 +233,8 @@ export function SettingsPage() {
   const [aiEnabled, setAiEnabled] = useState(true);
   const [aiAutoCategorize, setAiAutoCategorize] = useState(true);
   const [aiAutoSummarize, setAiAutoSummarize] = useState(true);
+  const [aiQuickRepliesReceived, setAiQuickRepliesReceived] = useState(true);
+  const [aiQuickRepliesSent, setAiQuickRepliesSent] = useState(false);
   const [aiKeySaved, setAiKeySaved] = useState(false);
   const [aiTesting, setAiTesting] = useState(false);
   const [aiTestResult, setAiTestResult] = useState<"success" | "fail" | null>(null);
@@ -319,6 +321,10 @@ export function SettingsPage() {
       setAiAutoCategorize(aiCat !== "false");
       const aiSum = await getSetting("ai_auto_summarize");
       setAiAutoSummarize(aiSum !== "false");
+      const aiQrReceived = await getSetting("ai_quick_replies_received");
+      setAiQuickRepliesReceived(aiQrReceived !== "false");
+      const aiQrSent = await getSetting("ai_quick_replies_sent");
+      setAiQuickRepliesSent(aiQrSent === "true");
       const aiDraft = await getSetting("ai_auto_draft_enabled");
       setAiAutoDraftEnabled(aiDraft !== "false");
       const aiStyle = await getSetting("ai_writing_style_enabled");
@@ -1898,6 +1904,7 @@ export function SettingsPage() {
                         const newVal = !aiEnabled;
                         setAiEnabled(newVal);
                         await setSetting("ai_enabled", newVal ? "true" : "false");
+                        window.dispatchEvent(new Event("velo-ai-settings-changed"));
                       }}
                     />
                     <ToggleRow
@@ -1920,6 +1927,28 @@ export function SettingsPage() {
                         await setSetting("ai_auto_summarize", newVal ? "true" : "false");
                       }}
                     />
+                    <ToggleRow
+                      label={t("settings.ai.quickRepliesReceived")}
+                      description={t("settings.ai.quickRepliesReceivedDesc")}
+                      checked={aiQuickRepliesReceived}
+                      onToggle={async () => {
+                        const newVal = !aiQuickRepliesReceived;
+                        setAiQuickRepliesReceived(newVal);
+                        await setSetting("ai_quick_replies_received", newVal ? "true" : "false");
+                        window.dispatchEvent(new Event("velo-ai-settings-changed"));
+                      }}
+                    />
+                    <ToggleRow
+                      label={t("settings.ai.quickRepliesSent")}
+                      description={t("settings.ai.quickRepliesSentDesc")}
+                      checked={aiQuickRepliesSent}
+                      onToggle={async () => {
+                        const newVal = !aiQuickRepliesSent;
+                        setAiQuickRepliesSent(newVal);
+                        await setSetting("ai_quick_replies_sent", newVal ? "true" : "false");
+                        window.dispatchEvent(new Event("velo-ai-settings-changed"));
+                      }}
+                    />
                   </Section>
 
                   <Section title={t("settings.ai.autoDraftSection")}>
@@ -1931,6 +1960,7 @@ export function SettingsPage() {
                         const newVal = !aiAutoDraftEnabled;
                         setAiAutoDraftEnabled(newVal);
                         await setSetting("ai_auto_draft_enabled", newVal ? "true" : "false");
+                        window.dispatchEvent(new Event("velo-ai-settings-changed"));
                       }}
                     />
                     <ToggleRow
@@ -2838,24 +2868,33 @@ function BundleSettings() {
 
   useEffect(() => {
     if (!activeAccountId) return;
-    import("@/services/db/bundleRules").then(async ({ getBundleRules }) => {
-      const dbRules = await getBundleRules(activeAccountId);
-      const map: typeof rules = {};
-      for (const r of dbRules) {
-        let schedule = { days: [6], hour: 9, minute: 0 };
-        try {
-          if (r.delivery_schedule) schedule = JSON.parse(r.delivery_schedule);
-        } catch { /* use defaults */ }
-        map[r.category] = {
-          bundled: r.is_bundled === 1,
-          delivery: r.delivery_enabled === 1,
-          days: schedule.days,
-          hour: schedule.hour,
-          minute: schedule.minute,
-        };
-      }
-      setRules(map);
-    });
+    let cancelled = false;
+    import("@/services/db/bundleRules")
+      .then(async ({ getBundleRules }) => {
+        const dbRules = await getBundleRules(activeAccountId);
+        if (cancelled) return;
+        const map: typeof rules = {};
+        for (const r of dbRules) {
+          let schedule = { days: [6], hour: 9, minute: 0 };
+          try {
+            if (r.delivery_schedule) schedule = JSON.parse(r.delivery_schedule);
+          } catch { /* use defaults */ }
+          map[r.category] = {
+            bundled: r.is_bundled === 1,
+            delivery: r.delivery_enabled === 1,
+            days: schedule.days,
+            hour: schedule.hour,
+            minute: schedule.minute,
+          };
+        }
+        setRules(map);
+      })
+      .catch(() => {
+        // ignore if DB unavailable
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [activeAccountId]);
 
   const saveRule = async (category: string, update: Partial<typeof rules[string]>) => {
@@ -2965,6 +3004,10 @@ function ToggleRow({
         )}
       </div>
       <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        aria-label={label}
         onClick={onToggle}
         className={`w-10 h-5 rounded-full transition-colors relative shrink-0 ml-4 ${
           checked ? "bg-accent" : "bg-bg-tertiary"

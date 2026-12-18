@@ -32,6 +32,7 @@ export interface ComposerState {
   isSaving: boolean;
   fromEmail: string | null;
   viewMode: ComposerViewMode;
+  isMinimized: boolean;
   signatureHtml: string;
   signatureId: string | null;
 
@@ -63,6 +64,7 @@ export interface ComposerState {
   setIsSaving: (saving: boolean) => void;
   setFromEmail: (email: string | null) => void;
   setViewMode: (mode: ComposerViewMode) => void;
+  setIsMinimized: (minimized: boolean) => void;
   setSignatureHtml: (html: string) => void;
   setSignatureId: (id: string | null) => void;
 }
@@ -84,6 +86,7 @@ export const useComposerStore = create<ComposerState>((set) => ({
   undoSendVisible: false,
   attachments: [],
   viewMode: "modal",
+  isMinimized: false,
   fromEmail: null,
   lastSavedAt: null,
   isSaving: false,
@@ -105,6 +108,7 @@ export const useComposerStore = create<ComposerState>((set) => ({
       draftId: opts?.draftId ?? null,
       sessionNonce: state.sessionNonce + 1,
       viewMode: "modal",
+      isMinimized: false,
       fromEmail: null,
       attachments: [],
       lastSavedAt: null,
@@ -126,6 +130,7 @@ export const useComposerStore = create<ComposerState>((set) => ({
       showCcBcc: false,
       draftId: null,
       viewMode: "modal",
+      isMinimized: false,
       fromEmail: null,
       attachments: [],
       lastSavedAt: null,
@@ -152,7 +157,11 @@ export const useComposerStore = create<ComposerState>((set) => ({
   setLastSavedAt: (lastSavedAt) => set({ lastSavedAt }),
   setIsSaving: (isSaving) => set({ isSaving }),
   setFromEmail: (fromEmail) => set({ fromEmail }),
-  setViewMode: (viewMode) => set({ viewMode }),
+  setViewMode: (viewMode) => set((state) => ({
+    viewMode,
+    isMinimized: viewMode === "fullpage" ? false : state.isMinimized,
+  })),
+  setIsMinimized: (isMinimized) => set({ isMinimized }),
   setSignatureHtml: (signatureHtml) => set({ signatureHtml }),
   setSignatureId: (signatureId) => set({ signatureId }),
 }));

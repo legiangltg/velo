@@ -775,6 +775,22 @@ const MIGRATIONS = [
     description: "Accept self-signed certificates for IMAP/SMTP",
     sql: `ALTER TABLE accounts ADD COLUMN accept_invalid_certs INTEGER DEFAULT 0;`,
   },
+  {
+    version: 24,
+    description: "Add thread_notes table for per-email private notes",
+    sql: `
+      CREATE TABLE IF NOT EXISTS thread_notes (
+        account_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        note TEXT NOT NULL,
+        created_at INTEGER DEFAULT (unixepoch()),
+        updated_at INTEGER DEFAULT (unixepoch()),
+        PRIMARY KEY (account_id, thread_id),
+        FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_thread_notes_account ON thread_notes(account_id);
+    `,
+  },
 ];
 
 /**

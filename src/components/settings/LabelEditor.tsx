@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from "react";
 import { Trash2, Pencil, ChevronUp, ChevronDown, X, GripVertical } from "lucide-react";
 import { useAccountStore } from "@/stores/accountStore";
 import { useLabelStore, isSystemLabel, type Label } from "@/stores/labelStore";
+import { notifyLabelDeleteFailed } from "@/stores/confirmDialogStore";
 import { LabelForm } from "@/components/labels/LabelForm";
 import { useTranslation } from "@/i18n";
 
@@ -42,7 +43,14 @@ export function LabelEditor() {
       await deleteLabel(activeAccountId, label.id);
       if (editingId === label.id) resetForm();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to delete label");
+      const message = err instanceof Error ? err.message : "Failed to delete label";
+      setError(message);
+      notifyLabelDeleteFailed({
+        accountId: activeAccountId,
+        labelId: label.id,
+        labelName: label.name,
+        errorMessage: message,
+      });
     }
   }, [activeAccountId, deleteLabel, editingId, resetForm]);
 

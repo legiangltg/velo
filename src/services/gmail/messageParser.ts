@@ -46,6 +46,16 @@ export function parseGmailMessage(msg: GmailMessage): ParsedMessage {
   const attachments = extractAttachments(msg.payload);
   const authResult = parseAuthenticationResults(headers);
 
+  const parsedInternalDate = Number(msg.internalDate);
+  const rawDateHeader = getHeader(headers, "Date");
+  const parsedHeaderDate = rawDateHeader ? Date.parse(rawDateHeader) : NaN;
+  const resolvedDate =
+    Number.isFinite(parsedInternalDate) && parsedInternalDate > 0
+      ? parsedInternalDate
+      : Number.isFinite(parsedHeaderDate) && parsedHeaderDate > 0
+        ? parsedHeaderDate
+        : 0;
+
   return {
     id: msg.id,
     threadId: msg.threadId,
@@ -57,13 +67,13 @@ export function parseGmailMessage(msg: GmailMessage): ParsedMessage {
     replyTo: getHeader(headers, "Reply-To"),
     subject: getHeader(headers, "Subject"),
     snippet: msg.snippet,
-    date: parseInt(msg.internalDate, 10),
+    date: resolvedDate,
     isRead: !msg.labelIds.includes("UNREAD"),
     isStarred: msg.labelIds.includes("STARRED"),
     bodyHtml: bodyHtml ? decodeBase64Url(bodyHtml) : null,
     bodyText: bodyText ? decodeBase64Url(bodyText) : null,
     rawSize: msg.sizeEstimate,
-    internalDate: parseInt(msg.internalDate, 10),
+    internalDate: resolvedDate,
     labelIds: msg.labelIds,
     hasAttachments: attachments.length > 0,
     attachments,

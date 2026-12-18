@@ -38,8 +38,9 @@ async function processAndStoreThread(
   client?: GmailClient,
   autoArchiveCategories?: Set<string>,
 ): Promise<void> {
-  const lastMessage = parsedMessages[parsedMessages.length - 1]!;
-  const firstMessage = parsedMessages[0]!;
+  const orderedMessages = [...parsedMessages].sort((a, b) => a.date - b.date);
+  const lastMessage = orderedMessages[orderedMessages.length - 1]!;
+  const firstMessage = orderedMessages[0]!;
 
   const allLabelIds = new Set<string>();
   for (const msg of parsedMessages) {

@@ -57,6 +57,18 @@ export function isSystemLabel(id: string, type?: string): boolean {
   return type === "system" || SYSTEM_LABEL_IDS.has(id) || id.startsWith(CATEGORY_PREFIX);
 }
 
+export function isNotFoundServerError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes("404") ||
+    msg.includes("not found") ||
+    msg.includes("nonexistent") ||
+    msg.includes("does not exist") ||
+    msg.includes("no such mailbox") ||
+    msg.includes("mailbox doesn't exist")
+  );
+}
+
 export function isImapFolderLabel(
   accountId: string,
   labelId?: string,
@@ -74,7 +86,7 @@ interface LabelState {
   clearLabels: () => void;
   createLabel: (accountId: string, name: string, color?: { textColor: string; backgroundColor: string }) => Promise<void>;
   updateLabel: (accountId: string, labelId: string, updates: { name?: string; color?: { textColor: string; backgroundColor: string } | null }) => Promise<void>;
-  deleteLabel: (accountId: string, labelId: string) => Promise<void>;
+  deleteLabel: (accountId: string, labelId: string, options?: { localOnly?: boolean }) => Promise<void>;
   reorderLabels: (accountId: string, labelIds: string[]) => Promise<void>;
 }
 
@@ -209,7 +221,7 @@ export const useLabelStore = create<LabelState>((set, get) => ({
     await get().loadLabels(accountId);
   },
 
-  deleteLabel: async (accountId: string, labelId: string) => {
+  deleteLabel: async (accountId: string, labelId: string, options?: { localOnly?: boolean }) => {
     const existing = get().labels.find((l) => l.id === labelId);
     if (isSystemLabel(labelId, existing?.type)) {
       throw new Error("System labels cannot be deleted.");
@@ -220,17 +232,29 @@ export const useLabelStore = create<LabelState>((set, get) => ({
         : (await getLabelsForAccount(accountId)).find((l) => l.id === labelId);
       const rawPath =
         existing?.imapFolderPath ?? dbRow?.imap_folder_path ?? labelId.replace(/^folder-/, "");
-      const [{ imapDeleteFolder }, config] = await Promise.all([
-        import("@/services/imap/tauriCommands"),
-        getImapConfigForAccount(accountId),
-      ]);
-      await imapDeleteFolder(config, rawPath);
+      if (!options?.localOnly) {
+        const [{ imapDeleteFolder }, config] = await Promise.all([
+          import("@/services/imap/tauriCommands"),
+          getImapConfigForAccount(accountId),
+        ]);
+        try {
+          await imapDeleteFolder(config, rawPath);
+        } catch (err) {
+          if (!isNotFoundServerError(err)) throw err;
+        }
+      }
       await dbDeleteLabel(accountId, labelId, rawPath);
       await get().loadLabels(accountId);
       return;
     }
-    const client = await getGmailClient(accountId);
-    await client.deleteLabel(labelId);
+    if (!options?.localOnly) {
+      const client = await getGmailClient(accountId);
+      try {
+        await client.deleteLabel(labelId);
+      } catch (err) {
+        if (!isNotFoundServerError(err)) throw err;
+      }
+    }
     await dbDeleteLabel(accountId, labelId);
     await get().loadLabels(accountId);
   },

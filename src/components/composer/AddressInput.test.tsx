@@ -117,4 +117,59 @@ describe("AddressInput debounce behavior", () => {
     expect(onChange).toHaveBeenCalledWith(["first@example.com", "second@example.com"]);
     expect(document.activeElement).toBe(subjectInput);
   });
+
+  it("supports dragging an email chip to reorder within the same field and invoking cross-field drop handler", () => {
+    const onChange = vi.fn();
+    const onDropAddress = vi.fn();
+    const store = new Map<string, string>();
+    const dataTransfer = {
+      effectAllowed: "",
+      dropEffect: "",
+      types: [] as string[],
+      setData: (type: string, val: string) => {
+        store.set(type, val);
+        if (!dataTransfer.types.includes(type)) dataTransfer.types.push(type);
+      },
+      getData: (type: string) => store.get(type) ?? "",
+    };
+
+    const { getByTestId, rerender } = render(
+      <AddressInput
+        label="To"
+        fieldId="to"
+        addresses={["a@example.com", "b@example.com"]}
+        onChange={onChange}
+      />,
+    );
+
+    const firstChip = getByTestId("address-chip-to-0");
+    const field = getByTestId("address-field-to");
+    expect(firstChip).toHaveAttribute("draggable", "true");
+
+    fireEvent.dragStart(firstChip, { dataTransfer });
+    fireEvent.dragOver(field, { dataTransfer });
+    fireEvent.drop(field, { dataTransfer });
+
+    expect(onChange).toHaveBeenCalledWith(["b@example.com", "a@example.com"]);
+
+    rerender(
+      <AddressInput
+        label="Cc"
+        fieldId="cc"
+        addresses={["c@example.com"]}
+        onChange={onChange}
+        onDropAddress={onDropAddress}
+      />,
+    );
+
+    const ccField = getByTestId("address-field-cc");
+    fireEvent.dragOver(ccField, { dataTransfer });
+    fireEvent.drop(ccField, { dataTransfer });
+
+    expect(onDropAddress).toHaveBeenCalledWith(
+      { field: "to", address: "a@example.com", index: 0 },
+      "cc",
+      undefined,
+    );
+  });
 });

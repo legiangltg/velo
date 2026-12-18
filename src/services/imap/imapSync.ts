@@ -592,12 +592,26 @@ async function storeThreadsAndMessages(
           hasAttachments,
         });
 
-        // Store messages sequentially to avoid concurrent DB writes
+        // store messages sequentially to avoid concurrent DB writes
         for (const parsed of messages) {
           const imapMsg = imapMsgByLocalId.get(parsed.id);
 
+          let preservedDate: number | null = null;
           if (imapMsg?.message_id && typeof deleteMovedPlaceholdersByMessageId === "function") {
-            await deleteMovedPlaceholdersByMessageId(accountId, imapMsg.message_id);
+            preservedDate =
+              (await deleteMovedPlaceholdersByMessageId(accountId, imapMsg.message_id)) ?? null;
+          }
+          if (
+            preservedDate &&
+            preservedDate > 0 &&
+            (parsed.date <= 0 || parsed.date > preservedDate + 60_000)
+          ) {
+            parsed.date = preservedDate;
+            parsed.internalDate = preservedDate;
+          } else if (parsed.date <= 0) {
+            const fallbackMs = Date.now();
+            parsed.date = fallbackMs;
+            parsed.internalDate = fallbackMs;
           }
 
           await upsertMessage({
@@ -968,8 +982,18 @@ export async function imapInitialSync(
           let chunkIdx = 0;
           await withTransaction(async () => {
             for (const { parsed, msg } of chunkParsed) {
+              let preservedDate: number | null = null;
               if (msg.message_id && typeof deleteMovedPlaceholdersByMessageId === "function") {
-                await deleteMovedPlaceholdersByMessageId(accountId, msg.message_id);
+                preservedDate =
+                  (await deleteMovedPlaceholdersByMessageId(accountId, msg.message_id)) ?? null;
+              }
+              if (
+                preservedDate &&
+                preservedDate > 0 &&
+                (parsed.date <= 0 || parsed.date > preservedDate + 60_000)
+              ) {
+                parsed.date = preservedDate;
+                parsed.internalDate = preservedDate;
               }
 
               // Create placeholder thread first to satisfy FK constraint

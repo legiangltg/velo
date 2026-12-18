@@ -25,9 +25,10 @@ interface MessageItemProps {
   onContextMenu?: (e: React.MouseEvent) => void;
   onUngroup?: (messageId: string) => void;
   onDeleteMessage?: (messageId: string) => void;
+  onSelect?: () => void;
 }
 
-export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(function MessageItem({ message, isLast, defaultExpanded, blockImages, senderAllowlisted, accountId, threadId, isSpam, isTrashView = false, totalMessages = 1, focused, onContextMenu, onUngroup, onDeleteMessage }, ref) {
+export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(function MessageItem({ message, isLast, defaultExpanded, blockImages, senderAllowlisted, accountId, threadId, isSpam, isTrashView = false, totalMessages = 1, focused, onContextMenu, onUngroup, onDeleteMessage, onSelect }, ref) {
   const { t } = useTranslation();
   const initialExpanded = defaultExpanded ?? isLast;
   const [expanded, setExpanded] = useState(initialExpanded);
@@ -76,6 +77,7 @@ export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(fun
     setExpanded(willExpand);
     if (willExpand) {
       loadAttachments();
+      onSelect?.();
     }
   };
 

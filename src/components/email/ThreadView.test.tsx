@@ -1,8 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { forwardRef } from "react";
+import { render, screen, waitFor, fireEvent } from "@testing-library/react";
 import type { DbMessage } from "@/services/db/messages";
 import type { Thread } from "@/stores/threadStore";
 
+let mockReturnedMessages: DbMessage[] = [];
 const mockMessages: DbMessage[] = [
   {
     id: "m-older",
@@ -67,12 +69,17 @@ let mockThreadStoreState = {
 };
 
 vi.mock("@/services/db/messages", () => ({
-  getMessagesForThread: vi.fn(() => Promise.resolve(mockMessages)),
+  getMessagesForThread: vi.fn(() => Promise.resolve(mockReturnedMessages)),
 }));
+
+const mockOpenComposer = vi.fn();
 
 vi.mock("@/stores/accountStore", () => ({
   useAccountStore: (selector: (s: Record<string, unknown>) => unknown) =>
-    selector({ activeAccountId: "acct-1" }),
+    selector({
+      activeAccountId: "acct-1",
+      accounts: [{ id: "acct-1", email: "me@example.com" }],
+    }),
 }));
 
 vi.mock("@/stores/uiStore", () => ({
@@ -97,7 +104,7 @@ vi.mock("@/stores/threadStore", () => ({
 
 vi.mock("@/stores/composerStore", () => ({
   useComposerStore: (selector: (s: Record<string, unknown>) => unknown) =>
-    selector({ openComposer: vi.fn() }),
+    selector({ openComposer: mockOpenComposer }),
 }));
 
 vi.mock("@/stores/contextMenuStore", () => ({
@@ -117,8 +124,36 @@ vi.mock("@/services/db/imageAllowlist", () => ({
   getAllowlistedSenders: vi.fn(() => Promise.resolve(new Set<string>())),
 }));
 
+const mockGetThreadNote = vi.fn();
+vi.mock("@/services/db/threadNotes", () => ({
+  getThreadNote: (...args: unknown[]) => mockGetThreadNote(...args),
+  upsertThreadNote: vi.fn().mockResolvedValue(undefined),
+  deleteThreadNote: vi.fn().mockResolvedValue(undefined),
+}));
+
 vi.mock("./ActionBar", () => ({
-  ActionBar: () => <div data-testid="action-bar" />,
+  ActionBar: ({
+    onToggleNote,
+    onReplyAll,
+    hasNote,
+  }: {
+    onToggleNote?: () => void;
+    onReplyAll?: () => void;
+    hasNote?: boolean;
+  }) => (
+    <div data-testid="action-bar" data-has-note={String(Boolean(hasNote))}>
+      {onToggleNote && (
+        <button type="button" onClick={onToggleNote}>
+          Toggle Note
+        </button>
+      )}
+      {onReplyAll && (
+        <button type="button" onClick={onReplyAll}>
+          Trigger Reply All
+        </button>
+      )}
+    </div>
+  ),
 }));
 vi.mock("./ThreadSummary", () => ({
   ThreadSummary: () => null,
@@ -142,22 +177,26 @@ vi.mock("./RawMessageModal", () => ({
   RawMessageModal: () => null,
 }));
 vi.mock("./MessageItem", () => ({
-  MessageItem: ({
-    message,
-    isLast,
-    defaultExpanded,
-  }: {
-    message: DbMessage;
-    isLast: boolean;
-    defaultExpanded?: boolean;
-  }) => (
-    <div
-      data-testid={`msg-${message.id}`}
-      data-expanded={String(defaultExpanded ?? isLast)}
-    >
-      {message.from_name}
-    </div>
-  ),
+  MessageItem: forwardRef<
+    HTMLDivElement,
+    {
+      message: DbMessage;
+      isLast: boolean;
+      defaultExpanded?: boolean;
+      focused?: boolean;
+    }
+  >(function MockMessageItem({ message, isLast, defaultExpanded, focused }, ref) {
+    return (
+      <div
+        ref={ref}
+        data-testid={`msg-${message.id}`}
+        data-expanded={String(defaultExpanded ?? isLast)}
+        data-focused={String(Boolean(focused))}
+      >
+        {message.from_name}
+      </div>
+    );
+  }),
 }));
 
 import { ThreadView } from "./ThreadView";
@@ -185,6 +224,8 @@ function makeThread(overrides: Partial<Thread> = {}): Thread {
 describe("ThreadView target message expansion", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockReturnedMessages = mockMessages;
+    mockGetThreadNote.mockResolvedValue(null);
     Element.prototype.scrollIntoView = vi.fn();
     mockThreadStoreState = {
       updateThread: vi.fn(),
@@ -231,5 +272,102 @@ describe("ThreadView target message expansion", () => {
       expect(badge.className).toContain("bg-accent/15");
       expect(badge.className).toContain("font-semibold");
     });
+  });
+
+  it("renders quick-jump numbers 1..N when < 15 messages, highlights current, and scrolls to clicked message", async () => {
+    mockReturnedMessages = Array.from({ length: 4 }, (_, idx) => ({
+      ...mockMessages[0]!,
+      id: `m-${idx + 1}`,
+      date: (idx + 1) * 1000,
+    }));
+
+    render(<ThreadView thread={makeThread({ messageCount: 4 })} />);
+
+    const nav = await screen.findByRole("navigation", { name: "Jump to message" });
+    const buttons = nav.querySelectorAll("button");
+    expect(buttons).toHaveLength(4);
+    expect(Array.from(buttons).map((b) => b.textContent)).toEqual(["1", "2", "3", "4"]);
+
+    // Default expanded/current is #4 (newest)
+    expect(buttons[3]).toHaveAttribute("aria-current", "true");
+    expect(buttons[3]!.className).toContain("bg-accent");
+    expect(buttons[3]!.className).toContain("text-white");
+    expect(buttons[3]!.className).toContain("font-bold");
+    expect(buttons[1]).not.toHaveAttribute("aria-current");
+
+    const scrollSpy = vi.fn();
+    screen.getByTestId("msg-m-2").scrollIntoView = scrollSpy;
+
+    fireEvent.click(buttons[1]!);
+
+    await waitFor(() => {
+      expect(scrollSpy).toHaveBeenCalledWith({ behavior: "smooth", block: "start" });
+      expect(buttons[1]).toHaveAttribute("aria-current", "true");
+      expect(buttons[1]!.className).toContain("bg-accent");
+      expect(buttons[3]).not.toHaveAttribute("aria-current");
+      expect(screen.getByTestId("msg-m-2")).toHaveAttribute("data-focused", "true");
+    });
+  });
+
+  it("caps quick-jump numbers at max 15 when thread has more than 15 messages", async () => {
+    mockReturnedMessages = Array.from({ length: 18 }, (_, idx) => ({
+      ...mockMessages[0]!,
+      id: `m-${idx + 1}`,
+      date: (idx + 1) * 1000,
+    }));
+
+    render(<ThreadView thread={makeThread({ messageCount: 18 })} />);
+
+    const nav = await screen.findByRole("navigation", { name: "Jump to message" });
+    const buttons = nav.querySelectorAll("button");
+    expect(buttons).toHaveLength(15);
+    expect(buttons[0]!.textContent).toBe("1");
+    expect(buttons[14]!.textContent).toBe("15");
+  });
+
+  it("loads existing email note and opens editor when ActionBar note button is clicked", async () => {
+    mockGetThreadNote.mockResolvedValue({
+      account_id: "acct-1",
+      thread_id: "t-1",
+      note: "Important approval note",
+      created_at: 100,
+      updated_at: 100,
+    });
+
+    render(<ThreadView thread={makeThread()} />);
+
+    expect(await screen.findByText("Important approval note")).toBeInTheDocument();
+    expect(screen.getByTestId("action-bar")).toHaveAttribute("data-has-note", "true");
+
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Note" }));
+    expect(await screen.findByLabelText("Private Note")).toHaveValue("Important approval note");
+  });
+
+  it("excludes self email from To and Cc when triggering Reply All", async () => {
+    mockReturnedMessages = [
+      {
+        ...mockMessages[0]!,
+        id: "m-multi",
+        from_address: "alice@example.com",
+        to_addresses: '"Me" <Me@Example.COM>, bob@example.com',
+        cc_addresses: "me@example.com, carol@example.com",
+      },
+    ];
+
+    render(<ThreadView thread={makeThread()} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("msg-m-multi")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Trigger Reply All" }));
+
+    expect(mockOpenComposer).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mode: "replyAll",
+        to: ["alice@example.com", "bob@example.com"],
+        cc: ["carol@example.com"],
+      }),
+    );
   });
 });

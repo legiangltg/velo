@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CSSTransition } from "react-transition-group";
 import { useEditor, EditorContent } from "@tiptap/react";
-import { Clock, Maximize2, Minimize2, ExternalLink, Trash2 } from "lucide-react";
+import { Clock, Maximize2, Minimize2, Minus, ExternalLink, Trash2, Sparkles, Loader2 } from "lucide-react";
 
 import { Button } from "@/components/ui/Button";
-import { AddressInput } from "./AddressInput";
+import { AddressInput, type DraggedAddressPayload } from "./AddressInput";
 import { EditorToolbar } from "./EditorToolbar";
 import {
   PROSE_EDITOR_CLASS,
   createComposerExtensions,
   insertImageFilesIntoEditor,
+  mergeReplyDraftHtml,
 } from "./editorConfig";
 import { AiAssistPanel } from "./AiAssistPanel";
 import { AttachmentPicker } from "./AttachmentPicker";
@@ -28,9 +29,15 @@ import { insertScheduledEmail } from "@/services/db/scheduledEmails";
 import { getDefaultSignature } from "@/services/db/signatures";
 import { getAliasesForAccount, mapDbAlias, type SendAsAlias } from "@/services/db/sendAsAliases";
 import { resolveFromAddress } from "@/utils/resolveFromAddress";
+import { excludeSelfFromAddressArray } from "@/utils/emailUtils";
 import { startAutoSave, stopAutoSave } from "@/services/composer/draftAutoSave";
 import { getTemplatesForAccount, type DbTemplate } from "@/services/db/templates";
+import { getMessagesForThread, type DbMessage } from "@/services/db/messages";
+import { getAttachmentsForMessage } from "@/services/db/attachments";
+import { isAiAvailable } from "@/services/ai/providerManager";
+import { generateAutoDraft, regenerateAutoDraft } from "@/services/ai/writingStyleService";
 import { readFileAsBase64 } from "@/utils/fileUtils";
+import { resolveCidImagesInHtml, loadForwardAttachments } from "@/utils/quoteHydration";
 import { interpolateVariables } from "@/utils/templateVariables";
 import { sanitizeHtml } from "@/utils/sanitize";
 import { useTranslation } from "@/i18n";
@@ -47,6 +54,7 @@ export function Composer() {
   const showCcBcc = useComposerStore((s) => s.showCcBcc);
   const fromEmail = useComposerStore((s) => s.fromEmail);
   const viewMode = useComposerStore((s) => s.viewMode);
+  const isMinimized = useComposerStore((s) => s.isMinimized ?? false);
   const signatureHtml = useComposerStore((s) => s.signatureHtml);
   const isSaving = useComposerStore((s) => s.isSaving);
   const lastSavedAt = useComposerStore((s) => s.lastSavedAt);
@@ -60,6 +68,7 @@ export function Composer() {
   const setShowCcBcc = useComposerStore((s) => s.setShowCcBcc);
   const setFromEmail = useComposerStore((s) => s.setFromEmail);
   const setViewMode = useComposerStore((s) => s.setViewMode);
+  const setIsMinimized = useComposerStore((s) => s.setIsMinimized);
   const addAttachment = useComposerStore((s) => s.addAttachment);
 
   const activeAccountId = useAccountStore((s) => s.activeAccountId);
@@ -71,6 +80,13 @@ export function Composer() {
   const [isDragging, setIsDragging] = useState(false);
   const [isDeletingDraft, setIsDeletingDraft] = useState(false);
   const [aliases, setAliases] = useState<SendAsAlias[]>([]);
+  const [aiAvailable, setAiAvailable] = useState(false);
+  const [threadMessages, setThreadMessages] = useState<DbMessage[]>([]);
+  const [aiDraftLoading, setAiDraftLoading] = useState(false);
+  const [hasAiDraft, setHasAiDraft] = useState(false);
+  const [aiDraftError, setAiDraftError] = useState<string | null>(null);
+  const [draggedAddress, setDraggedAddress] = useState<DraggedAddressPayload | null>(null);
+  const autoExpandedCcBccForDragRef = useRef(false);
   const templateShortcutsRef = useRef<DbTemplate[]>([]);
   const dragCounterRef = useRef(0);
   const overlayRef = useRef<HTMLDivElement | null>(null);
@@ -80,6 +96,7 @@ export function Composer() {
   const threadId = useComposerStore((s) => s.threadId);
   const inReplyToMessageId = useComposerStore((s) => s.inReplyToMessageId);
   const prevSessionKeyRef = useRef<string | null>(null);
+  const hydratedMediaKeyRef = useRef<string | null>(null);
   const editorRef = useRef<ReturnType<typeof useEditor>>(null);
 
   const editor = useEditor({
@@ -165,9 +182,14 @@ export function Composer() {
     if (!isOpen) {
       if (prevSessionKeyRef.current !== null) {
         prevSessionKeyRef.current = null;
+        hydratedMediaKeyRef.current = null;
         editor.commands.setContent("", { emitUpdate: false });
         setShowSchedule(false);
         setShowAiAssist(false);
+        setHasAiDraft(false);
+        setAiDraftLoading(false);
+        setAiDraftError(null);
+        setThreadMessages([]);
       }
       return;
     }
@@ -177,6 +199,8 @@ export function Composer() {
     const sessionKey = `${mode}:${sessionNonce ?? 0}:${inReplyToMessageId ?? ""}:${threadId ?? ""}`;
     if (prevSessionKeyRef.current !== sessionKey) {
       prevSessionKeyRef.current = sessionKey;
+      setHasAiDraft(false);
+      setAiDraftError(null);
       const initialBody = useComposerStore.getState().bodyHtml ?? "";
       editor.commands.setContent(initialBody, { emitUpdate: false });
       const timer = setTimeout(() => {
@@ -185,6 +209,115 @@ export function Composer() {
       return () => clearTimeout(timer);
     }
   }, [editor, isOpen, mode, sessionNonce, inReplyToMessageId, threadId]);
+
+  // Track AI availability when composer opens or AI settings change
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    const refreshAvailability = () => {
+      isAiAvailable()
+        .then((avail) => {
+          if (!cancelled) setAiAvailable(avail);
+        })
+        .catch(() => {
+          if (!cancelled) setAiAvailable(false);
+        });
+    };
+    refreshAvailability();
+    window.addEventListener("velo-ai-settings-changed", refreshAvailability);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("velo-ai-settings-changed", refreshAvailability);
+    };
+  }, [isOpen]);
+
+  // Load thread messages in reply modes for AI Draft Reply & AI Assist
+  useEffect(() => {
+    if (!isOpen || !activeAccountId || !threadId || (mode !== "reply" && mode !== "replyAll")) {
+      setThreadMessages([]);
+      return;
+    }
+    let cancelled = false;
+    getMessagesForThread(activeAccountId, threadId)
+      .then((msgs) => {
+        if (!cancelled) setThreadMessages(msgs);
+      })
+      .catch(() => {
+        if (!cancelled) setThreadMessages([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, activeAccountId, threadId, mode]);
+
+  // Hydrate inline cid: images in quoted/forwarded HTML and attach original files when forwarding
+  useEffect(() => {
+    if (
+      !isOpen ||
+      !activeAccountId ||
+      !inReplyToMessageId ||
+      (mode !== "reply" && mode !== "replyAll" && mode !== "forward")
+    ) {
+      return;
+    }
+    const sessionKey = `${mode}:${sessionNonce ?? 0}:${inReplyToMessageId}:${threadId ?? ""}`;
+    if (hydratedMediaKeyRef.current === sessionKey) return;
+    hydratedMediaKeyRef.current = sessionKey;
+
+    let cancelled = false;
+
+    (async () => {
+      try {
+        const msgAttachments = await getAttachmentsForMessage(activeAccountId, inReplyToMessageId);
+        if (cancelled || msgAttachments.length === 0) return;
+
+        const currentHtml = editorRef.current?.getHTML() || useComposerStore.getState().bodyHtml || "";
+        if (/\bcid:/i.test(currentHtml)) {
+          const resolvedHtml = await resolveCidImagesInHtml(
+            activeAccountId,
+            inReplyToMessageId,
+            currentHtml,
+            msgAttachments,
+          );
+          if (!cancelled && resolvedHtml !== currentHtml) {
+            useComposerStore.getState().setBodyHtml(resolvedHtml);
+            editorRef.current?.commands.setContent(resolvedHtml, { emitUpdate: false });
+          }
+        }
+
+        if (mode === "forward" && useComposerStore.getState().attachments.length === 0) {
+          const fwdAtts = await loadForwardAttachments(
+            activeAccountId,
+            inReplyToMessageId,
+            currentHtml,
+            msgAttachments,
+          );
+          if (cancelled) return;
+          for (const att of fwdAtts) {
+            const file = new File(
+              [att.bytes as unknown as BlobPart],
+              att.filename,
+              { type: att.mimeType },
+            );
+            addAttachment({
+              id: crypto.randomUUID(),
+              file,
+              filename: att.filename,
+              mimeType: att.mimeType,
+              size: att.size,
+              content: att.content,
+            });
+          }
+        }
+      } catch {
+        // Non-critical: allow user to continue composing even if hydration fails
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, activeAccountId, inReplyToMessageId, mode, sessionNonce, threadId, addAttachment]);
 
   // Load signature, aliases, and templates in parallel when composer opens
   useEffect(() => {
@@ -215,6 +348,15 @@ export function Composer() {
         } else {
           const defaultAlias = mapped.find((a) => a.isDefault) ?? mapped.find((a) => a.isPrimary) ?? mapped[0];
           if (defaultAlias) store.setFromEmail(defaultAlias.email);
+        }
+      }
+      if (store.mode === "replyAll" && mapped.length > 0) {
+        const selfAliasEmails = mapped.map((a) => a.email);
+        const filteredTo = excludeSelfFromAddressArray(store.to, selfAliasEmails);
+        const filteredCc = excludeSelfFromAddressArray(store.cc, selfAliasEmails);
+        if (filteredTo.length > 0 || filteredCc.length > 0) {
+          if (filteredTo.length !== store.to.length) store.setTo(filteredTo);
+          if (filteredCc.length !== store.cc.length) store.setCc(filteredCc);
         }
       }
 
@@ -287,7 +429,10 @@ export function Composer() {
     sendingRef.current = true;
     stopAutoSave();
 
-    const html = getFullHtml();
+    let html = getFullHtml();
+    if (state.inReplyToMessageId && /\bcid:/i.test(html)) {
+      html = await resolveCidImagesInHtml(activeAccountId, state.inReplyToMessageId, html);
+    }
     const senderEmail = state.fromEmail ?? activeAccount.email;
     const raw = buildRawEmail({
       from: senderEmail,
@@ -450,6 +595,121 @@ export function Composer() {
     closeComposer();
   }, [activeAccountId, closeComposer, isDeletingDraft]);
 
+  const handleAiDraftReply = useCallback(async () => {
+    if (
+      !editor ||
+      !activeAccountId ||
+      !threadId ||
+      (mode !== "reply" && mode !== "replyAll") ||
+      aiDraftLoading
+    ) {
+      return;
+    }
+    setAiDraftLoading(true);
+    setAiDraftError(null);
+    try {
+      const msgs =
+        threadMessages.length > 0
+          ? threadMessages
+          : await getMessagesForThread(activeAccountId, threadId);
+      if (msgs.length === 0) {
+        setAiDraftError(t("composer.aiDraftError"));
+        return;
+      }
+      const draft = hasAiDraft
+        ? await regenerateAutoDraft(threadId, activeAccountId, msgs, mode)
+        : await generateAutoDraft(threadId, activeAccountId, msgs, mode);
+      if (!draft) return;
+
+      const merged = mergeReplyDraftHtml(editor.getHTML(), draft);
+      editor.commands.setContent(merged);
+      useComposerStore.getState().setBodyHtml(editor.getHTML());
+      editor.commands.focus("start");
+      setHasAiDraft(true);
+    } catch (err) {
+      console.warn("Composer AI draft reply failed:", err);
+      setAiDraftError(t("composer.aiDraftError"));
+    } finally {
+      setAiDraftLoading(false);
+    }
+  }, [editor, activeAccountId, threadId, mode, aiDraftLoading, threadMessages, hasAiDraft, t]);
+
+  const handleAddressDragStart = useCallback(
+    (payload: DraggedAddressPayload) => {
+      setDraggedAddress(payload);
+      if (!showCcBcc) {
+        autoExpandedCcBccForDragRef.current = true;
+        setShowCcBcc(true);
+      } else {
+        autoExpandedCcBccForDragRef.current = false;
+      }
+    },
+    [showCcBcc, setShowCcBcc],
+  );
+
+  const handleAddressDragEnd = useCallback(() => {
+    setDraggedAddress(null);
+    if (autoExpandedCcBccForDragRef.current) {
+      autoExpandedCcBccForDragRef.current = false;
+      const latest = useComposerStore.getState();
+      if (latest.cc.length === 0 && latest.bcc.length === 0) {
+        setShowCcBcc(false);
+      }
+    }
+  }, [setShowCcBcc]);
+
+  const handleDropAddress = useCallback(
+    (payload: DraggedAddressPayload, targetField: string, targetIndex?: number) => {
+      type AddressField = "to" | "cc" | "bcc";
+      const isValidField = (f: string): f is AddressField =>
+        f === "to" || f === "cc" || f === "bcc";
+      if (!isValidField(payload.field) || !isValidField(targetField)) return;
+
+      const latest = useComposerStore.getState();
+      const lists: Record<AddressField, string[]> = {
+        to: [...latest.to],
+        cc: [...latest.cc],
+        bcc: [...latest.bcc],
+      };
+
+      const sourceList = lists[payload.field];
+      const removeIdx =
+        sourceList[payload.index] === payload.address
+          ? payload.index
+          : sourceList.indexOf(payload.address);
+      if (removeIdx === -1) return;
+
+      const [moved] = sourceList.splice(removeIdx, 1);
+      if (!moved) return;
+
+      const targetList = lists[targetField];
+      const existingIdx = targetList.indexOf(moved);
+
+      if (payload.field === targetField) {
+        const insertAt =
+          targetIndex !== undefined
+            ? targetIndex > removeIdx
+              ? targetIndex - 1
+              : targetIndex
+            : targetList.length;
+        targetList.splice(Math.max(0, Math.min(insertAt, targetList.length)), 0, moved);
+      } else if (existingIdx === -1) {
+        const insertAt = targetIndex !== undefined ? targetIndex : targetList.length;
+        targetList.splice(Math.max(0, Math.min(insertAt, targetList.length)), 0, moved);
+      }
+
+      if (payload.field === "to" || targetField === "to") setTo(lists.to);
+      if (payload.field === "cc" || targetField === "cc") setCc(lists.cc);
+      if (payload.field === "bcc" || targetField === "bcc") setBcc(lists.bcc);
+
+      setDraggedAddress(null);
+      if (targetField === "cc" || targetField === "bcc") {
+        autoExpandedCcBccForDragRef.current = false;
+      }
+    },
+    [setTo, setCc, setBcc],
+  );
+
   const handlePopOutComposer = useCallback(async () => {
     try {
       const { WebviewWindow } = await import("@tauri-apps/api/webviewWindow");
@@ -508,45 +768,92 @@ export function Composer() {
       ? t("composer.draftSaved")
       : null;
 
+  const showFullpageBackdrop = isFullpage && !isMinimized;
+
   return (
     <CSSTransition nodeRef={overlayRef} in={isOpen} timeout={200} classNames="slide-up" unmountOnExit>
-    <div ref={overlayRef} className={`fixed inset-0 z-50 flex ${isFullpage ? "items-stretch justify-center p-4" : "items-end justify-center pb-4"} pointer-events-none`}>
-      {/* Backdrop */}
-      <div
-        className="absolute inset-0 pointer-events-auto backdrop-animate"
-        onClick={closeComposer}
-      />
+    <div
+      ref={overlayRef}
+      data-testid="composer-overlay"
+      className={`fixed inset-0 z-50 flex pointer-events-none ${
+        isMinimized
+          ? "items-end justify-end pr-6 pb-0"
+          : isFullpage
+            ? "items-stretch justify-center p-4"
+            : "items-end justify-center pb-4"
+      }`}
+    >
+      {/* Backdrop only for fullpage mode; never closes composer or blocks interaction in modal/minimized mode */}
+      {showFullpageBackdrop && (
+        <div
+          data-testid="composer-backdrop"
+          className="absolute inset-0 pointer-events-auto backdrop-animate"
+        />
+      )}
 
       {/* Composer window */}
       <div
-        className={`relative bg-bg-primary border rounded-lg glass-modal pointer-events-auto flex flex-col slide-up-panel ${
-          isFullpage ? "w-full h-full max-w-5xl" : "w-full max-w-3xl h-[min(78vh,680px)]"
+        data-testid="composer-panel"
+        className={`relative bg-bg-primary border rounded-lg glass-modal pointer-events-auto flex flex-col slide-up-panel shadow-2xl ${
+          isMinimized
+            ? "w-80 rounded-b-none border-b-0"
+            : isFullpage
+              ? "w-full h-full max-w-5xl"
+              : "w-full max-w-3xl h-[min(78vh,680px)]"
         } ${isDragging ? "border-accent border-2" : "border-border-primary"}`}
         onDragEnter={handleDragEnter}
         onDragLeave={handleDragLeave}
         onDragOver={handleDragOver}
         onDrop={handleDrop}
       >
-        {isDragging && (
+        {isDragging && !isMinimized && (
           <div className="absolute inset-0 z-10 flex items-center justify-center bg-accent/10 rounded-lg pointer-events-none">
             <span className="text-sm font-medium text-accent">{t("composer.dropToAttach")}</span>
           </div>
         )}
 
         {/* Header */}
-        <div className="flex items-center justify-between px-4 py-2.5 border-b border-border-primary bg-bg-secondary rounded-t-lg">
-          <span className="text-sm font-medium text-text-primary">
-            {modeLabel}
+        <div
+          className={`flex items-center justify-between px-4 py-2.5 bg-bg-secondary rounded-t-lg ${
+            isMinimized ? "cursor-pointer" : "border-b border-border-primary"
+          }`}
+          onClick={() => {
+            if (isMinimized) setIsMinimized(false);
+          }}
+        >
+          <span className="text-sm font-medium text-text-primary truncate pr-2">
+            {isMinimized ? (subject.trim() || modeLabel) : modeLabel}
           </span>
-          <div className="flex items-center gap-1">
+          <div
+            className="flex items-center gap-1 shrink-0"
+            onClick={(e) => e.stopPropagation()}
+          >
             <button
-              onClick={() => setViewMode(isFullpage ? "modal" : "fullpage")}
+              type="button"
+              onClick={() => setIsMinimized(!isMinimized)}
               className="text-text-tertiary hover:text-text-primary p-1 rounded transition-colors"
-              title={isFullpage ? t("composer.collapse") : t("composer.expand")}
+              title={isMinimized ? t("composer.restore") : t("composer.minimize")}
+              aria-label={isMinimized ? t("composer.restore") : t("composer.minimize")}
             >
-              {isFullpage ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+              <Minus size={14} />
             </button>
             <button
+              type="button"
+              onClick={() => {
+                if (isMinimized) {
+                  setIsMinimized(false);
+                  setViewMode("fullpage");
+                } else {
+                  setViewMode(isFullpage ? "modal" : "fullpage");
+                }
+              }}
+              className="text-text-tertiary hover:text-text-primary p-1 rounded transition-colors"
+              title={isFullpage && !isMinimized ? t("composer.collapse") : t("composer.expand")}
+            >
+              {isFullpage && !isMinimized ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+            </button>
+            <button
+              type="button"
               onClick={handlePopOutComposer}
               className="text-text-tertiary hover:text-text-primary p-1 rounded transition-colors"
               title={t("action.popOut")}
@@ -554,6 +861,7 @@ export function Composer() {
               <ExternalLink size={14} />
             </button>
             <button
+              type="button"
               onClick={closeComposer}
               className="text-text-tertiary hover:text-text-primary text-lg leading-none p-1"
             >
@@ -562,6 +870,10 @@ export function Composer() {
           </div>
         </div>
 
+        <div
+          data-testid="composer-body"
+          className={isMinimized ? "hidden" : "flex-1 min-h-0 flex flex-col"}
+        >
         {/* Address fields */}
         <div className="px-4 py-2 space-y-1.5 border-b border-border-secondary">
           <FromSelector
@@ -571,7 +883,16 @@ export function Composer() {
           />
           <div className="flex items-start gap-2">
             <div className="flex-1 min-w-0">
-              <AddressInput label={t("composer.to")} addresses={to} onChange={setTo} />
+              <AddressInput
+                label={t("composer.to")}
+                fieldId="to"
+                addresses={to}
+                onChange={setTo}
+                activeDrag={draggedAddress}
+                onDragAddressStart={handleAddressDragStart}
+                onDragAddressEnd={handleAddressDragEnd}
+                onDropAddress={handleDropAddress}
+              />
             </div>
             {!showCcBcc && (
               <button
@@ -585,8 +906,26 @@ export function Composer() {
           </div>
           {showCcBcc && (
             <>
-              <AddressInput label={t("composer.cc")} addresses={cc} onChange={setCc} />
-              <AddressInput label={t("composer.bcc")} addresses={bcc} onChange={setBcc} />
+              <AddressInput
+                label={t("composer.cc")}
+                fieldId="cc"
+                addresses={cc}
+                onChange={setCc}
+                activeDrag={draggedAddress}
+                onDragAddressStart={handleAddressDragStart}
+                onDragAddressEnd={handleAddressDragEnd}
+                onDropAddress={handleDropAddress}
+              />
+              <AddressInput
+                label={t("composer.bcc")}
+                fieldId="bcc"
+                addresses={bcc}
+                onChange={setBcc}
+                activeDrag={draggedAddress}
+                onDragAddressStart={handleAddressDragStart}
+                onDragAddressEnd={handleAddressDragEnd}
+                onDropAddress={handleDropAddress}
+              />
             </>
           )}
         </div>
@@ -619,6 +958,13 @@ export function Composer() {
           <AiAssistPanel
             editor={editor}
             isReplyMode={mode === "reply" || mode === "replyAll"}
+            threadMessages={threadMessages.map((m) => {
+              const from = m.from_name
+                ? `${m.from_name} <${m.from_address ?? ""}>`
+                : (m.from_address ?? "Unknown");
+              const body = (m.body_text ?? m.snippet ?? "").trim();
+              return `From: ${from}\n\n${body}`;
+            })}
           />
         )}
 
@@ -656,6 +1002,31 @@ export function Composer() {
             )}
             <SignatureSelector />
             <TemplatePicker editor={editor} />
+            {aiAvailable && Boolean(threadId) && (mode === "reply" || mode === "replyAll") && (
+              <button
+                type="button"
+                onClick={handleAiDraftReply}
+                disabled={aiDraftLoading}
+                title={hasAiDraft ? t("composer.aiRegenerateDraft") : t("composer.aiDraftReply")}
+                className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-accent bg-accent/10 hover:bg-accent/15 rounded-md border border-accent/25 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {aiDraftLoading ? (
+                  <Loader2 size={13} className="animate-spin" />
+                ) : (
+                  <Sparkles size={13} />
+                )}
+                <span>
+                  {aiDraftLoading
+                    ? t("composer.aiDrafting")
+                    : hasAiDraft
+                      ? t("composer.aiRegenerateDraft")
+                      : t("composer.aiDraftReply")}
+                </span>
+              </button>
+            )}
+            {aiDraftError && (
+              <span className="text-xs text-danger">{aiDraftError}</span>
+            )}
           </div>
           <div className="flex items-center gap-2">
             {(Boolean(draftId) || (mode === "new" && Boolean(threadId))) && (
@@ -694,6 +1065,7 @@ export function Composer() {
               </button>
             </div>
           </div>
+        </div>
         </div>
       </div>
 
