@@ -7,6 +7,7 @@ import { useActiveLabel } from "@/hooks/useRouteNavigation";
 import { formatRelativeDate } from "@/utils/date";
 import { Paperclip, Star, Check, Pin, BellRing, StickyNote, VolumeX } from "lucide-react";
 import type { DragData } from "@/components/dnd/DndProvider";
+import { useTranslation } from "@/i18n";
 
 const CATEGORY_COLORS: Record<string, string> = {
   Updates: "bg-yellow-500/15 text-yellow-600 dark:text-yellow-400",
@@ -27,10 +28,17 @@ interface ThreadCardProps {
 }
 
 export const ThreadCard = memo(function ThreadCard({ thread, isSelected, onClick, onContextMenu, category, showCategoryBadge, hasFollowUp, notePreview }: ThreadCardProps) {
+  const { t } = useTranslation();
   const isMultiSelected = useThreadStore((s) => s.selectedThreadIds.has(thread.id));
   const hasMultiSelect = useThreadStore((s) => s.selectedThreadIds.size > 0);
   const toggleThreadSelection = useThreadStore((s) => s.toggleThreadSelection);
   const selectThreadRange = useThreadStore((s) => s.selectThreadRange);
+  const mergeSession = useThreadStore((s) => s.mergeSession);
+  const toggleMergeSource = useThreadStore((s) => s.toggleMergeSource);
+  const isMergeActiveForAccount = Boolean(mergeSession && mergeSession.accountId === thread.accountId);
+  const isMergeTarget = isMergeActiveForAccount && mergeSession?.target.id === thread.id;
+  const isMergeSource =
+    isMergeActiveForAccount && Boolean(mergeSession?.sources.some((s) => s.id === thread.id));
   const activeLabel = useActiveLabel();
   const emailDensity = useUIStore((s) => s.emailDensity);
   const isSpam = thread.labelIds.includes("SPAM");
@@ -171,6 +179,44 @@ export const ThreadCard = memo(function ThreadCard({ thread, isSelected, onClick
                 title={`${thread.messageCount} messages`}
               >
                 {thread.messageCount}
+              </span>
+            )}
+            {isMergeTarget && (
+              <span className="inline-flex items-center px-1.5 py-0.5 text-[10px] font-semibold rounded-full bg-accent text-white shrink-0">
+                {t("emailList.mergeTargetBadge")}
+              </span>
+            )}
+            {isMergeActiveForAccount && !isMergeTarget && (
+              <span
+                role="button"
+                tabIndex={0}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  e.preventDefault();
+                  toggleMergeSource(thread.accountId, thread);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.stopPropagation();
+                    e.preventDefault();
+                    toggleMergeSource(thread.accountId, thread);
+                  }
+                }}
+                className={`inline-flex items-center gap-0.5 px-2 py-0.5 text-[11px] font-medium rounded-full border shrink-0 transition-colors cursor-pointer ${
+                  isMergeSource
+                    ? "bg-accent text-white border-accent"
+                    : "bg-bg-tertiary text-accent border-accent/40 hover:bg-accent/15"
+                }`}
+              >
+                {isMergeSource ? (
+                  <>
+                    <Check size={10} />
+                    {t("emailList.mergePickedToggle")}
+                  </>
+                ) : (
+                  t("emailList.mergePickToggle")
+                )}
               </span>
             )}
           </div>

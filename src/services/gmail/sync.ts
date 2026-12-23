@@ -1,14 +1,14 @@
 import { GmailClient } from "./client";
 import { parseGmailMessage, type ParsedMessage } from "./messageParser";
 import { upsertLabel } from "../db/labels";
-import { upsertThread, setThreadLabels, getMutedThreadIds, getExistingThreadIds } from "../db/threads";
+import { upsertThread, setThreadLabels, getMutedThreadIds, getExistingThreadIds, recomputeThreadStats } from "../db/threads";
 import { upsertMessage } from "../db/messages";
 import { upsertAttachment } from "../db/attachments";
 import { updateAccountSyncState } from "../db/accounts";
 import { shouldNotifyForMessage, queueNewEmailNotification } from "../notifications/notificationManager";
 import { applyFiltersToMessages } from "../filters/filterEngine";
 import { getSetting } from "../db/settings";
-import { getThreadCategory } from "../db/threadCategories";
+import { getThreadCategory, getThreadCategoryWithManual, setThreadCategory } from "../db/threadCategories";
 import { getVipSenders } from "../db/notificationVips";
 import { getPendingOpsForResource } from "../db/pendingOperations";
 
@@ -71,7 +71,6 @@ async function processAndStoreThread(
 
   // Rule-based categorization for inbox threads
   if (allLabelIds.has("INBOX")) {
-    const { getThreadCategoryWithManual, setThreadCategory } = await import("@/services/db/threadCategories");
     const existing = await getThreadCategoryWithManual(accountId, thread.id);
     // Skip if manually categorized
     if (!existing || !existing.isManual) {
@@ -134,6 +133,9 @@ async function processAndStoreThread(
       listUnsubscribe: parsed.listUnsubscribe,
       listUnsubscribePost: parsed.listUnsubscribePost,
       authResults: parsed.authResults,
+      messageIdHeader: parsed.messageIdHeader ?? null,
+      referencesHeader: parsed.referencesHeader ?? null,
+      inReplyToHeader: parsed.inReplyToHeader ?? null,
     });
 
     await Promise.all(parsed.attachments.map((att) =>
@@ -150,6 +152,12 @@ async function processAndStoreThread(
       }),
     ));
   }));
+
+  // Reconcile stored message_count & thread stats with actual SQLite rows
+  // so manual split/ungroup/merge thread edits stay accurate across syncs.
+  if (typeof recomputeThreadStats === "function") {
+    await recomputeThreadStats(accountId, thread.id);
+  }
 }
 
 /**

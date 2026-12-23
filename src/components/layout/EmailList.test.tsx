@@ -11,7 +11,15 @@ const mockGetThreadsByIds = vi.fn();
 const mockSearchMessages = vi.fn();
 const mockPermanentDeleteThread = vi.fn().mockResolvedValue({ success: true });
 const mockTrashThread = vi.fn().mockResolvedValue({ success: true });
+const mockMergeThreads = vi.fn().mockResolvedValue({ success: true, mergedThreadId: "t-1" });
 const mockDeleteThread = vi.fn().mockResolvedValue(undefined);
+const mockScanDuplicateEmails = vi.fn();
+const mockRemoveDuplicateEmails = vi.fn();
+
+vi.mock("@/services/db/deduplicateEmails", () => ({
+  scanDuplicateEmails: (...args: unknown[]) => mockScanDuplicateEmails(...args),
+  removeDuplicateEmails: (...args: unknown[]) => mockRemoveDuplicateEmails(...args),
+}));
 
 vi.mock("@/services/db/threads", () => ({
   getThreadsForAccount: (...args: unknown[]) => mockGetThreadsForAccount(...args),
@@ -28,6 +36,7 @@ vi.mock("@/services/emailActions", () => ({
   untrashThread: vi.fn().mockResolvedValue({ success: true }),
   permanentDeleteThread: (...args: unknown[]) => mockPermanentDeleteThread(...args),
   spamThread: vi.fn().mockResolvedValue({ success: true }),
+  mergeThreads: (...args: unknown[]) => mockMergeThreads(...args),
 }));
 
 vi.mock("@/services/db/search", () => ({
@@ -74,8 +83,10 @@ vi.mock("@/services/db/bundleRules", () => ({
   getBundleSummaries: vi.fn().mockResolvedValue(new Map()),
 }));
 
+let mockActiveLabel = "sent";
+
 vi.mock("@/hooks/useRouteNavigation", () => ({
-  useActiveLabel: () => "sent",
+  useActiveLabel: () => mockActiveLabel,
   useSelectedThreadId: () => null,
   useActiveCategory: () => "All",
 }));
@@ -120,6 +131,7 @@ function makeDbThread(id: string, subject: string, lastMessageAt: number) {
 describe("EmailList search beyond initial 50-thread page", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockActiveLabel = "sent";
     useAccountStore.setState({
       accounts: [
         {
@@ -231,7 +243,7 @@ describe("EmailList search beyond initial 50-thread page", () => {
     expect(permBtn).toBeInTheDocument();
 
     fireEvent.click(permBtn);
-    expect(screen.getByText("Delete permanently?")).toBeInTheDocument();
+    expect(await screen.findByText("Delete permanently?")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Delete Permanently" }));
 
     await waitFor(() => {
@@ -241,5 +253,140 @@ describe("EmailList search beyond initial 50-thread page", () => {
       expect(mockDeleteThread).toHaveBeenCalledWith("acc-1", "t-2");
     });
     expect(mockTrashThread).not.toHaveBeenCalled();
+  });
+
+  it("shows Group button in multi-select bar when 2+ threads are selected and calls mergeThreads", async () => {
+    mockGetThreadsForAccount.mockResolvedValue([
+      makeDbThread("t-1", "Mail 1", 2000),
+      makeDbThread("t-2", "Mail 2", 1000),
+    ]);
+
+    render(<EmailList />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("thread-t-1")).toBeInTheDocument();
+    });
+
+    act(() => {
+      useThreadStore.setState({ selectedThreadIds: new Set(["t-1", "t-2"]) });
+    });
+
+    const mergeBtn = screen.getByRole("button", { name: "Group" });
+    expect(mergeBtn).toBeInTheDocument();
+    fireEvent.click(mergeBtn);
+
+    await waitFor(() => {
+      expect(mockMergeThreads).toHaveBeenCalledWith("acc-1", ["t-1", "t-2"]);
+    });
+  });
+
+  it("scans and removes duplicate emails from the EmailList toolbar button", async () => {
+    mockGetThreadsForAccount.mockResolvedValue([makeDbThread("t-1", "Mail 1", 2000)]);
+    mockScanDuplicateEmails.mockResolvedValue({
+      totalMessages: 4,
+      duplicateGroups: 1,
+      duplicateCount: 2,
+      affectedThreads: 1,
+      groups: [],
+    });
+    mockRemoveDuplicateEmails.mockResolvedValue({
+      removedMessages: 2,
+      removedThreads: 1,
+      updatedThreads: 1,
+    });
+
+    render(<EmailList />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("thread-t-1")).toBeInTheDocument();
+    });
+
+    const dedupeBtn = screen.getByRole("button", {
+      name: "Scan and remove duplicate emails in this account",
+    });
+    fireEvent.click(dedupeBtn);
+
+    expect(await screen.findByText("Remove Duplicate Emails")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Remove 2 duplicates" }));
+
+    await waitFor(() => {
+      expect(mockRemoveDuplicateEmails).toHaveBeenCalledWith("acc-1");
+      expect(screen.getByText("Removed 2 duplicate emails.")).toBeInTheDocument();
+    });
+  });
+
+  it("renders cross-folder merge bar when mergeSession is active and submits preferred target ID", async () => {
+    mockGetThreadsForAccount.mockResolvedValue([makeDbThread("t-sent", "Sent reply", 3000)]);
+
+    act(() => {
+      useThreadStore.setState({
+        mergeSession: {
+          accountId: "acc-1",
+          target: {
+            id: "t-inbox-target",
+            subject: "Customer inquiry",
+            fromName: "Alice",
+            fromAddress: "alice@example.com",
+            messageCount: 1,
+          },
+          sources: [
+            {
+              id: "t-sent",
+              subject: "Sent reply",
+              fromName: "Me",
+              fromAddress: "me@example.com",
+              messageCount: 1,
+            },
+          ],
+        },
+      });
+    });
+
+    render(<EmailList />);
+
+    expect(await screen.findByTestId("cross-folder-merge-bar")).toBeInTheDocument();
+    expect(screen.getByText("Customer inquiry")).toBeInTheDocument();
+
+    const commitBtn = screen.getByRole("button", { name: "Group 1 into target" });
+    fireEvent.click(commitBtn);
+
+    await waitFor(() => {
+      expect(mockMergeThreads).toHaveBeenCalledWith(
+        "acc-1",
+        ["t-inbox-target", "t-sent"],
+        "t-inbox-target",
+      );
+      expect(useThreadStore.getState().mergeSession).toBeNull();
+    });
+  });
+
+  it("prompts confirmation before permanently deleting selected drafts in Drafts view", async () => {
+    mockActiveLabel = "drafts";
+    mockGetThreadsForAccount.mockResolvedValue([
+      makeDbThread("t-d1", "Draft 1", 2000),
+      makeDbThread("t-d2", "Draft 2", 1000),
+    ]);
+
+    render(
+      <>
+        <EmailList />
+        <GroupedDeleteConfirmHost />
+      </>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("thread-t-d1")).toBeInTheDocument();
+    });
+
+    act(() => {
+      useThreadStore.setState({ selectedThreadIds: new Set(["t-d1", "t-d2"]) });
+    });
+
+    const deleteBtn = screen.getByRole("button", { name: "Delete selected permanently" });
+    fireEvent.click(deleteBtn);
+
+    expect(await screen.findByText("Delete permanently?")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(mockPermanentDeleteThread).not.toHaveBeenCalled();
   });
 });

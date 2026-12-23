@@ -18,6 +18,7 @@ interface EmailRendererProps {
   senderAllowlisted?: boolean;
   messageId?: string | null;
   inlineAttachments?: DbAttachment[];
+  onInteract?: () => void;
 }
 
 export function EmailRenderer({
@@ -29,11 +30,14 @@ export function EmailRenderer({
   senderAllowlisted = false,
   messageId,
   inlineAttachments,
+  onInteract,
 }: EmailRendererProps) {
   const { t } = useTranslation();
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const observerRef = useRef<ResizeObserver | null>(null);
   const rafRef = useRef<number>(0);
+  const onInteractRef = useRef(onInteract);
+  onInteractRef.current = onInteract;
   const [overrideShow, setOverrideShow] = useState(false);
   const [cidMap, setCidMap] = useState<Map<string, string>>(new Map());
 
@@ -213,7 +217,10 @@ export function EmailRenderer({
       }
     };
     const handleMouseUp = () => setTimeout(checkIframeSelection, 15);
-    const handleMouseDown = () => dispatchClearTextSelection();
+    const handleMouseDown = () => {
+      dispatchClearTextSelection();
+      onInteractRef.current?.();
+    };
     const handleKeyUp = (e: KeyboardEvent) => {
       if (e.shiftKey || (e.ctrlKey && e.key.toLowerCase() === "a")) {
         setTimeout(checkIframeSelection, 15);

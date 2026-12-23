@@ -44,6 +44,11 @@ vi.mock("../db/messages", () => ({
   deleteMovedPlaceholdersByMessageId: vi.fn(),
   pruneVanishedFolderMessages: vi.fn(() => 0),
   getSyncedImapUidsForFolder: vi.fn(() => []),
+  findActiveServerMessagesByRfcIds: vi.fn(() => new Map()),
+  mergeFolderLabelsOntoThread: vi.fn(),
+  recordSuppressedImapUids: vi.fn(),
+  getSuppressedImapUidsForFolder: vi.fn(() => []),
+  clearSuppressedImapUidsForFolder: vi.fn(),
 }));
 vi.mock("../db/threads", () => ({
   upsertThread: vi.fn(),
@@ -105,6 +110,10 @@ import {
   deleteMovedPlaceholdersByMessageId,
   pruneVanishedFolderMessages,
   getSyncedImapUidsForFolder,
+  findActiveServerMessagesByRfcIds,
+  mergeFolderLabelsOntoThread,
+  recordSuppressedImapUids,
+  getSuppressedImapUidsForFolder,
 } from "../db/messages";
 import {
   upsertThread,
@@ -1489,5 +1498,115 @@ describe("imapSyncPeriod", () => {
         internalDate: originalDateMs,
       }),
     );
+  });
+
+  it("suppresses cross-folder duplicate copies during delta sync and merges folder labels onto the keeper thread", async () => {
+    const workFolder = createMockImapFolder({
+      name: "Work",
+      path: "Work",
+      raw_path: "Work",
+      special_use: null,
+      exists: 1,
+    });
+    vi.mocked(getAccount).mockResolvedValue(
+      createMockImapAccount({ id: "acc-dup", email: "user@example.com" }) as never,
+    );
+    vi.mocked(imapListFolders).mockResolvedValue([workFolder]);
+    vi.mocked(getAllFolderSyncStates).mockResolvedValue([
+      {
+        account_id: "acc-dup",
+        folder_path: "Work",
+        uidvalidity: 10,
+        last_uid: 19,
+        modseq: null,
+        last_sync_at: 1700000000,
+      },
+    ]);
+    vi.mocked(imapDeltaCheck).mockResolvedValue([
+      { folder: "Work", uidvalidity: 10, new_uids: [20], uidvalidity_changed: false },
+    ]);
+    vi.mocked(imapFetchMessages).mockResolvedValue(
+      createMockImapFetchResult([
+        createMockImapMessage({
+          uid: 20,
+          folder: "Work",
+          message_id: "<shared-rfc@example.com>",
+          subject: "Shared email",
+          date: 1700000500,
+        }),
+      ]),
+    );
+    vi.mocked(findActiveServerMessagesByRfcIds).mockResolvedValueOnce(
+      new Map([
+        [
+          "shared-rfc@example.com",
+          {
+            id: "imap-acc-dup-INBOX-10",
+            threadId: "thread-keeper-10",
+            rfcMessageId: "shared-rfc@example.com",
+          },
+        ],
+      ]),
+    );
+
+    const result = await imapDeltaSync("acc-dup");
+
+    expect(result.messages).toHaveLength(0);
+    expect(upsertMessage).not.toHaveBeenCalled();
+    expect(mergeFolderLabelsOntoThread).toHaveBeenCalledWith(
+      "acc-dup",
+      "thread-keeper-10",
+      ["Work"],
+    );
+    expect(recordSuppressedImapUids).toHaveBeenCalledWith("acc-dup", [
+      {
+        imapFolder: "Work",
+        imapUid: 20,
+        keeperThreadId: "thread-keeper-10",
+        rfcMessageId: "shared-rfc@example.com",
+        messageDate: 1700000500000,
+      },
+    ]);
+  });
+
+  it("imapSyncPeriod skips suppressed duplicate UIDs in both missing and existing passes", async () => {
+    const inboxFolder = createMockImapFolder({
+      name: "Inbox",
+      path: "INBOX",
+      raw_path: "INBOX",
+      special_use: "\\Inbox",
+      exists: 3,
+    });
+    vi.mocked(getAccount).mockResolvedValue(
+      createMockImapAccount({ id: "acc-sup-period", email: "user@example.com" }) as never,
+    );
+    vi.mocked(imapListFolders).mockResolvedValue([inboxFolder]);
+    vi.mocked(getAllFolderSyncStates).mockResolvedValue([
+      {
+        account_id: "acc-sup-period",
+        folder_path: "INBOX",
+        uidvalidity: 1,
+        last_uid: 3,
+        modseq: null,
+        last_sync_at: 1700000000,
+      },
+    ]);
+    vi.mocked(imapSearchFolder).mockResolvedValue({
+      uids: [1, 2, 3],
+      folder_status: createMockImapFolderStatus({ uidvalidity: 1, uidnext: 4, exists: 3 }),
+    });
+    // UIDs 1, 2, 3 are all synced/suppressed; UID 2 is suppressed duplicate -> only 1 and 3 re-fetched in Pass 2
+    vi.mocked(getSyncedImapUidsForFolder).mockResolvedValue([1, 2, 3]);
+    vi.mocked(getSuppressedImapUidsForFolder).mockResolvedValue([2]);
+    vi.mocked(imapFetchMessages).mockResolvedValue(
+      createMockImapFetchResult([
+        createMockImapMessage({ uid: 3, folder: "INBOX", message_id: "<m3@test>", date: 1700000300 }),
+        createMockImapMessage({ uid: 1, folder: "INBOX", message_id: "<m1@test>", date: 1700000100 }),
+      ]),
+    );
+
+    await imapSyncPeriod("acc-sup-period", new Date("2025-01-01"), new Date("2025-02-01"));
+
+    expect(imapFetchMessages).toHaveBeenCalledWith(expect.anything(), "INBOX", [3, 1]);
   });
 });

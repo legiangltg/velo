@@ -559,4 +559,15 @@ describe("Composer AI Draft Reply button", () => {
     expect(mockComposerState.setIsMinimized).toHaveBeenCalledWith(false);
     expect(mockCloseComposer).not.toHaveBeenCalled();
   });
+
+  it("marks composer panel with data-native-context-menu so right-click Cut/Copy/Paste works", () => {
+    mockComposerState = {
+      ...mockComposerState,
+      isOpen: true,
+      sessionNonce: 132,
+    };
+
+    render(<Composer />);
+    expect(screen.getByTestId("composer-panel")).toHaveAttribute("data-native-context-menu");
+  });
 });

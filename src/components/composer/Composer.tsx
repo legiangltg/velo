@@ -434,6 +434,11 @@ export function Composer() {
       html = await resolveCidImagesInHtml(activeAccountId, state.inReplyToMessageId, html);
     }
     const senderEmail = state.fromEmail ?? activeAccount.email;
+    const { resolveReplyHeaders } = await import("@/utils/replyHeaders");
+    const { inReplyTo, references } = await resolveReplyHeaders(
+      activeAccountId,
+      state.inReplyToMessageId,
+    );
     const raw = buildRawEmail({
       from: senderEmail,
       to: state.to,
@@ -441,7 +446,8 @@ export function Composer() {
       bcc: state.bcc.length > 0 ? state.bcc : undefined,
       subject: state.subject,
       htmlBody: html,
-      inReplyTo: state.inReplyToMessageId ?? undefined,
+      inReplyTo,
+      references,
       threadId: state.threadId ?? undefined,
       attachments: state.attachments.length > 0
         ? state.attachments.map((a) => ({
@@ -794,6 +800,7 @@ export function Composer() {
       {/* Composer window */}
       <div
         data-testid="composer-panel"
+        data-native-context-menu
         className={`relative bg-bg-primary border rounded-lg glass-modal pointer-events-auto flex flex-col slide-up-panel shadow-2xl ${
           isMinimized
             ? "w-80 rounded-b-none border-b-0"

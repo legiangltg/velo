@@ -80,16 +80,31 @@ export async function auditAccountSync(
     const localFolderRows = periodRange
       ? await db.select<{ imap_folder: string; cnt: number }[]>(
           `SELECT imap_folder, COUNT(*) AS cnt
-           FROM messages
-           WHERE account_id = $1 AND imap_folder IS NOT NULL
-             AND ${DATE_MS_EXPR} >= $2 AND ${DATE_MS_EXPR} < $3
+           FROM (
+             SELECT imap_folder, imap_uid
+             FROM messages
+             WHERE account_id = $1 AND imap_folder IS NOT NULL AND imap_uid IS NOT NULL
+               AND ${DATE_MS_EXPR} >= $2 AND ${DATE_MS_EXPR} < $3
+             UNION
+             SELECT imap_folder, imap_uid
+             FROM suppressed_imap_uids
+             WHERE account_id = $1
+               AND message_date IS NOT NULL AND message_date >= $2 AND message_date < $3
+           )
            GROUP BY imap_folder`,
           [accountId, startMs, endMs],
         )
       : await db.select<{ imap_folder: string; cnt: number }[]>(
           `SELECT imap_folder, COUNT(*) AS cnt
-           FROM messages
-           WHERE account_id = $1 AND imap_folder IS NOT NULL
+           FROM (
+             SELECT imap_folder, imap_uid
+             FROM messages
+             WHERE account_id = $1 AND imap_folder IS NOT NULL AND imap_uid IS NOT NULL
+             UNION
+             SELECT imap_folder, imap_uid
+             FROM suppressed_imap_uids
+             WHERE account_id = $1
+           )
            GROUP BY imap_folder`,
           [accountId],
         );

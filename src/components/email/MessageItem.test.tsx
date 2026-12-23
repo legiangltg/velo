@@ -235,4 +235,44 @@ describe("MessageItem", () => {
 
     expect(screen.getByTestId("attachment-list-preview")).toHaveTextContent("invoice.pdf");
   });
+
+  it("allows adding and viewing a private note on an earlier collapsed email in a grouped thread", async () => {
+    const onToggleNote = vi.fn();
+    const { rerender } = render(
+      <MessageItem
+        message={makeMessage({ id: "m-earlier", snippet: "Original quote" })}
+        isLast={false}
+        defaultExpanded={false}
+        totalMessages={3}
+        blockImages={false}
+        noteText="Check price clause"
+        onToggleNote={onToggleNote}
+      />,
+    );
+
+    // Collapsed header shows note preview pill
+    expect(screen.getByText("Check price clause")).toBeInTheDocument();
+
+    const noteBtn = screen.getByRole("button", { name: "Edit note for this email" });
+    await act(async () => {
+      noteBtn.click();
+    });
+    expect(onToggleNote).toHaveBeenCalledWith("m-earlier");
+
+    // Re-render in editing state (now expanded) to verify inline editor renders
+    rerender(
+      <MessageItem
+        message={makeMessage({ id: "m-earlier", snippet: "Original quote" })}
+        isLast={false}
+        defaultExpanded={true}
+        totalMessages={3}
+        blockImages={false}
+        noteText="Check price clause"
+        isEditingNote={true}
+        onToggleNote={onToggleNote}
+      />,
+    );
+
+    expect(screen.getByLabelText("Email Note")).toHaveValue("Check price clause");
+  });
 });

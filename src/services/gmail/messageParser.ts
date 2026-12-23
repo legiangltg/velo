@@ -34,6 +34,9 @@ export interface ParsedMessage {
   listUnsubscribe: string | null;
   listUnsubscribePost: string | null;
   authResults: string | null;
+  messageIdHeader?: string | null;
+  inReplyToHeader?: string | null;
+  referencesHeader?: string | null;
 }
 
 export function parseGmailMessage(msg: GmailMessage): ParsedMessage {
@@ -55,6 +58,9 @@ export function parseGmailMessage(msg: GmailMessage): ParsedMessage {
       : Number.isFinite(parsedHeaderDate) && parsedHeaderDate > 0
         ? parsedHeaderDate
         : 0;
+
+  const rawMessageId = getHeader(headers, "Message-ID");
+  const messageIdHeader = rawMessageId ? rawMessageId.trim().replace(/^<|>$/g, "") || null : null;
 
   return {
     id: msg.id,
@@ -80,6 +86,9 @@ export function parseGmailMessage(msg: GmailMessage): ParsedMessage {
     listUnsubscribe: getHeader(headers, "List-Unsubscribe"),
     listUnsubscribePost: getHeader(headers, "List-Unsubscribe-Post"),
     authResults: authResult ? JSON.stringify(authResult) : null,
+    messageIdHeader,
+    inReplyToHeader: getHeader(headers, "In-Reply-To"),
+    referencesHeader: getHeader(headers, "References"),
   };
 }
 

@@ -139,8 +139,65 @@ describe("messages service", () => {
 
       expect(uids).toEqual([10, 25]);
       expect(mockDb.select).toHaveBeenCalledWith(
-        expect.stringContaining("SELECT DISTINCT imap_uid FROM messages"),
+        expect.stringContaining("UNION"),
         ["acc-1", "INBOX"],
+      );
+      expect(mockDb.select).toHaveBeenCalledWith(
+        expect.stringContaining("suppressed_imap_uids"),
+        ["acc-1", "INBOX"],
+      );
+    });
+
+    it("records suppressed duplicate UIDs and looks up active server copies by RFC Message-ID", async () => {
+      const {
+        recordSuppressedImapUids,
+        findActiveServerMessagesByRfcIds,
+        mergeFolderLabelsOntoThread,
+      } = await import("./messages");
+
+      await recordSuppressedImapUids("acc-1", [
+        {
+          imapFolder: "[Gmail]/All Mail",
+          imapUid: 50,
+          keeperThreadId: "t-inbox",
+          rfcMessageId: "<ABC@Example.com>",
+          messageDate: 1700000000000,
+        },
+      ]);
+
+      expect(mockDb.execute).toHaveBeenCalledWith(
+        expect.stringContaining("INSERT OR REPLACE INTO suppressed_imap_uids"),
+        ["acc-1", "[Gmail]/All Mail", 50, "t-inbox", "abc@example.com", 1700000000000],
+      );
+
+      mockDb.select.mockResolvedValueOnce([
+        { id: "imap-acc-1-INBOX-10", thread_id: "t-inbox", message_id_header: "<ABC@Example.com>" },
+      ]);
+      const refs = await findActiveServerMessagesByRfcIds("acc-1", ["<abc@example.com>"]);
+      expect(refs.get("abc@example.com")).toEqual({
+        id: "imap-acc-1-INBOX-10",
+        threadId: "t-inbox",
+        rfcMessageId: "abc@example.com",
+      });
+
+      await mergeFolderLabelsOntoThread("acc-1", "t-inbox", [
+        "INBOX",
+        "folder-Work",
+        "all-mail",
+        "UNREAD",
+        "TRASH",
+      ]);
+      expect(mockDb.execute).toHaveBeenCalledWith(
+        "INSERT OR IGNORE INTO thread_labels (account_id, thread_id, label_id) VALUES ($1, $2, $3)",
+        ["acc-1", "t-inbox", "INBOX"],
+      );
+      expect(mockDb.execute).toHaveBeenCalledWith(
+        "INSERT OR IGNORE INTO thread_labels (account_id, thread_id, label_id) VALUES ($1, $2, $3)",
+        ["acc-1", "t-inbox", "folder-Work"],
+      );
+      expect(mockDb.execute).not.toHaveBeenCalledWith(
+        expect.anything(),
+        ["acc-1", "t-inbox", "all-mail"],
       );
     });
   });
@@ -161,6 +218,75 @@ describe("messages service", () => {
         expect.stringContaining("DELETE FROM threads"),
         ["acc-1", "imap-sent-123"],
       );
+    });
+  });
+
+  describe("getMessagesForThread deduplication", () => {
+    it("deduplicates copies sharing the same RFC Message-ID and hides matching imap-sent placeholders", async () => {
+      mockDb.select.mockResolvedValueOnce([
+        {
+          id: "imap-sent-100",
+          account_id: "acc-1",
+          thread_id: "t-1",
+          from_address: "me@example.com",
+          subject: "Re: Proposal",
+          date: 1700000000000,
+          message_id_header: "<reply1@example.com>",
+          imap_uid: null,
+          imap_folder: null,
+          body_cached: 1,
+          body_html: "<p>local</p>",
+          body_text: "local",
+        },
+        {
+          id: "imap-acc-1-Sent-42",
+          account_id: "acc-1",
+          thread_id: "t-1",
+          from_address: "me@example.com",
+          subject: "Re: Proposal",
+          date: 1700000005000,
+          message_id_header: "REPLY1@example.com",
+          imap_uid: 42,
+          imap_folder: "Sent",
+          body_cached: 1,
+          body_html: "<p>sent</p>",
+          body_text: "sent",
+        },
+        {
+          id: "imap-acc-1-[Gmail]/All Mail-99",
+          account_id: "acc-1",
+          thread_id: "t-1",
+          from_address: "me@example.com",
+          subject: "Re: Proposal",
+          date: 1700000005000,
+          message_id_header: "<reply1@example.com>",
+          imap_uid: 99,
+          imap_folder: "[Gmail]/All Mail",
+          body_cached: 1,
+          body_html: "<p>all</p>",
+          body_text: "all",
+        },
+        {
+          id: "imap-sent-rewritten",
+          account_id: "acc-1",
+          thread_id: "t-1",
+          from_address: "me@example.com",
+          subject: "Re: Proposal",
+          date: 1700000002000,
+          message_id_header: "<local-only@velomail>",
+          imap_uid: null,
+          imap_folder: null,
+          body_cached: 1,
+          body_html: "<p>local2</p>",
+          body_text: "local2",
+        },
+      ]);
+
+      const { getMessagesForThread } = await import("./messages");
+      const msgs = await getMessagesForThread("acc-1", "t-1");
+
+      expect(msgs).toHaveLength(1);
+      expect(msgs[0]!.id).toBe("imap-acc-1-Sent-42");
     });
   });
 });

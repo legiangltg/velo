@@ -3,6 +3,9 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 // Mock dependencies needed for the hook to mount and dispatch events.
 // The hook reads store state and calls navigate/emailActions — only mock
 // what's needed for the three event-dispatch tests below.
+const mockSelectAll = vi.fn();
+const mockSelectAllFromHere = vi.fn();
+
 vi.mock("@/stores/uiStore", () => ({
   useUIStore: { getState: () => ({ inboxViewMode: "unified", toggleSidebar: vi.fn() }) },
 }));
@@ -15,8 +18,8 @@ vi.mock("@/stores/threadStore", () => ({
       removeThreads: vi.fn(),
       updateThread: vi.fn(),
       clearMultiSelect: vi.fn(),
-      selectAll: vi.fn(),
-      selectAllFromHere: vi.fn(),
+      selectAll: mockSelectAll,
+      selectAllFromHere: mockSelectAllFromHere,
     }),
   },
 }));
@@ -34,6 +37,8 @@ vi.mock("@/stores/shortcutStore", () => ({
         "app.commandPalette": "/",
         "app.toggleSidebar": "Ctrl+Shift+E",
         "app.help": "?",
+        "action.selectAll": "Ctrl+A",
+        "action.selectFromHere": "Ctrl+Shift+A",
       },
     }),
   },
@@ -62,7 +67,10 @@ vi.mock("@/services/db/threads", () => ({
   muteThread: vi.fn(),
   unmuteThread: vi.fn(),
 }));
-vi.mock("@/services/gmail/draftDeletion", () => ({ deleteDraftsForThread: vi.fn() }));
+vi.mock("@/services/gmail/draftDeletion", () => ({
+  deleteDraftsForThread: vi.fn(),
+  deleteDraftsForImapThread: vi.fn(),
+}));
 vi.mock("@/services/gmail/tokenManager", () => ({ getGmailClient: vi.fn() }));
 vi.mock("@/services/db/messages", () => ({ getMessagesForThread: vi.fn() }));
 vi.mock("@/components/email/MessageItem", () => ({ parseUnsubscribeUrl: vi.fn() }));
@@ -120,5 +128,39 @@ describe("useKeyboardShortcuts", () => {
     expect(listener).toHaveBeenCalledTimes(1);
 
     window.removeEventListener("velo-toggle-shortcuts-help", listener);
+  });
+
+  it("allows native Ctrl+A inside composer, inputs, and contentEditable editors instead of selecting all emails", () => {
+    renderHook(() => useKeyboardShortcuts());
+
+    const input = document.createElement("input");
+    const composerPanel = document.createElement("div");
+    composerPanel.setAttribute("data-testid", "composer-panel");
+    const editor = document.createElement("div");
+    editor.className = "ProseMirror";
+    editor.setAttribute("contenteditable", "true");
+    const paragraph = document.createElement("p");
+    editor.appendChild(paragraph);
+    composerPanel.appendChild(editor);
+    document.body.appendChild(input);
+    document.body.appendChild(composerPanel);
+
+    const inputEvent = new KeyboardEvent("keydown", { key: "a", ctrlKey: true, bubbles: true, cancelable: true });
+    input.dispatchEvent(inputEvent);
+    expect(inputEvent.defaultPrevented).toBe(false);
+    expect(mockSelectAll).not.toHaveBeenCalled();
+
+    const editorEvent = new KeyboardEvent("keydown", { key: "a", ctrlKey: true, bubbles: true, cancelable: true });
+    paragraph.dispatchEvent(editorEvent);
+    expect(editorEvent.defaultPrevented).toBe(false);
+    expect(mockSelectAll).not.toHaveBeenCalled();
+
+    const listEvent = new KeyboardEvent("keydown", { key: "a", ctrlKey: true, bubbles: true, cancelable: true });
+    document.body.dispatchEvent(listEvent);
+    expect(listEvent.defaultPrevented).toBe(true);
+    expect(mockSelectAll).toHaveBeenCalledTimes(1);
+
+    input.remove();
+    composerPanel.remove();
   });
 });

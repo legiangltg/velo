@@ -1,6 +1,11 @@
 import { useState, useEffect, useRef } from "react";
 import { StickyNote, Pencil, Trash2, Check, X } from "lucide-react";
-import { upsertThreadNote, deleteThreadNote } from "@/services/db/threadNotes";
+import {
+  upsertThreadNote,
+  deleteThreadNote,
+  upsertMessageNote,
+  deleteMessageNote,
+} from "@/services/db/threadNotes";
 import { useTranslation } from "@/i18n";
 
 export const THREAD_NOTE_CHANGED_EVENT = "velo-thread-note-changed";
@@ -8,6 +13,8 @@ export const THREAD_NOTE_CHANGED_EVENT = "velo-thread-note-changed";
 interface ThreadNoteBannerProps {
   accountId: string;
   threadId: string;
+  messageId?: string;
+  compact?: boolean;
   noteText: string | null;
   isEditing: boolean;
   onEditingChange: (editing: boolean) => void;
@@ -18,10 +25,11 @@ export function emitThreadNoteChanged(
   accountId: string,
   threadId: string,
   note: string | null,
+  messageId?: string | null,
 ): void {
   window.dispatchEvent(
     new CustomEvent(THREAD_NOTE_CHANGED_EVENT, {
-      detail: { accountId, threadId, note },
+      detail: { accountId, threadId, note, messageId: messageId ?? null },
     }),
   );
 }
@@ -29,6 +37,8 @@ export function emitThreadNoteChanged(
 export function ThreadNoteBanner({
   accountId,
   threadId,
+  messageId,
+  compact = false,
   noteText,
   isEditing,
   onEditingChange,
@@ -46,7 +56,7 @@ export function ThreadNoteBanner({
       setError(null);
       setTimeout(() => textareaRef.current?.focus(), 0);
     }
-  }, [isEditing, noteText, threadId]);
+  }, [isEditing, noteText, threadId, messageId]);
 
   if (!isEditing && !noteText) {
     return null;
@@ -58,10 +68,14 @@ export function ThreadNoteBanner({
     setError(null);
     const trimmed = draft.trim();
     try {
-      await upsertThreadNote(accountId, threadId, trimmed);
+      if (messageId) {
+        await upsertMessageNote(accountId, messageId, threadId, trimmed);
+      } else {
+        await upsertThreadNote(accountId, threadId, trimmed);
+      }
       const nextValue = trimmed || null;
       onNoteChange(nextValue);
-      emitThreadNoteChanged(accountId, threadId, nextValue);
+      emitThreadNoteChanged(accountId, threadId, nextValue, messageId);
       onEditingChange(false);
     } catch {
       setError(t("thread.noteSaveError"));
@@ -75,9 +89,13 @@ export function ThreadNoteBanner({
     setSaving(true);
     setError(null);
     try {
-      await deleteThreadNote(accountId, threadId);
+      if (messageId) {
+        await deleteMessageNote(accountId, messageId);
+      } else {
+        await deleteThreadNote(accountId, threadId);
+      }
       onNoteChange(null);
-      emitThreadNoteChanged(accountId, threadId, null);
+      emitThreadNoteChanged(accountId, threadId, null, messageId);
       onEditingChange(false);
     } catch {
       setError(t("thread.noteSaveError"));
@@ -86,12 +104,15 @@ export function ThreadNoteBanner({
     }
   };
 
+  const noteTitle = messageId ? t("message.noteTitle") : t("thread.noteTitle");
+  const notePlaceholder = messageId ? t("message.notePlaceholder") : t("thread.notePlaceholder");
+
   return (
-    <div className="mx-4 mt-2 p-3 rounded-lg bg-amber-500/10 border border-amber-500/30">
+    <div className={`${compact ? "mb-3" : "mx-4 mt-2"} p-3 rounded-lg bg-amber-500/10 border border-amber-500/30`}>
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-700 dark:text-amber-300">
           <StickyNote size={14} className="shrink-0" />
-          <span>{t("thread.noteTitle")}</span>
+          <span>{noteTitle}</span>
         </div>
         {!isEditing && (
           <div className="flex items-center gap-1">
@@ -134,8 +155,8 @@ export function ThreadNoteBanner({
               }
             }}
             rows={3}
-            placeholder={t("thread.notePlaceholder")}
-            aria-label={t("thread.noteTitle")}
+            placeholder={notePlaceholder}
+            aria-label={noteTitle}
             className="w-full px-2.5 py-2 text-xs bg-bg-primary text-text-primary border border-border-primary rounded-md outline-none focus:border-amber-500 resize-y"
           />
           {error && <p className="text-xs text-danger">{error}</p>}

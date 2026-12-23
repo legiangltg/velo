@@ -24,6 +24,12 @@ import {
   deleteMovedPlaceholdersByMessageId,
   pruneVanishedFolderMessages,
   getSyncedImapUidsForFolder,
+  findActiveServerMessagesByRfcIds,
+  mergeFolderLabelsOntoThread,
+  recordSuppressedImapUids,
+  getSuppressedImapUidsForFolder,
+  clearSuppressedImapUidsForFolder,
+  type SuppressedImapUidEntry,
 } from "../db/messages";
 import {
   upsertThread,
@@ -45,6 +51,10 @@ import {
   type ThreadableMessage,
   type ThreadGroup,
 } from "../threading/threadBuilder";
+import {
+  reconcileScopedThreadGroupsWithDb,
+  healExistingImapThreadsInDb,
+} from "./threadReconciler";
 import { getPendingOpsForResource } from "../db/pendingOperations";
 
 // ---------------------------------------------------------------------------
@@ -727,6 +737,154 @@ async function fetchMessagesInBatches(
   return { messages: allMessages, lastUid, uidvalidity };
 }
 
+const ARCHIVE_OR_ALL_MAIL_LABELS = new Set(["all-mail", "archive"]);
+const SKIPPED_SUPPRESSED_COPY_LABELS = new Set([
+  "TRASH",
+  "SPAM",
+  "DRAFT",
+  "all-mail",
+  "UNREAD",
+  "STARRED",
+]);
+
+function normalizeRfcMessageId(raw: string | null | undefined): string {
+  if (!raw) return "";
+  const bare = raw.trim().replace(/^<|>$/g, "").trim().toLowerCase();
+  if (!bare || /^synthetic-/i.test(bare)) return "";
+  return bare;
+}
+
+/**
+ * Suppress cross-folder duplicate IMAP copies in a batch when an active server copy
+ * with the same RFC Message-ID already exists in SQLite or in a higher-priority folder
+ * of the same batch. Attaches folder labels to the kept copy and records suppressed
+ * (folder, uid) pairs so period/missing syncs never re-download them.
+ */
+async function suppressCrossFolderDuplicatesForBatch(
+  accountId: string,
+  threadables: ThreadableMessage[],
+  parsedMap: Map<string, ParsedMessage>,
+  imapMsgMap: Map<string, ImapMessage>,
+  labelsByRfcId: Map<string, Set<string>>,
+): Promise<ThreadableMessage[]> {
+  if (threadables.length === 0) return threadables;
+
+  const activeRfcIds: string[] = [];
+  for (const t of threadables) {
+    const parsed = parsedMap.get(t.id);
+    if (!parsed || getMessageThreadScope(parsed.labelIds) !== "active") continue;
+    const norm = normalizeRfcMessageId(imapMsgMap.get(t.id)?.message_id ?? t.messageId);
+    if (norm) activeRfcIds.push(norm);
+  }
+
+  const dbKeepers =
+    activeRfcIds.length > 0 && typeof findActiveServerMessagesByRfcIds === "function"
+      ? await findActiveServerMessagesByRfcIds(accountId, activeRfcIds)
+      : new Map();
+
+  // Order non-archive/all-mail copies first so primary folders (INBOX, Sent, custom)
+  // win over All Mail / Archive when both arrive in the same sync pass.
+  const primaryOrder: ThreadableMessage[] = [];
+  const archiveOrder: ThreadableMessage[] = [];
+  for (const t of threadables) {
+    const parsed = parsedMap.get(t.id);
+    if (parsed && parsed.labelIds.some((lid) => ARCHIVE_OR_ALL_MAIL_LABELS.has(lid))) {
+      archiveOrder.push(t);
+    } else {
+      primaryOrder.push(t);
+    }
+  }
+  const ordered = [...primaryOrder, ...archiveOrder];
+
+  const batchKeeperByRfcId = new Map<
+    string,
+    { id: string; threadId: string | null; rawRfcKey: string }
+  >();
+  for (const [norm, ref] of dbKeepers.entries()) {
+    batchKeeperByRfcId.set(norm, {
+      id: ref.id,
+      threadId: ref.threadId,
+      rawRfcKey: ref.rfcMessageId,
+    });
+  }
+
+  const suppressedIds = new Set<string>();
+  const suppressedEntries: SuppressedImapUidEntry[] = [];
+  const dbLabelsToMerge = new Map<string, Set<string>>();
+
+  for (const t of ordered) {
+    const parsed = parsedMap.get(t.id);
+    const imapMsg = imapMsgMap.get(t.id);
+    if (!parsed || getMessageThreadScope(parsed.labelIds) !== "active") continue;
+
+    const norm = normalizeRfcMessageId(imapMsg?.message_id ?? t.messageId);
+    if (!norm) continue;
+
+    const keeper = batchKeeperByRfcId.get(norm);
+    if (keeper && keeper.id !== parsed.id) {
+      suppressedIds.add(t.id);
+      if (keeper.threadId) {
+        let labelSet = dbLabelsToMerge.get(keeper.threadId);
+        if (!labelSet) {
+          labelSet = new Set();
+          dbLabelsToMerge.set(keeper.threadId, labelSet);
+        }
+        for (const lid of parsed.labelIds) {
+          if (!SKIPPED_SUPPRESSED_COPY_LABELS.has(lid)) labelSet.add(lid);
+        }
+      } else {
+        let batchLabelSet = labelsByRfcId.get(keeper.rawRfcKey);
+        if (!batchLabelSet) {
+          batchLabelSet = new Set();
+          labelsByRfcId.set(keeper.rawRfcKey, batchLabelSet);
+        }
+        const keeperParsed = parsedMap.get(keeper.id);
+        for (const lid of parsed.labelIds) {
+          if (!SKIPPED_SUPPRESSED_COPY_LABELS.has(lid)) {
+            batchLabelSet.add(lid);
+            if (keeperParsed && !keeperParsed.labelIds.includes(lid)) {
+              keeperParsed.labelIds.push(lid);
+            }
+          }
+        }
+      }
+
+      if (imapMsg?.folder && imapMsg.uid != null) {
+        suppressedEntries.push({
+          imapFolder: imapMsg.folder,
+          imapUid: imapMsg.uid,
+          keeperThreadId: keeper.threadId,
+          rfcMessageId: norm,
+          messageDate: parsed.date,
+        });
+      }
+
+      parsedMap.delete(t.id);
+      imapMsgMap.delete(t.id);
+    } else {
+      batchKeeperByRfcId.set(norm, {
+        id: parsed.id,
+        threadId: keeper?.threadId ?? null,
+        rawRfcKey: t.messageId,
+      });
+    }
+  }
+
+  if (typeof mergeFolderLabelsOntoThread === "function") {
+    for (const [threadId, labelSet] of dbLabelsToMerge.entries()) {
+      await mergeFolderLabelsOntoThread(accountId, threadId, [...labelSet]);
+    }
+  }
+
+  if (suppressedEntries.length > 0 && typeof recordSuppressedImapUids === "function") {
+    await recordSuppressedImapUids(accountId, suppressedEntries);
+  }
+
+  return suppressedIds.size > 0
+    ? threadables.filter((t) => !suppressedIds.has(t.id))
+    : threadables;
+}
+
 // ---------------------------------------------------------------------------
 // Initial sync
 // ---------------------------------------------------------------------------
@@ -781,6 +939,10 @@ export async function imapInitialSync(
 
   const allThreadable: ThreadableMessage[] = [];
   const allMeta = new Map<string, MessageMeta>();
+  const initialActiveByRfcId = new Map<
+    string,
+    { id: string; threadId: string | null; rawRfcKey: string }
+  >();
 
   // Track RFC Message-ID → all label IDs from every folder copy.
   // This ensures labels aren't lost when the threading algorithm deduplicates
@@ -889,6 +1051,9 @@ export async function imapInitialSync(
           !savedState ||
           savedState.uidvalidity === null ||
           savedState.uidvalidity === uidvalidity;
+        if (!uidvalidityUnchanged && typeof clearSuppressedImapUidsForFolder === "function") {
+          await clearSuppressedImapUidsForFolder(accountId, folder.raw_path);
+        }
         const existingUids =
           uidvalidityUnchanged && typeof getSyncedImapUidsForFolder === "function"
             ? await getSyncedImapUidsForFolder(accountId, folder.raw_path)
@@ -977,11 +1142,92 @@ export async function imapInitialSync(
           chunkParsed.push({ parsed, msg, threadable });
         }
 
-        // Write entire chunk to DB in a single transaction
-        if (chunkParsed.length > 0) {
+        // Suppress cross-folder duplicates against existing SQLite copies or earlier folders
+        // in this initial sync pass before writing chunk messages to SQLite.
+        const neededDbRfcIds: string[] = [];
+        for (const { parsed, msg, threadable } of chunkParsed) {
+          if (getMessageThreadScope(parsed.labelIds) !== "active") continue;
+          const norm = normalizeRfcMessageId(msg.message_id ?? threadable.messageId);
+          if (norm && !initialActiveByRfcId.has(norm)) {
+            neededDbRfcIds.push(norm);
+          }
+        }
+        if (neededDbRfcIds.length > 0 && typeof findActiveServerMessagesByRfcIds === "function") {
+          const dbKeepers = await findActiveServerMessagesByRfcIds(accountId, neededDbRfcIds);
+          for (const [norm, ref] of dbKeepers.entries()) {
+            if (!initialActiveByRfcId.has(norm)) {
+              initialActiveByRfcId.set(norm, {
+                id: ref.id,
+                threadId: ref.threadId,
+                rawRfcKey: ref.rfcMessageId,
+              });
+            }
+          }
+        }
+
+        const chunkToStore: typeof chunkParsed = [];
+        const chunkSuppressed: SuppressedImapUidEntry[] = [];
+        const chunkDbLabelsToMerge = new Map<string, Set<string>>();
+
+        for (const item of chunkParsed) {
+          const { parsed, msg, threadable } = item;
+          if (getMessageThreadScope(parsed.labelIds) === "active") {
+            const norm = normalizeRfcMessageId(msg.message_id ?? threadable.messageId);
+            if (norm) {
+              const keeper = initialActiveByRfcId.get(norm);
+              if (keeper && keeper.id !== parsed.id) {
+                if (keeper.threadId) {
+                  let labelSet = chunkDbLabelsToMerge.get(keeper.threadId);
+                  if (!labelSet) {
+                    labelSet = new Set();
+                    chunkDbLabelsToMerge.set(keeper.threadId, labelSet);
+                  }
+                  for (const lid of parsed.labelIds) {
+                    if (!SKIPPED_SUPPRESSED_COPY_LABELS.has(lid)) labelSet.add(lid);
+                  }
+                } else {
+                  let rfcLabels = labelsByRfcId.get(keeper.rawRfcKey);
+                  if (!rfcLabels) {
+                    rfcLabels = new Set();
+                    labelsByRfcId.set(keeper.rawRfcKey, rfcLabels);
+                  }
+                  const keeperMeta = allMeta.get(keeper.id);
+                  for (const lid of parsed.labelIds) {
+                    if (!SKIPPED_SUPPRESSED_COPY_LABELS.has(lid)) {
+                      rfcLabels.add(lid);
+                      if (keeperMeta && !keeperMeta.labelIds.includes(lid)) {
+                        keeperMeta.labelIds.push(lid);
+                      }
+                    }
+                  }
+                }
+
+                chunkSuppressed.push({
+                  imapFolder: msg.folder,
+                  imapUid: msg.uid,
+                  keeperThreadId: keeper.threadId,
+                  rfcMessageId: norm,
+                  messageDate: parsed.date,
+                });
+                syncedEmails++;
+                continue;
+              } else {
+                initialActiveByRfcId.set(norm, {
+                  id: parsed.id,
+                  threadId: keeper?.threadId ?? null,
+                  rawRfcKey: threadable.messageId,
+                });
+              }
+            }
+          }
+          chunkToStore.push(item);
+        }
+
+        // Write non-duplicate chunk messages to DB in a single transaction
+        if (chunkToStore.length > 0 || chunkSuppressed.length > 0) {
           let chunkIdx = 0;
           await withTransaction(async () => {
-            for (const { parsed, msg } of chunkParsed) {
+            for (const { parsed, msg } of chunkToStore) {
               let preservedDate: number | null = null;
               if (msg.message_id && typeof deleteMovedPlaceholdersByMessageId === "function") {
                 preservedDate =
@@ -1063,11 +1309,20 @@ export async function imapInitialSync(
                 });
               }
             }
+
+            if (typeof mergeFolderLabelsOntoThread === "function") {
+              for (const [threadId, labelSet] of chunkDbLabelsToMerge.entries()) {
+                await mergeFolderLabelsOntoThread(accountId, threadId, [...labelSet]);
+              }
+            }
+            if (chunkSuppressed.length > 0 && typeof recordSuppressedImapUids === "function") {
+              await recordSuppressedImapUids(accountId, chunkSuppressed);
+            }
           });
         }
 
         // Keep only lightweight data in memory for threading
-        for (const { parsed, threadable } of chunkParsed) {
+        for (const { parsed, threadable } of chunkToStore) {
           const meta: MessageMeta = {
             id: parsed.id,
             rfcMessageId: threadable.messageId,
@@ -1096,11 +1351,11 @@ export async function imapInitialSync(
           }
         }
 
-        folderStoredCount += chunkParsed.length;
-        storedCount += chunkParsed.length;
+        folderStoredCount += chunkToStore.length;
+        storedCount += chunkToStore.length;
 
         // Stream newest emails into the UI immediately while older chunks keep downloading
-        if (chunkParsed.length > 0 && typeof window !== "undefined") {
+        if ((chunkToStore.length > 0 || chunkSuppressed.length > 0) && typeof window !== "undefined") {
           const now = Date.now();
           if (lastUiRefreshAt === 0 || now - lastUiRefreshAt >= 2500) {
             lastUiRefreshAt = now;
@@ -1242,6 +1497,9 @@ export async function imapInitialSync(
         // Batch-update thread IDs for all messages in this thread
         const messageIds = messages.map((m) => m.id);
         await updateMessageThreadIds(accountId, messageIds, group.threadId);
+        if (typeof recomputeThreadStats === "function") {
+          await recomputeThreadStats(accountId, group.threadId);
+        }
       }
     });
 
@@ -1490,6 +1748,9 @@ export async function imapDeltaSync(
             `(was ${savedState.uidvalidity}, now ${deltaResult.uidvalidity}). ` +
             `Doing full resync of this folder.`,
           );
+          if (typeof clearSuppressedImapUidsForFolder === "function") {
+            await clearSuppressedImapUidsForFolder(accountId, folder.raw_path);
+          }
           const searchResult = await imapSearchFolder(config, folder.raw_path, sinceDate);
           if (searchResult.uids.length === 0) {
             await upsertFolderSyncState({
@@ -1620,6 +1881,10 @@ export async function imapDeltaSync(
   }
 
   if (allThreadable.length === 0) {
+    const healed = await healExistingImapThreadsInDb(accountId);
+    if (healed > 0) {
+      await updateAccountSyncState(accountId, `imap-synced-${Date.now()}`);
+    }
     await closeImapPoolSession(config);
     return { messages: [] };
   }
@@ -1639,9 +1904,25 @@ export async function imapDeltaSync(
     }
   }
 
-  // Thread the new messages (isolating TRASH and SPAM from active threads)
-  const threadGroups = buildScopedThreads(
+  const dedupedThreadable = await suppressCrossFolderDuplicatesForBatch(
+    accountId,
     allThreadable,
+    allParsed,
+    allImapMsgs,
+    labelsByRfcId,
+  );
+
+  // Thread the new messages (isolating TRASH and SPAM from active threads)
+  // and reconcile against existing DB messages/threads so replies merge cleanly.
+  const rawThreadGroups = buildScopedThreads(
+    dedupedThreadable,
+    (id) => allParsed.get(id)?.labelIds ?? [],
+  );
+  const deltaThreadableById = new Map(dedupedThreadable.map((t) => [t.id, t]));
+  const threadGroups = await reconcileScopedThreadGroupsWithDb(
+    accountId,
+    rawThreadGroups,
+    (id) => deltaThreadableById.get(id),
     (id) => allParsed.get(id)?.labelIds ?? [],
   );
 
@@ -1664,6 +1945,7 @@ export async function imapDeltaSync(
     },
   );
   await deleteEmptyThreadsForAccount(accountId);
+  await healExistingImapThreadsInDb(accountId);
 
   const deltaAttMsgIds = storedMessages.filter((m) => m.attachments.length > 0).map((m) => m.id);
   if (deltaAttMsgIds.length > 0) {
@@ -1810,6 +2092,9 @@ export async function imapSyncPeriod(
         !savedState ||
         savedState.uidvalidity === null ||
         savedState.uidvalidity === searchResult.folder_status.uidvalidity;
+      if (!uidvalidityUnchanged && typeof clearSuppressedImapUidsForFolder === "function") {
+        await clearSuppressedImapUidsForFolder(accountId, folder.raw_path);
+      }
 
       const syncedUids =
         uidvalidityUnchanged && typeof getSyncedImapUidsForFolder === "function"
@@ -1817,9 +2102,15 @@ export async function imapSyncPeriod(
           : [];
       const syncedSet = new Set(syncedUids);
 
+      const suppressedUids =
+        uidvalidityUnchanged && typeof getSuppressedImapUidsForFolder === "function"
+          ? await getSuppressedImapUidsForFolder(accountId, folder.raw_path)
+          : [];
+      const suppressedSet = new Set(suppressedUids);
+
       const descUids = [...searchResult.uids].reverse();
       const missingUids = descUids.filter((uid) => !syncedSet.has(uid));
-      const existingUids = descUids.filter((uid) => syncedSet.has(uid));
+      const existingUids = descUids.filter((uid) => syncedSet.has(uid) && !suppressedSet.has(uid));
 
       if (missingUids.length > 0) {
         missingTasks.push({ folder, labelId: folderMapping.labelId, uids: missingUids });
@@ -1896,8 +2187,22 @@ export async function imapSyncPeriod(
       }
 
       if (passThreadable.length > 0 && !signal?.aborted) {
-        const threadGroups = buildScopedThreads(
+        const dedupedPassThreadable = await suppressCrossFolderDuplicatesForBatch(
+          accountId,
           passThreadable,
+          passParsed,
+          passImapMsgs,
+          passLabelsByRfcId,
+        );
+        const rawThreadGroups = buildScopedThreads(
+          dedupedPassThreadable,
+          (id) => passParsed.get(id)?.labelIds ?? [],
+        );
+        const passThreadableById = new Map(dedupedPassThreadable.map((t) => [t.id, t]));
+        const threadGroups = await reconcileScopedThreadGroupsWithDb(
+          accountId,
+          rawThreadGroups,
+          (id) => passThreadableById.get(id),
           (id) => passParsed.get(id)?.labelIds ?? [],
         );
         const stored = await storeThreadsAndMessages(
@@ -1931,6 +2236,7 @@ export async function imapSyncPeriod(
     await runTasksPass(missingTasks);
     if (missingTasks.length > 0) {
       await deleteEmptyThreadsForAccount(accountId);
+      await healExistingImapThreadsInDb(accountId);
       if (typeof window !== "undefined") {
         window.dispatchEvent(new Event("velo-sync-done"));
         window.dispatchEvent(new Event("velo-counts-changed"));
@@ -1942,6 +2248,7 @@ export async function imapSyncPeriod(
       await runTasksPass(existingTasks);
       if (existingTasks.length > 0) {
         await deleteEmptyThreadsForAccount(accountId);
+        await healExistingImapThreadsInDb(accountId);
       }
     }
   } finally {
@@ -1992,6 +2299,9 @@ export async function imapSyncFolderMissing(
       !savedState ||
       savedState.uidvalidity === null ||
       savedState.uidvalidity === searchResult.folder_status.uidvalidity;
+    if (!uidvalidityUnchanged && typeof clearSuppressedImapUidsForFolder === "function") {
+      await clearSuppressedImapUidsForFolder(accountId, folderRawPath);
+    }
 
     const syncedUids =
       uidvalidityUnchanged && typeof getSyncedImapUidsForFolder === "function"
@@ -2057,8 +2367,22 @@ export async function imapSyncFolderMissing(
     }
 
     if (passThreadable.length > 0 && !signal?.aborted) {
-      const threadGroups = buildScopedThreads(
+      const dedupedMissingThreadable = await suppressCrossFolderDuplicatesForBatch(
+        accountId,
         passThreadable,
+        passParsed,
+        passImapMsgs,
+        passLabelsByRfcId,
+      );
+      const rawThreadGroups = buildScopedThreads(
+        dedupedMissingThreadable,
+        (id) => passParsed.get(id)?.labelIds ?? [],
+      );
+      const passThreadableById = new Map(dedupedMissingThreadable.map((t) => [t.id, t]));
+      const threadGroups = await reconcileScopedThreadGroupsWithDb(
+        accountId,
+        rawThreadGroups,
+        (id) => passThreadableById.get(id),
         (id) => passParsed.get(id)?.labelIds ?? [],
       );
       const storedMissing = await storeThreadsAndMessages(
@@ -2083,6 +2407,7 @@ export async function imapSyncFolderMissing(
         await cacheSyncedImapAttachments(accountId, missingAttMsgIds);
       }
       await deleteEmptyThreadsForAccount(accountId);
+      await healExistingImapThreadsInDb(accountId);
       if (typeof window !== "undefined") {
         window.dispatchEvent(new Event("velo-sync-done"));
         window.dispatchEvent(new Event("velo-counts-changed"));

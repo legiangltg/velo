@@ -18,6 +18,30 @@ export interface Thread {
   pickedMessageId?: string | null;
 }
 
+export interface MergeSessionThread {
+  id: string;
+  subject: string | null;
+  fromName: string | null;
+  fromAddress: string | null;
+  messageCount: number;
+}
+
+export interface MergeSession {
+  accountId: string;
+  target: MergeSessionThread;
+  sources: MergeSessionThread[];
+}
+
+function toMergeSummary(thread: Thread | MergeSessionThread): MergeSessionThread {
+  return {
+    id: thread.id,
+    subject: thread.subject,
+    fromName: thread.fromName,
+    fromAddress: thread.fromAddress,
+    messageCount: thread.messageCount,
+  };
+}
+
 interface ThreadState {
   threads: Thread[];
   threadMap: Map<string, Thread>;
@@ -28,6 +52,7 @@ interface ThreadState {
   searchThreadIds: Set<string> | null; // null = no active search
   searchMessageIds: Map<string, string> | null;
   targetMessage: { threadId: string; messageId: string } | null;
+  mergeSession: MergeSession | null;
   setThreads: (threads: Thread[]) => void;
   selectThread: (id: string | null) => void;
   setTargetMessage: (threadId: string, messageId: string | null) => void;
@@ -42,6 +67,11 @@ interface ThreadState {
   removeThreads: (ids: string[]) => void;
   setSearch: (query: string, threadIds: Set<string> | null, messageIds?: Map<string, string> | null) => void;
   clearSearch: () => void;
+  startMergeSession: (accountId: string, target: Thread | MergeSessionThread) => void;
+  addMergeSources: (accountId: string, threads: (Thread | MergeSessionThread)[]) => void;
+  removeMergeSource: (threadId: string) => void;
+  toggleMergeSource: (accountId: string, thread: Thread | MergeSessionThread) => void;
+  clearMergeSession: () => void;
 }
 
 export const useThreadStore = create<ThreadState>((set, get) => ({
@@ -54,6 +84,7 @@ export const useThreadStore = create<ThreadState>((set, get) => ({
   searchThreadIds: null,
   searchMessageIds: null,
   targetMessage: null,
+  mergeSession: null,
 
   setThreads: (threads) => set({ threads, threadMap: new Map(threads.map((t) => [t.id, t])) }),
   selectThread: (selectedThreadId) => set({ selectedThreadId, selectedThreadIds: new Set() }),
@@ -143,4 +174,66 @@ export const useThreadStore = create<ThreadState>((set, get) => ({
   setSearch: (query, threadIds, messageIds = null) =>
     set({ searchQuery: query, searchThreadIds: threadIds, searchMessageIds: messageIds }),
   clearSearch: () => set({ searchQuery: "", searchThreadIds: null, searchMessageIds: null }),
+  startMergeSession: (accountId, target) =>
+    set((state) => {
+      const targetSummary = toMergeSummary(target);
+      const prevSources =
+        state.mergeSession?.accountId === accountId
+          ? state.mergeSession.sources.filter((s) => s.id !== targetSummary.id)
+          : [];
+      return {
+        mergeSession: {
+          accountId,
+          target: targetSummary,
+          sources: prevSources,
+        },
+        selectedThreadIds: new Set(),
+      };
+    }),
+  addMergeSources: (accountId, items) =>
+    set((state) => {
+      if (!state.mergeSession || state.mergeSession.accountId !== accountId) {
+        return state;
+      }
+      const existingIds = new Set(state.mergeSession.sources.map((s) => s.id));
+      const nextSources = [...state.mergeSession.sources];
+      for (const item of items) {
+        if (item.id === state.mergeSession.target.id || existingIds.has(item.id)) continue;
+        existingIds.add(item.id);
+        nextSources.push(toMergeSummary(item));
+      }
+      return {
+        mergeSession: {
+          ...state.mergeSession,
+          sources: nextSources,
+        },
+        selectedThreadIds: new Set(),
+      };
+    }),
+  removeMergeSource: (threadId) =>
+    set((state) => {
+      if (!state.mergeSession) return state;
+      return {
+        mergeSession: {
+          ...state.mergeSession,
+          sources: state.mergeSession.sources.filter((s) => s.id !== threadId),
+        },
+      };
+    }),
+  toggleMergeSource: (accountId, item) =>
+    set((state) => {
+      if (!state.mergeSession || state.mergeSession.accountId !== accountId) return state;
+      if (item.id === state.mergeSession.target.id) return state;
+      const exists = state.mergeSession.sources.some((s) => s.id === item.id);
+      const nextSources = exists
+        ? state.mergeSession.sources.filter((s) => s.id !== item.id)
+        : [...state.mergeSession.sources, toMergeSummary(item)];
+      return {
+        mergeSession: {
+          ...state.mergeSession,
+          sources: nextSources,
+        },
+      };
+    }),
+  clearMergeSession: () => set({ mergeSession: null }),
 }));

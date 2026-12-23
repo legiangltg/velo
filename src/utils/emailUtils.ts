@@ -122,3 +122,52 @@ export function excludeSelfFromAddressArray(
     return Boolean(addr) && !selfSet.has(addr);
   });
 }
+
+export interface RelatedContactTarget {
+  email: string | null;
+  name: string | null;
+}
+
+/**
+ * Resolve the primary external contact for a message inside a thread.
+ * When the message was sent by the current account (`selfEmail`), picks the
+ * first non-self recipient from To / Cc / Bcc / Reply-To so the ContactSidebar
+ * shows the related counterparty instead of the user's own account.
+ */
+export function resolveRelatedContactForMessage(
+  msg: {
+    from_address?: string | null;
+    from_name?: string | null;
+    to_addresses?: string | null;
+    cc_addresses?: string | null;
+    bcc_addresses?: string | null;
+    reply_to?: string | null;
+  } | null | undefined,
+  selfEmail?: string | null,
+): RelatedContactTarget {
+  if (!msg) return { email: null, name: null };
+
+  const selfNormalized = selfEmail ? extractEmailAddress(selfEmail) : "";
+  const fromAddr = msg.from_address ? extractEmailAddress(msg.from_address) : "";
+  const isFromSelf = Boolean(selfNormalized && fromAddr && fromAddr === selfNormalized);
+
+  if (!isFromSelf && msg.from_address) {
+    return { email: msg.from_address, name: msg.from_name ?? null };
+  }
+
+  for (const field of [msg.to_addresses, msg.cc_addresses, msg.bcc_addresses, msg.reply_to]) {
+    for (const raw of splitAddressList(field)) {
+      const addr = extractEmailAddress(raw);
+      if (!addr) continue;
+      if (selfNormalized && addr === selfNormalized) continue;
+      const angleMatch = /^(.*?)\s*<[^<>]+>$/.exec(raw.trim());
+      const displayName = angleMatch?.[1]?.replace(/^"|"$/g, "").trim() || null;
+      return { email: addr, name: displayName };
+    }
+  }
+
+  return {
+    email: msg.from_address ?? null,
+    name: msg.from_name ?? null,
+  };
+}

@@ -1,20 +1,16 @@
-import { useEffect, useState, useCallback, useRef } from "react";
+import { useEffect, useState, useCallback, useRef, lazy, Suspense } from "react";
 import { Outlet } from "@tanstack/react-router";
 import { Sidebar } from "./components/layout/Sidebar";
-import { AddAccount } from "./components/accounts/AddAccount";
-import { Composer } from "./components/composer/Composer";
 import { UndoSendToast } from "./components/composer/UndoSendToast";
-import { CommandPalette } from "./components/search/CommandPalette";
-import { ShortcutsHelp } from "./components/search/ShortcutsHelp";
-import { AskInbox } from "./components/search/AskInbox";
 import { SelectionTranslator } from "./components/ai/SelectionTranslator";
 import { GroupedDeleteConfirmHost } from "./components/ui/GroupedDeleteConfirmHost";
 import { useUIStore } from "./stores/uiStore";
-import { useAccountStore } from "./stores/accountStore";
+import { useAccountStore, sortAccountsByOrder } from "./stores/accountStore";
+import { useComposerStore } from "./stores/composerStore";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
-import { runMigrations } from "./services/db/migrations";
+import { runMigrations, runStartupMaintenance } from "./services/db/migrations";
 import { getAllAccounts } from "./services/db/accounts";
-import { getSetting, setSetting } from "./services/db/settings";
+import { getAllSettings, getSetting, setSetting } from "./services/db/settings";
 import {
   startBackgroundSync,
   stopBackgroundSync,
@@ -76,8 +72,19 @@ import { AppLockScreen } from "./components/security/AppLockScreen";
 import {
   getAppLockConfig,
   shouldLockAfterHidden,
+  DEFAULT_APP_LOCK_TIMEOUT_MINUTES,
+  SETTING_APP_LOCK_ENABLED,
+  SETTING_APP_LOCK_PIN_HASH,
+  SETTING_APP_LOCK_WINDOWS_HELLO,
+  SETTING_APP_LOCK_TIMEOUT_MINUTES,
   type AppLockConfig,
 } from "./services/security/appLock";
+
+const AddAccount = lazy(() => import("./components/accounts/AddAccount").then((m) => ({ default: m.AddAccount })));
+const Composer = lazy(() => import("./components/composer/Composer").then((m) => ({ default: m.Composer })));
+const CommandPalette = lazy(() => import("./components/search/CommandPalette").then((m) => ({ default: m.CommandPalette })));
+const ShortcutsHelp = lazy(() => import("./components/search/ShortcutsHelp").then((m) => ({ default: m.ShortcutsHelp })));
+const AskInbox = lazy(() => import("./components/search/AskInbox").then((m) => ({ default: m.AskInbox })));
 import { formatSyncError } from "./utils/networkErrors";
 import { getThemeById, COLOR_THEMES } from "./constants/themes";
 import type { ColorThemeId } from "./constants/themes";
@@ -109,6 +116,8 @@ export default function App() {
   const colorTheme = useUIStore((s) => s.colorTheme);
   const reduceMotion = useUIStore((s) => s.reduceMotion);
   const sidebarCollapsed = useUIStore((s) => s.sidebarCollapsed);
+  const isComposerOpen = useComposerStore((s) => s.isOpen);
+  const [composerMounted, setComposerMounted] = useState(false);
   const [showAddAccount, setShowAddAccount] = useState(false);
   const [initialized, setInitialized] = useState(false);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
@@ -126,6 +135,10 @@ export default function App() {
 
   // Register global keyboard shortcuts
   useKeyboardShortcuts();
+
+  useEffect(() => {
+    if (isComposerOpen) setComposerMounted(true);
+  }, [isComposerOpen]);
 
   // Network status detection & manual offline toggle orchestration
   useEffect(() => {
@@ -161,10 +174,18 @@ export default function App() {
   }, []);
 
   // Suppress default browser context menu globally (Tauri app should feel native)
-  // Elements with data-native-context-menu opt out so the browser menu is available
+  // Elements with data-native-context-menu or editable inputs/editors opt out so Cut/Copy/Paste works
   useEffect(() => {
     const handler = (e: MouseEvent) => {
-      if ((e.target as HTMLElement).closest?.("[data-native-context-menu]")) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.isContentEditable ||
+        target?.closest?.(
+          '[data-native-context-menu], input, textarea, [contenteditable="true"], [contenteditable=""]',
+        )
+      ) {
+        return;
+      }
       e.preventDefault();
     };
     document.addEventListener("contextmenu", handler);
@@ -207,119 +228,105 @@ export default function App() {
     return () => { unlisten?.(); };
   }, []);
 
-  // Initialize database, load accounts, start sync
+  // Initialize database, load accounts, show window immediately, then start background services
   useEffect(() => {
+    let cancelled = false;
+
     async function init() {
+      let activeIds: string[] = [];
+      let gmailAccountIds: string[] = [];
+
       try {
         await runMigrations();
 
+        const [settings, dbAccounts] = await Promise.all([
+          getAllSettings(),
+          getAllAccounts(),
+        ]);
+
         const ui = useUIStore.getState();
 
-        // Restore persisted manual offline mode before starting sync
-        const savedOffline = await getSetting("offline_mode");
-        if (savedOffline === "true") {
+        if (settings["offline_mode"] === "true") {
           ui.setManualOffline(true);
         }
 
-        // Restore persisted theme
-        const savedTheme = await getSetting("theme");
+        const savedTheme = settings["theme"];
         if (savedTheme === "light" || savedTheme === "dark" || savedTheme === "system") {
           ui.setTheme(savedTheme);
         }
 
-        // Restore persisted sidebar state
-        const savedSidebar = await getSetting("sidebar_collapsed");
-        if (savedSidebar === "true") {
+        if (settings["sidebar_collapsed"] === "true") {
           ui.setSidebarCollapsed(true);
         }
 
-        // Restore contact sidebar visibility
-        const savedContactSidebar = await getSetting("contact_sidebar_visible");
-        if (savedContactSidebar === "false") {
+        if (settings["contact_sidebar_visible"] === "false") {
           ui.setContactSidebarVisible(false);
         }
 
-        // Restore reading pane position
-        const savedPanePos = await getSetting("reading_pane_position");
+        const savedPanePos = settings["reading_pane_position"];
         if (savedPanePos === "right" || savedPanePos === "bottom" || savedPanePos === "hidden") {
           ui.setReadingPanePosition(savedPanePos);
         }
 
-        // Restore read filter
-        const savedReadFilter = await getSetting("read_filter");
+        const savedReadFilter = settings["read_filter"];
         if (savedReadFilter === "all" || savedReadFilter === "read" || savedReadFilter === "unread") {
           ui.setReadFilter(savedReadFilter);
         }
 
-        // Restore email list width
-        const savedListWidth = await getSetting("email_list_width");
+        const savedListWidth = settings["email_list_width"];
         if (savedListWidth) {
           const w = parseInt(savedListWidth, 10);
           if (w >= 240 && w <= 800) ui.setEmailListWidth(w);
         }
 
-        // Restore email density
-        const savedDensity = await getSetting("email_density");
+        const savedDensity = settings["email_density"];
         if (savedDensity === "compact" || savedDensity === "default" || savedDensity === "spacious") {
           ui.setEmailDensity(savedDensity);
         }
 
-        // Restore default reply mode
-        const savedReplyMode = await getSetting("default_reply_mode");
+        const savedReplyMode = settings["default_reply_mode"];
         if (savedReplyMode === "reply" || savedReplyMode === "replyAll") {
           ui.setDefaultReplyMode(savedReplyMode);
         }
 
-        // Restore mark-as-read behavior
-        const savedMarkRead = await getSetting("mark_as_read_behavior");
+        const savedMarkRead = settings["mark_as_read_behavior"];
         if (savedMarkRead === "instant" || savedMarkRead === "2s" || savedMarkRead === "manual") {
           ui.setMarkAsReadBehavior(savedMarkRead);
         }
 
-        // Restore send and archive
-        const savedSendArchive = await getSetting("send_and_archive");
-        if (savedSendArchive === "true") {
+        if (settings["send_and_archive"] === "true") {
           ui.setSendAndArchive(true);
         }
 
-        // Restore font scale
-        const savedFontScale = await getSetting("font_size");
+        const savedFontScale = settings["font_size"];
         if (savedFontScale === "small" || savedFontScale === "default" || savedFontScale === "large" || savedFontScale === "xlarge") {
           ui.setFontScale(savedFontScale);
         }
 
-        // Restore color theme
-        const savedColorTheme = await getSetting("color_theme");
+        const savedColorTheme = settings["color_theme"];
         if (savedColorTheme && COLOR_THEMES.some((t) => t.id === savedColorTheme)) {
           ui.setColorTheme(savedColorTheme as ColorThemeId);
         }
 
-        // Restore UI language
-        const savedLanguage = await getSetting("language");
+        const savedLanguage = settings["language"];
         if (savedLanguage === "en" || savedLanguage === "vi") {
           ui.setLanguage(savedLanguage);
         }
 
-        // Restore inbox view mode
-        const savedViewMode = await getSetting("inbox_view_mode");
+        const savedViewMode = settings["inbox_view_mode"];
         if (savedViewMode === "unified" || savedViewMode === "split") {
           ui.setInboxViewMode(savedViewMode);
         }
 
-        // Restore reduce motion preference
-        const savedReduceMotion = await getSetting("reduce_motion");
-        if (savedReduceMotion === "true") {
+        if (settings["reduce_motion"] === "true") {
           ui.setReduceMotion(true);
         }
 
-        // Restore task sidebar visibility
-        const savedTaskSidebar = await getSetting("task_sidebar_visible");
-        if (savedTaskSidebar === "true") {
+        if (settings["task_sidebar_visible"] === "true") {
           ui.setTaskSidebarVisible(true);
         }
 
-        // Restore sidebar nav config
-        const savedNavConfig = await getSetting("sidebar_nav_config");
+        const savedNavConfig = settings["sidebar_nav_config"];
         if (savedNavConfig) {
           try {
             const parsed = JSON.parse(savedNavConfig);
@@ -327,18 +334,22 @@ export default function App() {
           } catch { /* ignore malformed JSON */ }
         }
 
-        // Load custom keyboard shortcuts
-        await useShortcutStore.getState().loadKeyMap();
-
-        // Check App Lock setting on startup
-        const lockCfg = await getAppLockConfig();
+        const pinHashRaw = settings[SETTING_APP_LOCK_PIN_HASH] ?? null;
+        const hasPin = Boolean(pinHashRaw && pinHashRaw.includes(":"));
+        const timeoutRaw = settings[SETTING_APP_LOCK_TIMEOUT_MINUTES];
+        const parsedTimeout = timeoutRaw !== undefined ? Number(timeoutRaw) : DEFAULT_APP_LOCK_TIMEOUT_MINUTES;
+        const lockCfg: AppLockConfig = {
+          enabled: settings[SETTING_APP_LOCK_ENABLED] === "true" && hasPin,
+          hasPin,
+          windowsHelloEnabled: settings[SETTING_APP_LOCK_WINDOWS_HELLO] === "true",
+          timeoutMinutes: Number.isFinite(parsedTimeout) ? parsedTimeout : DEFAULT_APP_LOCK_TIMEOUT_MINUTES,
+        };
         appLockConfigRef.current = lockCfg;
         setAppLockConfig(lockCfg);
         if (lockCfg.enabled && lockCfg.hasPin) {
           setIsAppLocked(true);
         }
 
-        const dbAccounts = await getAllAccounts();
         const mapped = dbAccounts.map((a) => ({
           id: a.id,
           email: a.email,
@@ -347,72 +358,83 @@ export default function App() {
           isActive: a.is_active === 1,
           provider: a.provider,
         }));
-        const [savedAccountId, savedTabOrder] = await Promise.all([
-          getSetting("active_account_id"),
-          getSetting("account_tab_order"),
-        ]);
-        const { sortAccountsByOrder } = await import("./stores/accountStore");
-        useAccountStore.getState().setAccounts(sortAccountsByOrder(mapped, savedTabOrder), savedAccountId);
+        useAccountStore
+          .getState()
+          .setAccounts(
+            sortAccountsByOrder(mapped, settings["account_tab_order"] ?? null),
+            settings["active_account_id"] ?? null,
+          );
 
-        // Initialize Gmail clients for existing accounts
-        await initializeClients();
-
-        // Fetch send-as aliases for each active email account (skip CalDAV-only)
-        const activeIds = mapped.filter((a) => a.isActive).map((a) => a.id);
-        const emailAccountIds = mapped.filter((a) => a.isActive && a.provider !== "caldav").map((a) => a.id);
-        for (const accountId of emailAccountIds) {
-          try {
-            const client = await getGmailClient(accountId);
-            await fetchSendAsAliases(client, accountId);
-          } catch (err) {
-            console.warn(`Failed to fetch send-as aliases for ${accountId}:`, err);
-          }
-        }
-
-        // Start background sync for active accounts (only when online)
-        if (activeIds.length > 0 && useUIStore.getState().isOnline) {
-          startBackgroundSync(activeIds);
-        }
-
-        // Start snooze, scheduled send, follow-up, bundle, and queue checkers
-        startSnoozeChecker();
-        startScheduledSendChecker();
-        startFollowUpChecker();
-        startBundleChecker();
-        startQueueProcessor();
-        startPreCacheManager();
-
-        // Initialize notifications
-        await initNotifications();
-
-        // Initialize global compose shortcut
-        await initGlobalShortcut();
-
-        // Initialize deep link handler
-        deepLinkCleanupRef.current = await initDeepLinkHandler();
-
-        // Initial badge count
-        await updateBadgeCount();
-
-        // Load initial task count
-        const activeAcct = useAccountStore.getState().activeAccountId;
-        if (activeAcct) {
-          const count = await getIncompleteTaskCount(activeAcct);
-          useTaskStore.getState().setIncompleteCount(count);
-        }
-
-        // Start auto-update checker
-        startUpdateChecker();
+        activeIds = mapped.filter((a) => a.isActive).map((a) => a.id);
+        gmailAccountIds = mapped
+          .filter((a) => a.isActive && a.provider !== "caldav" && a.provider !== "imap")
+          .map((a) => a.id);
       } catch (err) {
         console.error("Failed to initialize:", err);
       }
+
+      if (cancelled) return;
+
+      // Render main UI and close splashscreen immediately without waiting on network or background workers
       setInitialized(true);
       invoke("close_splashscreen").catch(() => { });
+
+      // Run DB maintenance, network-dependent services, and background workers asynchronously after UI is visible
+      void (async () => {
+        try {
+          void runStartupMaintenance().catch((err) => {
+            console.warn("Background startup maintenance failed:", err);
+          });
+
+          startSnoozeChecker();
+          startScheduledSendChecker();
+          startFollowUpChecker();
+          startBundleChecker();
+          startQueueProcessor();
+          startPreCacheManager();
+          startUpdateChecker();
+
+          await initializeClients();
+          if (cancelled) return;
+
+          if (activeIds.length > 0 && useUIStore.getState().isOnline) {
+            startBackgroundSync(activeIds);
+          }
+
+          const activeAcct = useAccountStore.getState().activeAccountId;
+          await Promise.allSettled([
+            useShortcutStore.getState().loadKeyMap(),
+            initNotifications(),
+            initGlobalShortcut(),
+            initDeepLinkHandler().then((fn) => {
+              if (!cancelled) deepLinkCleanupRef.current = fn;
+              else fn?.();
+            }),
+            updateBadgeCount(),
+            activeAcct
+              ? getIncompleteTaskCount(activeAcct).then((count) => {
+                if (!cancelled) useTaskStore.getState().setIncompleteCount(count);
+              })
+              : Promise.resolve(),
+            ...gmailAccountIds.map(async (accountId) => {
+              try {
+                const client = await getGmailClient(accountId);
+                await fetchSendAsAliases(client, accountId);
+              } catch (err) {
+                console.warn(`Failed to fetch send-as aliases for ${accountId}:`, err);
+              }
+            }),
+          ]);
+        } catch (err) {
+          console.error("Background startup initialization failed:", err);
+        }
+      })();
     }
 
     init();
 
     return () => {
+      cancelled = true;
       stopBackgroundSync();
       stopSnoozeChecker();
       stopScheduledSendChecker();
@@ -554,10 +576,10 @@ export default function App() {
             const detail =
               progress.total > 0
                 ? translate("syncModal.syncedProgressWithTotal", {
-                    count: syncedCount,
-                    current: progress.current,
-                    total: progress.total,
-                  })
+                  count: syncedCount,
+                  current: progress.current,
+                  total: progress.total,
+                })
                 : translate("syncModal.syncedProgress", { count: syncedCount });
             setAccountSyncStatus(accountId, {
               status: "syncing",
@@ -721,7 +743,6 @@ export default function App() {
       provider: a.provider,
     }));
     const savedTabOrder = await getSetting("account_tab_order");
-    const { sortAccountsByOrder } = await import("./stores/accountStore");
     const sorted = sortAccountsByOrder(mapped, savedTabOrder);
     useAccountStore.getState().setAccounts(sorted, selectedAccountId);
 
@@ -796,33 +817,51 @@ export default function App() {
       </div>
 
       {showAddAccount && (
-        <AddAccount
-          onClose={() => setShowAddAccount(false)}
-          onSuccess={handleAddAccountSuccess}
-        />
+        <Suspense fallback={null}>
+          <AddAccount
+            onClose={() => setShowAddAccount(false)}
+            onSuccess={handleAddAccountSuccess}
+          />
+        </Suspense>
       )}
 
-      <ErrorBoundary name="Composer">
-        <Composer />
-      </ErrorBoundary>
+      {composerMounted && (
+        <ErrorBoundary name="Composer">
+          <Suspense fallback={null}>
+            <Composer />
+          </Suspense>
+        </ErrorBoundary>
+      )}
       <UndoSendToast />
       <UpdateToast />
-      <ErrorBoundary name="CommandPalette">
-        <CommandPalette
-          isOpen={showCommandPalette}
-          onClose={() => setShowCommandPalette(false)}
-        />
-      </ErrorBoundary>
-      <ShortcutsHelp
-        isOpen={showShortcutsHelp}
-        onClose={() => setShowShortcutsHelp(false)}
-      />
-      <ErrorBoundary name="AskInbox">
-        <AskInbox
-          isOpen={showAskInbox}
-          onClose={() => setShowAskInbox(false)}
-        />
-      </ErrorBoundary>
+      {showCommandPalette && (
+        <ErrorBoundary name="CommandPalette">
+          <Suspense fallback={null}>
+            <CommandPalette
+              isOpen={showCommandPalette}
+              onClose={() => setShowCommandPalette(false)}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
+      {showShortcutsHelp && (
+        <Suspense fallback={null}>
+          <ShortcutsHelp
+            isOpen={showShortcutsHelp}
+            onClose={() => setShowShortcutsHelp(false)}
+          />
+        </Suspense>
+      )}
+      {showAskInbox && (
+        <ErrorBoundary name="AskInbox">
+          <Suspense fallback={null}>
+            <AskInbox
+              isOpen={showAskInbox}
+              onClose={() => setShowAskInbox(false)}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
       <ContextMenuPortal />
       <GroupedDeleteConfirmHost />
       <ErrorBoundary name="SelectionTranslator">

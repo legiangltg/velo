@@ -18,6 +18,9 @@ import {
   deleteThreadNote,
   getThreadNotesForThreads,
   getAllNotesForAccount,
+  getMessageNotesForThread,
+  upsertMessageNote,
+  deleteMessageNote,
 } from "./threadNotes";
 
 describe("threadNotes DB service", () => {
@@ -107,6 +110,34 @@ describe("threadNotes DB service", () => {
     expect(mockSelect).toHaveBeenCalledWith(
       expect.stringContaining("ESCAPE '\\'"),
       ["acct-1", "%100\\%\\_approved%"],
+    );
+  });
+
+  it("reads, upserts, and deletes per-message notes in message_notes", async () => {
+    mockSelect.mockResolvedValue([
+      { message_id: "m-1", note: "Note for earlier email" },
+    ]);
+    const map = await getMessageNotesForThread("acct-1", "t-1");
+    expect(map.get("m-1")).toBe("Note for earlier email");
+
+    await upsertMessageNote("acct-1", "m-1", "t-1", "  Earlier email memo  ");
+    expect(mockExecute).toHaveBeenCalledWith(
+      expect.stringContaining("INSERT INTO message_notes"),
+      ["acct-1", "m-1", "t-1", "Earlier email memo", expect.any(Number)],
+    );
+
+    mockExecute.mockClear();
+    await upsertMessageNote("acct-1", "m-1", "t-1", "   ");
+    expect(mockExecute).toHaveBeenCalledWith(
+      "DELETE FROM message_notes WHERE account_id = $1 AND message_id = $2",
+      ["acct-1", "m-1"],
+    );
+
+    mockExecute.mockClear();
+    await deleteMessageNote("acct-1", "m-2");
+    expect(mockExecute).toHaveBeenCalledWith(
+      "DELETE FROM message_notes WHERE account_id = $1 AND message_id = $2",
+      ["acct-1", "m-2"],
     );
   });
 });

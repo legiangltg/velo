@@ -56,8 +56,9 @@ export function normalizeSubject(subject: string | null): string {
       changed = true;
     }
 
-    // Strip leading Re:/Fwd:/Fw: (case-insensitive)
-    const prefixMatch = /^(?:re|fwd|fw)\s*:\s*/i.exec(s);
+    // Strip leading Re:/Fwd:/Fw:/Re[2]: and common localized reply/forward prefixes
+    const prefixMatch =
+      /^(?:(?:re|fwd|fw)(?:\[\d+\])?|aw|sv|trả\s*lời|chuyển\s*tiếp|v\/v)\s*:\s*/i.exec(s);
     if (prefixMatch) {
       s = s.slice(prefixMatch[0].length);
       changed = true;

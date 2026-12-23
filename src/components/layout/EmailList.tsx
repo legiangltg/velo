@@ -9,6 +9,7 @@ import {
   confirmGroupedThreadDelete,
   confirmPermanentThreadDelete,
   hasGroupedThreads,
+  resolveThreadsWithLiveCounts,
 } from "@/stores/confirmDialogStore";
 import { useAccountStore } from "@/stores/accountStore";
 import { useUIStore } from "@/stores/uiStore";
@@ -28,13 +29,14 @@ import { getThreadNotesForThreads } from "@/services/db/threadNotes";
 import { THREAD_NOTE_CHANGED_EVENT } from "@/components/email/ThreadNoteBanner";
 import { getBundleRules, getHeldThreadIds, getBundleSummaries, type DbBundleRule } from "@/services/db/bundleRules";
 import { getGmailClient } from "@/services/gmail/tokenManager";
-import { deleteDraftsForThread } from "@/services/gmail/draftDeletion";
+import { deleteDraftsForThread, deleteDraftsForImapThread } from "@/services/gmail/draftDeletion";
 import {
   archiveThread,
   trashThread,
   untrashThread,
   permanentDeleteThread,
   spamThread,
+  mergeThreads,
 } from "@/services/emailActions";
 import { useLabelStore } from "@/stores/labelStore";
 import { useSmartFolderStore } from "@/stores/smartFolderStore";
@@ -49,7 +51,13 @@ import {
 } from "@/services/db/search";
 import { getSmartFolderSearchQuery, mapSmartFolderRows, type SmartFolderRow } from "@/services/search/smartFolderQuery";
 import { getDb } from "@/services/db/connection";
-import { Archive, Trash2, RotateCcw, RefreshCw, X, Ban, Filter, ChevronRight, Package, FolderSearch, Columns2, Square } from "lucide-react";
+import { Archive, Trash2, RotateCcw, RefreshCw, X, Ban, Filter, ChevronRight, Package, FolderSearch, Columns2, Square, Merge, CopyMinus, Loader2 } from "lucide-react";
+import { Modal } from "../ui/Modal";
+import {
+  scanDuplicateEmails,
+  removeDuplicateEmails,
+  type DuplicateEmailScanResult,
+} from "@/services/db/deduplicateEmails";
 import { openCompareWindow } from "@/utils/compareWindow";
 import {
   triggerSync,
@@ -87,6 +95,10 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
   const threads = useThreadStore((s) => s.threads);
   const selectedThreadId = useSelectedThreadId();
   const selectedThreadIds = useThreadStore((s) => s.selectedThreadIds);
+  const mergeSession = useThreadStore((s) => s.mergeSession);
+  const addMergeSources = useThreadStore((s) => s.addMergeSources);
+  const removeMergeSource = useThreadStore((s) => s.removeMergeSource);
+  const clearMergeSession = useThreadStore((s) => s.clearMergeSession);
   const isLoading = useThreadStore((s) => s.isLoading);
   const setThreads = useThreadStore((s) => s.setThreads);
   const setLoading = useThreadStore((s) => s.setLoading);
@@ -127,6 +139,48 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
   const [isManualSyncing, setIsManualSyncing] = useState(false);
   const [syncModalOpen, setSyncModalOpen] = useState(false);
   const [syncAuditRefreshKey, setSyncAuditRefreshKey] = useState(0);
+  const [dedupeScanning, setDedupeScanning] = useState(false);
+  const [dedupeRemoving, setDedupeRemoving] = useState(false);
+  const [dedupeScanResult, setDedupeScanResult] = useState<DuplicateEmailScanResult | null>(null);
+  const [dedupeNotice, setDedupeNotice] = useState<{ type: "info" | "error"; text: string } | null>(null);
+  const [mergeSubmitting, setMergeSubmitting] = useState(false);
+
+  const activeMergeSession =
+    mergeSession && activeAccountId && mergeSession.accountId === activeAccountId
+      ? mergeSession
+      : null;
+
+  useEffect(() => {
+    if (mergeSession && activeAccountId && mergeSession.accountId !== activeAccountId) {
+      clearMergeSession();
+    }
+  }, [mergeSession, activeAccountId, clearMergeSession]);
+
+  const handleCommitMergeSession = useCallback(async () => {
+    if (!activeAccountId || !activeMergeSession || activeMergeSession.sources.length === 0 || mergeSubmitting) {
+      return;
+    }
+    setMergeSubmitting(true);
+    try {
+      const ids = [
+        activeMergeSession.target.id,
+        ...activeMergeSession.sources.map((s) => s.id),
+      ];
+      const res = await mergeThreads(activeAccountId, ids, activeMergeSession.target.id);
+      if (res.success && res.mergedThreadId) {
+        clearMergeSession();
+        useThreadStore.getState().selectThread(res.mergedThreadId);
+        navigateToThread(res.mergedThreadId);
+      } else {
+        setDedupeNotice({
+          type: "error",
+          text: t("emailList.mergeError", { error: res.error ?? "Unknown error" }),
+        });
+      }
+    } finally {
+      setMergeSubmitting(false);
+    }
+  }, [activeAccountId, activeMergeSession, mergeSubmitting, clearMergeSession, t]);
   const activeAccountSync = useAccountStore((s) =>
     activeAccountId ? s.syncStatusByAccount[activeAccountId] : undefined,
   );
@@ -233,6 +287,48 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
     }
   }, [activeAccountId, isManualSyncing, yearFilter, monthFilter]);
 
+  const handleScanDuplicates = useCallback(async () => {
+    if (!activeAccountId || dedupeScanning || dedupeRemoving) return;
+    setDedupeScanning(true);
+    setDedupeNotice(null);
+    try {
+      const scan = await scanDuplicateEmails(activeAccountId);
+      if (scan.duplicateCount === 0) {
+        setDedupeNotice({ type: "info", text: t("emailList.dedupeNone") });
+      } else {
+        setDedupeScanResult(scan);
+      }
+    } catch (err) {
+      setDedupeNotice({
+        type: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setDedupeScanning(false);
+    }
+  }, [activeAccountId, dedupeScanning, dedupeRemoving, t]);
+
+  const handleConfirmRemoveDuplicates = useCallback(async () => {
+    if (!activeAccountId || dedupeRemoving) return;
+    setDedupeRemoving(true);
+    try {
+      const res = await removeDuplicateEmails(activeAccountId);
+      setDedupeScanResult(null);
+      setDedupeNotice({
+        type: "info",
+        text: t("emailList.dedupeSuccess", { count: res.removedMessages }),
+      });
+    } catch (err) {
+      setDedupeScanResult(null);
+      setDedupeNotice({
+        type: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setDedupeRemoving(false);
+    }
+  }, [activeAccountId, dedupeRemoving, t]);
+
   const handleBulkDelete = async () => {
     if (!activeAccountId || multiSelectCount === 0) return;
     const isTrashView = activeLabel === "trash";
@@ -241,9 +337,22 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
     const targetThreads = ids
       .map((id) => threads.find((t) => t.id === id))
       .filter((t): t is Thread => Boolean(t));
-    if (
-      hasGroupedThreads(targetThreads) &&
-      !(await confirmGroupedThreadDelete(targetThreads, isTrashView || isDraftsView))
+    const resolvedThreads = await resolveThreadsWithLiveCounts(
+      activeAccountId,
+      ids,
+      targetThreads,
+    );
+    if (isTrashView || isDraftsView) {
+      if (
+        !(await confirmPermanentThreadDelete(resolvedThreads, ids.length, {
+          draftsOnly: isDraftsView,
+        }))
+      ) {
+        return;
+      }
+    } else if (
+      hasGroupedThreads(resolvedThreads) &&
+      !(await confirmGroupedThreadDelete(resolvedThreads, false))
     ) {
       return;
     }
@@ -256,7 +365,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
         } else if (isDraftsView) {
           const account = useAccountStore.getState().accounts.find((a) => a.id === activeAccountId);
           if (account?.provider === "imap") {
-            await permanentDeleteThread(activeAccountId, id, []);
+            await deleteDraftsForImapThread(activeAccountId, id);
           } else {
             const client = await getGmailClient(activeAccountId);
             await deleteDraftsForThread(client, activeAccountId, id);
@@ -272,18 +381,38 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
 
   const handleBulkPermanentDelete = async () => {
     if (!activeAccountId || multiSelectCount === 0) return;
+    const isDraftsView = activeLabel === "drafts";
     const ids = [...selectedThreadIds];
     const targetThreads = ids
       .map((id) => threads.find((t) => t.id === id))
       .filter((t): t is Thread => Boolean(t));
-    if (!(await confirmPermanentThreadDelete(targetThreads, ids.length))) {
+    const resolvedThreads = await resolveThreadsWithLiveCounts(
+      activeAccountId,
+      ids,
+      targetThreads,
+    );
+    if (
+      !(await confirmPermanentThreadDelete(resolvedThreads, ids.length, {
+        draftsOnly: isDraftsView,
+      }))
+    ) {
       return;
     }
     removeThreads(ids);
     try {
       for (const id of ids) {
-        await permanentDeleteThread(activeAccountId, id, []);
-        await deleteThreadFromDb(activeAccountId, id);
+        if (isDraftsView) {
+          const account = useAccountStore.getState().accounts.find((a) => a.id === activeAccountId);
+          if (account?.provider === "imap") {
+            await deleteDraftsForImapThread(activeAccountId, id);
+          } else {
+            const client = await getGmailClient(activeAccountId);
+            await deleteDraftsForThread(client, activeAccountId, id);
+          }
+        } else {
+          await permanentDeleteThread(activeAccountId, id, []);
+          await deleteThreadFromDb(activeAccountId, id);
+        }
       }
     } catch (err) {
       console.error("Bulk permanent delete failed:", err);
@@ -812,9 +941,23 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
   useEffect(() => {
     const handler = (e: Event) => {
       const detail = (e as CustomEvent).detail as
-        | { accountId: string; threadId: string; note: string | null }
+        | { accountId: string; threadId: string; note: string | null; messageId?: string | null }
         | undefined;
       if (!detail || detail.accountId !== activeAccountId) return;
+      if (detail.messageId && !detail.note) {
+        getThreadNotesForThreads(activeAccountId, [detail.threadId])
+          .then((res) => {
+            setNoteMap((prev) => {
+              const next = new Map(prev);
+              const fallback = res.get(detail.threadId);
+              if (fallback) next.set(detail.threadId, fallback);
+              else next.delete(detail.threadId);
+              return next;
+            });
+          })
+          .catch(() => { });
+        return;
+      }
       setNoteMap((prev) => {
         const next = new Map(prev);
         if (detail.note) next.set(detail.threadId, detail.note);
@@ -936,6 +1079,20 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
           </select>
           <button
             type="button"
+            onClick={handleScanDuplicates}
+            disabled={!activeAccountId || dedupeScanning || dedupeRemoving}
+            title={t("emailList.dedupeTooltip")}
+            aria-label={t("emailList.dedupeTooltip")}
+            className="p-1 text-xs bg-bg-tertiary text-text-secondary hover:text-text-primary hover:bg-bg-hover rounded border border-border-primary disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+          >
+            {dedupeScanning ? (
+              <Loader2 size={13} className="animate-spin text-accent" />
+            ) : (
+              <CopyMinus size={13} />
+            )}
+          </button>
+          <button
+            type="button"
             onClick={handleManualSync}
             disabled={!activeAccountId || isAccountSyncing}
             title={
@@ -977,6 +1134,110 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
         </div>
       </div>
 
+      {dedupeNotice && (
+        <div
+          className={`px-3 py-1.5 text-xs border-b flex items-center justify-between gap-2 ${
+            dedupeNotice.type === "error"
+              ? "bg-danger/10 border-danger/25 text-danger"
+              : "bg-accent/10 border-accent/20 text-accent"
+          }`}
+        >
+          <span className="truncate">{dedupeNotice.text}</span>
+          <button
+            type="button"
+            onClick={() => setDedupeNotice(null)}
+            className="shrink-0 opacity-70 hover:opacity-100"
+            aria-label={t("emailList.clearSelectionTooltip")}
+          >
+            <X size={12} />
+          </button>
+        </div>
+      )}
+
+      {activeMergeSession && (
+        <div
+          data-testid="cross-folder-merge-bar"
+          className="px-3 py-2.5 border-b border-accent/30 bg-accent/10 space-y-2"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-accent">
+                <Merge size={13} className="shrink-0" />
+                <span>{t("emailList.mergeBarTitle")}</span>
+                <span className="truncate text-text-primary">
+                  {activeMergeSession.target.subject || t("thread.noSubject")}
+                </span>
+              </div>
+              <p className="text-[11px] text-text-secondary mt-0.5">
+                {t("emailList.mergeBarHint")}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={clearMergeSession}
+              className="text-text-tertiary hover:text-text-primary p-0.5 rounded shrink-0"
+              title={t("emailList.mergeBarCancel")}
+              aria-label={t("emailList.mergeBarCancel")}
+            >
+              <X size={14} />
+            </button>
+          </div>
+
+          {activeMergeSession.sources.length > 0 && (
+            <div className="flex items-center flex-wrap gap-1.5">
+              {activeMergeSession.sources.map((src) => (
+                <span
+                  key={src.id}
+                  className="inline-flex items-center gap-1 max-w-[220px] px-2 py-0.5 text-[11px] rounded-full bg-bg-primary border border-border-primary text-text-primary"
+                >
+                  <span className="truncate">
+                    {src.subject || src.fromName || src.fromAddress || "(No subject)"}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => removeMergeSource(src.id)}
+                    className="text-text-tertiary hover:text-danger shrink-0"
+                    aria-label={`${t("common.remove")} ${src.subject ?? src.id}`}
+                  >
+                    <X size={11} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+
+          <div className="flex items-center justify-end gap-2 flex-wrap">
+            {multiSelectCount > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const picked = [...selectedThreadIds]
+                    .map((id) => threads.find((th) => th.id === id))
+                    .filter((th): th is Thread => Boolean(th));
+                  if (activeAccountId && picked.length > 0) {
+                    addMergeSources(activeAccountId, picked);
+                  }
+                }}
+                className="px-2.5 py-1 text-xs font-medium text-accent bg-bg-primary border border-accent/30 rounded hover:bg-accent/10 transition-colors"
+              >
+                {t("emailList.mergeBarAddSelected", { count: multiSelectCount })}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleCommitMergeSession}
+              disabled={activeMergeSession.sources.length === 0 || mergeSubmitting}
+              className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium text-white bg-accent hover:bg-accent-hover rounded transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
+            >
+              {mergeSubmitting && <Loader2 size={12} className="animate-spin" />}
+              <span>
+                {t("emailList.mergeBarCommit", { count: activeMergeSession.sources.length })}
+              </span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Category tabs (inbox + split mode only) */}
       {activeLabel === "inbox" && inboxViewMode === "split" && (
         <CategoryTabs
@@ -1004,27 +1265,51 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
           </div>
           <div className="flex items-center gap-1">
             {multiSelectCount >= 2 && (
-              <button
-                onClick={() => {
-                  if (activeAccountId && multiSelectCount <= 4) {
-                    openCompareWindow(
-                      activeAccountId,
-                      [...selectedThreadIds],
-                      t("compare.windowTitle", { count: multiSelectCount }),
-                    );
+              <>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (!activeAccountId) return;
+                    const res = await mergeThreads(activeAccountId, [...selectedThreadIds]);
+                    if (res.success && res.mergedThreadId) {
+                      useThreadStore.getState().selectThread(res.mergedThreadId);
+                      navigateToThread(res.mergedThreadId);
+                    } else if (!res.success) {
+                      setDedupeNotice({
+                        type: "error",
+                        text: t("emailList.mergeError", { error: res.error ?? "Unknown error" }),
+                      });
+                    }
+                  }}
+                  title={t("emailList.mergeTooltip", { count: multiSelectCount })}
+                  aria-label={t("emailList.merge")}
+                  className="flex items-center gap-1 px-2 py-1 text-xs font-medium text-accent hover:bg-bg-hover rounded transition-colors"
+                >
+                  <Merge size={13} />
+                  <span>{t("emailList.merge")}</span>
+                </button>
+                <button
+                  onClick={() => {
+                    if (activeAccountId && multiSelectCount <= 4) {
+                      openCompareWindow(
+                        activeAccountId,
+                        [...selectedThreadIds],
+                        t("compare.windowTitle", { count: multiSelectCount }),
+                      );
+                    }
+                  }}
+                  disabled={multiSelectCount > 4}
+                  title={
+                    multiSelectCount > 4
+                      ? t("emailList.compareLimitTooltip")
+                      : t("emailList.compareTooltip", { count: multiSelectCount })
                   }
-                }}
-                disabled={multiSelectCount > 4}
-                title={
-                  multiSelectCount > 4
-                    ? t("emailList.compareLimitTooltip")
-                    : t("emailList.compareTooltip", { count: multiSelectCount })
-                }
-                className="flex items-center gap-1 px-2 py-1 text-xs font-medium text-accent hover:bg-bg-hover rounded transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-              >
-                <Columns2 size={13} />
-                <span>{t("emailList.compare")}</span>
-              </button>
+                  className="flex items-center gap-1 px-2 py-1 text-xs font-medium text-accent hover:bg-bg-hover rounded transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <Columns2 size={13} />
+                  <span>{t("emailList.compare")}</span>
+                </button>
+              </>
             )}
             {activeLabel === "trash" && (
               <button
@@ -1045,8 +1330,16 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
             </button>
             <button
               onClick={handleBulkDelete}
-              title={activeLabel === "trash" ? t("emailList.deletePermanentTooltip") : t("emailList.deleteTooltip")}
-              aria-label={activeLabel === "trash" ? t("emailList.deletePermanentTooltip") : t("emailList.deleteTooltip")}
+              title={
+                activeLabel === "trash" || activeLabel === "drafts"
+                  ? t("emailList.deletePermanentTooltip")
+                  : t("emailList.deleteTooltip")
+              }
+              aria-label={
+                activeLabel === "trash" || activeLabel === "drafts"
+                  ? t("emailList.deletePermanentTooltip")
+                  : t("emailList.deleteTooltip")
+              }
               className="p-1.5 text-text-secondary hover:text-error hover:bg-bg-hover rounded transition-colors"
             >
               <Trash2 size={14} />
@@ -1209,6 +1502,43 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
         }
         refreshKey={syncAuditRefreshKey}
       />
+
+      {dedupeScanResult && (
+        <Modal
+          isOpen={true}
+          onClose={() => { if (!dedupeRemoving) setDedupeScanResult(null); }}
+          title={t("emailList.dedupeConfirmTitle")}
+          width="w-[440px]"
+        >
+          <div className="p-4 space-y-4">
+            <p className="text-sm text-text-secondary leading-relaxed">
+              {t("emailList.dedupeConfirmMessage", {
+                count: dedupeScanResult.duplicateCount,
+                groups: dedupeScanResult.duplicateGroups,
+              })}
+            </p>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDedupeScanResult(null)}
+                disabled={dedupeRemoving}
+                className="px-3 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary bg-bg-tertiary border border-border-primary rounded-md transition-colors disabled:opacity-50"
+              >
+                {t("common.cancel")}
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmRemoveDuplicates}
+                disabled={dedupeRemoving}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-danger hover:bg-danger/90 rounded-md transition-colors disabled:opacity-50"
+              >
+                {dedupeRemoving && <Loader2 size={12} className="animate-spin" />}
+                {t("emailList.dedupeConfirmAction", { count: dedupeScanResult.duplicateCount })}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
     </div>
   );
 }

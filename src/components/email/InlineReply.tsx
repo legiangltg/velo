@@ -1,6 +1,6 @@
 import { useState, useCallback, useEffect, useRef } from "react";
 import { useEditor, EditorContent } from "@tiptap/react";
-import { Reply, ReplyAll, Forward, Send, Maximize2, RotateCcw, X, Loader2, Baseline, Sparkles } from "lucide-react";
+import { Reply, ReplyAll, Forward, Send, Maximize2, RotateCcw, X, Loader2, Baseline, Sparkles, Paperclip } from "lucide-react";
 import {
   PROSE_EDITOR_CLASS,
   buildForwardQuoteHtml,
@@ -13,7 +13,9 @@ import { sanitizeHtml } from "@/utils/sanitize";
 import { buildReplyAllRecipients } from "@/utils/emailUtils";
 import { resolveCidImagesInHtml, loadForwardAttachments } from "@/utils/quoteHydration";
 import { useAccountStore } from "@/stores/accountStore";
-import { useComposerStore } from "@/stores/composerStore";
+import { useComposerStore, type ComposerAttachment } from "@/stores/composerStore";
+import { readFileAsBase64 } from "@/utils/fileUtils";
+import { formatFileSize } from "@/utils/fileTypeHelpers";
 import { useUIStore } from "@/stores/uiStore";
 import { sendEmail, archiveThread } from "@/services/emailActions";
 import { buildRawEmail } from "@/utils/emailBuilder";
@@ -33,6 +35,8 @@ import type { Thread } from "@/stores/threadStore";
 
 type ReplyMode = "reply" | "replyAll" | "forward";
 
+const MAX_TOTAL_ATTACHMENT_SIZE = 24 * 1024 * 1024; // 24MB
+
 interface InlineReplyProps {
   thread: Thread;
   messages: DbMessage[];
@@ -51,10 +55,14 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
   const [autoDraftError, setAutoDraftError] = useState<string | null>(null);
   const [aiAvailable, setAiAvailable] = useState(false);
   const [showToolbar, setShowToolbar] = useState(true);
+  const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const accounts = useAccountStore((s) => s.accounts);
   const activeAccount = accounts.find((a) => a.id === accountId);
   const openComposer = useComposerStore((s) => s.openComposer);
   const containerRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dragCounterRef = useRef(0);
   const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoDraftAbortRef = useRef(false);
   const editorRef = useRef<ReturnType<typeof useEditor>>(null);
@@ -200,6 +208,64 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
     return sub.startsWith("Re:") ? sub : `Re: ${sub}`;
   }, [lastMessage, mode]);
 
+  const handleAddFiles = useCallback(async (files: FileList | File[]) => {
+    let runningTotal = attachments.reduce((sum, a) => sum + a.size, 0);
+    const added: ComposerAttachment[] = [];
+    for (const file of Array.from(files)) {
+      if (runningTotal + file.size > MAX_TOTAL_ATTACHMENT_SIZE) {
+        console.warn("Attachment size limit exceeded (24MB)");
+        break;
+      }
+      const content = await readFileAsBase64(file);
+      runningTotal += file.size;
+      added.push({
+        id: crypto.randomUUID(),
+        file,
+        filename: file.name,
+        mimeType: file.type || "application/octet-stream",
+        size: file.size,
+        content,
+      });
+    }
+    if (added.length > 0) {
+      setAttachments((prev) => [...prev, ...added]);
+    }
+    if (fileInputRef.current) fileInputRef.current.value = "";
+  }, [attachments]);
+
+  const handleRemoveAttachment = useCallback((id: string) => {
+    setAttachments((prev) => prev.filter((a) => a.id !== id));
+  }, []);
+
+  const handleDragEnter = useCallback((e: React.DragEvent) => {
+    e.preventDefault();
+    dragCounterRef.current++;
+    if (e.dataTransfer.types.includes("Files")) {
+      setIsDraggingFiles(true);
+    }
+  }, []);
+
+  const handleDragLeave = useCallback((e: React.DragEvent) => {
+    e.preventDefault();
+    dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+    if (dragCounterRef.current === 0) {
+      setIsDraggingFiles(false);
+    }
+  }, []);
+
+  const handleDragOver = useCallback((e: React.DragEvent) => {
+    e.preventDefault();
+  }, []);
+
+  const handleDropFiles = useCallback(async (e: React.DragEvent) => {
+    e.preventDefault();
+    dragCounterRef.current = 0;
+    setIsDraggingFiles(false);
+    if (e.dataTransfer.files?.length) {
+      await handleAddFiles(e.dataTransfer.files);
+    }
+  }, [handleAddFiles]);
+
   const handleSend = useCallback(async () => {
     if (!activeAccount || !editor || sending) return;
     const { to, cc } = getRecipients();
@@ -221,6 +287,23 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
         mode === "forward" && lastMessage
           ? await loadForwardAttachments(accountId, lastMessage.id, lastMessage.body_html)
           : [];
+      const combinedAttachments = [
+        ...forwardAttachments.map((a) => ({
+          filename: a.filename,
+          mimeType: a.mimeType,
+          content: a.content,
+        })),
+        ...attachments.map((a) => ({
+          filename: a.filename,
+          mimeType: a.mimeType,
+          content: a.content,
+        })),
+      ];
+
+      const { buildReplyHeaderValues, resolveReplyHeaders } = await import("@/utils/replyHeaders");
+      const replyHeaders = lastMessage?.message_id_header
+        ? buildReplyHeaderValues(lastMessage)
+        : await resolveReplyHeaders(accountId, lastMessage?.id);
 
       const raw = buildRawEmail({
         from: activeAccount.email,
@@ -228,15 +311,12 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
         cc: cc.length > 0 ? cc : undefined,
         subject: getSubject(),
         htmlBody: html,
-        inReplyTo: lastMessage?.id,
+        inReplyTo: replyHeaders.inReplyTo,
+        references: replyHeaders.references,
         threadId: thread.id,
         attachments:
-          forwardAttachments.length > 0
-            ? forwardAttachments.map((a) => ({
-                filename: a.filename,
-                mimeType: a.mimeType,
-                content: a.content,
-              }))
+          combinedAttachments.length > 0
+            ? combinedAttachments
             : undefined,
       });
 
@@ -271,6 +351,7 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
 
       // Reset state
       editor.commands.setContent("");
+      setAttachments([]);
       setMode(null);
       onSent();
     } catch (err) {
@@ -278,7 +359,7 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
     } finally {
       setSending(false);
     }
-  }, [activeAccount, editor, sending, getRecipients, getSubject, signatureHtml, lastMessage, thread.id, accountId, mode, onSent]);
+  }, [activeAccount, editor, sending, getRecipients, getSubject, signatureHtml, lastMessage, thread.id, accountId, mode, attachments, onSent]);
 
   const handleExpandToComposer = useCallback(() => {
     if (!editor || !lastMessage) return;
@@ -297,12 +378,14 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
       bodyHtml: `${typedHtml}${quoteHtml}`,
       threadId: thread.id,
       inReplyToMessageId: lastMessage.id,
+      attachments: attachments.length > 0 ? attachments : undefined,
     });
 
     // Reset inline state
     editor.commands.setContent("");
+    setAttachments([]);
     setMode(null);
-  }, [editor, lastMessage, getRecipients, getSubject, mode, thread.id, openComposer]);
+  }, [editor, lastMessage, getRecipients, getSubject, mode, thread.id, attachments, openComposer]);
 
   const handleGenerateManualDraft = useCallback(
     async (regenerate: boolean) => {
@@ -366,6 +449,7 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
       if (e.key === "Escape") {
         e.preventDefault();
         editor?.commands.setContent("");
+        setAttachments([]);
         setMode(null);
         setHasAutoDraft(false);
         autoDraftAbortRef.current = true;
@@ -415,7 +499,32 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
   const modeLabel = mode === "reply" ? "Reply" : mode === "replyAll" ? "Reply All" : "Forward";
 
   return (
-    <div ref={containerRef} className="mx-4 my-3 border border-border-primary rounded-lg overflow-hidden bg-bg-primary">
+    <div
+      ref={containerRef}
+      data-native-context-menu
+      onDragEnter={handleDragEnter}
+      onDragLeave={handleDragLeave}
+      onDragOver={handleDragOver}
+      onDrop={handleDropFiles}
+      className={`relative mx-4 my-3 border rounded-lg overflow-hidden bg-bg-primary ${
+        isDraggingFiles ? "border-accent border-2" : "border-border-primary"
+      }`}
+    >
+      {isDraggingFiles && (
+        <div className="absolute inset-0 z-10 flex items-center justify-center bg-accent/10 pointer-events-none">
+          <span className="text-xs font-medium text-accent">{t("composer.dropToAttach")}</span>
+        </div>
+      )}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        aria-label={t("composer.attachFiles")}
+        onChange={(e) => {
+          if (e.target.files) void handleAddFiles(e.target.files);
+        }}
+      />
       {/* Header */}
       <div className="flex items-center justify-between px-3 py-2 bg-bg-secondary border-b border-border-secondary">
         <div className="flex items-center gap-2">
@@ -441,7 +550,10 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
           )}
         </div>
         <button
-          onClick={() => setMode(null)}
+          onClick={() => {
+            setAttachments([]);
+            setMode(null);
+          }}
           className="text-xs text-text-tertiary hover:text-text-primary transition-colors"
         >
           Cancel
@@ -470,9 +582,46 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
         )}
       </div>
 
+      {/* Attachments */}
+      {attachments.length > 0 && (
+        <div className="px-3 py-2 border-t border-border-secondary bg-bg-secondary/40 flex items-center gap-2 flex-wrap">
+          {attachments.map((att) => (
+            <div
+              key={att.id}
+              className="flex items-center gap-1.5 bg-bg-secondary border border-border-secondary rounded-md px-2 py-1 text-xs"
+            >
+              <span className="text-text-primary truncate max-w-[160px]">{att.filename}</span>
+              <span className="text-text-tertiary">{formatFileSize(att.size)}</span>
+              <button
+                type="button"
+                onClick={() => handleRemoveAttachment(att.id)}
+                className="text-text-tertiary hover:text-text-primary"
+                aria-label={`${t("common.remove")} ${att.filename}`}
+              >
+                <X size={12} />
+              </button>
+            </div>
+          ))}
+          <span className="text-xs text-text-tertiary">
+            {t("composer.totalSize", {
+              size: formatFileSize(attachments.reduce((sum, a) => sum + a.size, 0)),
+            })}
+          </span>
+        </div>
+      )}
+
       {/* Footer */}
       <div className="flex items-center justify-between px-3 py-2 border-t border-border-secondary bg-bg-secondary">
         <div className="flex items-center gap-1 flex-wrap">
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            title={t("composer.attachFiles")}
+            className="flex items-center gap-1 px-2 py-1 text-xs text-text-tertiary hover:text-text-primary transition-colors"
+          >
+            <Paperclip size={12} />
+            <span>{t("composer.attach")}</span>
+          </button>
           <button
             type="button"
             onClick={() => setShowToolbar((v) => !v)}

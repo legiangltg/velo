@@ -199,4 +199,32 @@ describe("threadStore", () => {
     useThreadStore.getState().clearSearch();
     expect(useThreadStore.getState().searchMessageIds).toBeNull();
   });
+
+  it("manages cross-folder mergeSession target and toggled sources across folders", () => {
+    const store = useThreadStore.getState();
+    store.startMergeSession("acc-1", mockThread);
+    expect(useThreadStore.getState().mergeSession?.target.id).toBe("thread-1");
+    expect(useThreadStore.getState().mergeSession?.sources).toEqual([]);
+
+    // Toggling target itself is a no-op
+    store.toggleMergeSource("acc-1", mockThread);
+    expect(useThreadStore.getState().mergeSession?.sources).toEqual([]);
+
+    // Toggling another thread adds it, and toggling again removes it
+    store.toggleMergeSource("acc-1", mockThread2);
+    expect(useThreadStore.getState().mergeSession?.sources.map((s) => s.id)).toEqual(["thread-2"]);
+
+    store.toggleMergeSource("acc-1", mockThread2);
+    expect(useThreadStore.getState().mergeSession?.sources).toEqual([]);
+
+    // Adding batch sources ignores target & duplicates
+    store.addMergeSources("acc-1", [mockThread, mockThread2, mockThread2]);
+    expect(useThreadStore.getState().mergeSession?.sources.map((s) => s.id)).toEqual(["thread-2"]);
+
+    store.removeMergeSource("thread-2");
+    expect(useThreadStore.getState().mergeSession?.sources).toEqual([]);
+
+    store.clearMergeSession();
+    expect(useThreadStore.getState().mergeSession).toBeNull();
+  });
 });

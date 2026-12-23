@@ -65,28 +65,40 @@ export function GroupedDeleteConfirmHost() {
     }
 
     const isSingleGrouped = groupedThreadCount === 1;
+    const isDraftsOnly = Boolean(request.draftsOnly);
 
-    const title = permanent
-      ? t("confirm.groupedDeletePermanentTitle")
-      : t("confirm.groupedDeleteTrashTitle");
-
-    const confirmLabel = permanent
-      ? t("action.deletePermanent")
-      : t("confirm.groupedDeleteTrashConfirm");
-
-    const bodyText = isSingleGrouped
-      ? permanent
-        ? t("confirm.groupedDeleteSinglePermanentMessage", { count: totalMessageCount })
-        : t("confirm.groupedDeleteSingleTrashMessage", { count: totalMessageCount })
+    const title = isDraftsOnly
+      ? t("confirm.draftsGroupedDeleteTitle")
       : permanent
-        ? t("confirm.groupedDeleteMultiPermanentMessage", {
+        ? t("confirm.groupedDeletePermanentTitle")
+        : t("confirm.groupedDeleteTrashTitle");
+
+    const confirmLabel = isDraftsOnly
+      ? t("action.deleteDraft")
+      : permanent
+        ? t("action.deletePermanent")
+        : t("confirm.groupedDeleteTrashConfirm");
+
+    const bodyText = isDraftsOnly
+      ? isSingleGrouped
+        ? t("confirm.draftsGroupedDeleteSingleMessage", { count: totalMessageCount })
+        : t("confirm.draftsGroupedDeleteMultiMessage", {
             threadCount: groupedThreadCount,
             messageCount: totalMessageCount,
           })
-        : t("confirm.groupedDeleteMultiTrashMessage", {
-            threadCount: groupedThreadCount,
-            messageCount: totalMessageCount,
-          });
+      : isSingleGrouped
+        ? permanent
+          ? t("confirm.groupedDeleteSinglePermanentMessage", { count: totalMessageCount })
+          : t("confirm.groupedDeleteSingleTrashMessage", { count: totalMessageCount })
+        : permanent
+          ? t("confirm.groupedDeleteMultiPermanentMessage", {
+              threadCount: groupedThreadCount,
+              messageCount: totalMessageCount,
+            })
+          : t("confirm.groupedDeleteMultiTrashMessage", {
+              threadCount: groupedThreadCount,
+              messageCount: totalMessageCount,
+            });
 
     return (
       <ConfirmDialog

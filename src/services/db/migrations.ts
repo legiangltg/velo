@@ -791,6 +791,42 @@ const MIGRATIONS = [
       CREATE INDEX IF NOT EXISTS idx_thread_notes_account ON thread_notes(account_id);
     `,
   },
+  {
+    version: 25,
+    description: "Add message_notes table for per-message notes inside grouped threads",
+    sql: `
+      CREATE TABLE IF NOT EXISTS message_notes (
+        account_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        note TEXT NOT NULL,
+        created_at INTEGER DEFAULT (unixepoch()),
+        updated_at INTEGER DEFAULT (unixepoch()),
+        PRIMARY KEY (account_id, message_id),
+        FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_message_notes_thread ON message_notes(account_id, thread_id);
+    `,
+  },
+  {
+    version: 26,
+    description: "Add suppressed_imap_uids table to prevent re-downloading deduplicated folder copies",
+    sql: `
+      CREATE TABLE IF NOT EXISTS suppressed_imap_uids (
+        account_id TEXT NOT NULL,
+        imap_folder TEXT NOT NULL,
+        imap_uid INTEGER NOT NULL,
+        keeper_thread_id TEXT,
+        rfc_message_id TEXT,
+        message_date INTEGER,
+        created_at INTEGER DEFAULT (unixepoch()),
+        PRIMARY KEY (account_id, imap_folder, imap_uid),
+        FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_suppressed_imap_uids_folder
+        ON suppressed_imap_uids(account_id, imap_folder);
+    `,
+  },
 ];
 
 /**
@@ -1093,14 +1129,34 @@ export async function runMigrations(): Promise<void> {
   }
 
   console.log("All migrations applied.");
+}
+
+/**
+ * Run one-time IMAP data repairs and placeholder cleanup asynchronously after startup UI is visible.
+ * Avoids blocking the splashscreen with multi-thousand-row SQLite scans on launch.
+ */
+export async function runStartupMaintenance(): Promise<void> {
+  const db = await getDb();
+
+  // Fetch all one-time repair flags in a single query
+  const repairKeys = [
+    "imap_attachment_repair_v1",
+    "imap_orphan_thread_repair_v1",
+    "imap_trash_spam_thread_repair_v1",
+    "imap_draft_and_sent_repair_v1",
+    "threads_distinct_count_repair_v1",
+    "drop_legacy_null_uid_idx_v1",
+  ];
+  const placeholders = repairKeys.map((_, i) => `$${i + 1}`).join(", ");
+  const flagRows = await db.select<{ key: string }[]>(
+    `SELECT key FROM settings WHERE key IN (${placeholders})`,
+    repairKeys,
+  );
+  const doneFlags = new Set(flagRows.map((r) => r.key));
+  let mutatedThreads = false;
 
   // One-time repair: force IMAP attachment resync with corrected Rust binary.
-  // Migrations 20/21 may have run before the Rust fix was compiled in.
-  // This uses a settings flag so it only runs once.
-  const repairFlag = await db.select<{ value: string }[]>(
-    "SELECT value FROM settings WHERE key = 'imap_attachment_repair_v1'",
-  );
-  if (repairFlag.length === 0) {
+  if (!doneFlags.has("imap_attachment_repair_v1")) {
     const imapAccounts = await db.select<{ id: string }[]>(
       "SELECT id FROM accounts WHERE provider = 'imap'",
     );
@@ -1123,10 +1179,7 @@ export async function runMigrations(): Promise<void> {
 
   // One-time repair: remove orphan IMAP threads (0 messages, rendered as "Unknown")
   // and trigger a clean resync for affected accounts so missing recent messages are fetched.
-  const orphanRepairFlag = await db.select<{ value: string }[]>(
-    "SELECT value FROM settings WHERE key = 'imap_orphan_thread_repair_v1'",
-  );
-  if (orphanRepairFlag.length === 0) {
+  if (!doneFlags.has("imap_orphan_thread_repair_v1")) {
     const affectedAccounts = await db.select<{ account_id: string }[]>(
       `SELECT DISTINCT t.account_id
        FROM threads t
@@ -1158,6 +1211,7 @@ export async function runMigrations(): Promise<void> {
           [account_id],
         );
       }
+      mutatedThreads = true;
     }
     await db.execute(
       "INSERT OR REPLACE INTO settings (key, value) VALUES ('imap_orphan_thread_repair_v1', '1')",
@@ -1165,12 +1219,7 @@ export async function runMigrations(): Promise<void> {
   }
 
   // One-time repair: isolate TRASH (Deleted Items) and SPAM (Junk Email) messages
-  // from active Inbox/Sent/folder threads so deleted or bounced items do not pull
-  // entire active conversations into Trash/Spam.
-  const trashSpamRepairFlag = await db.select<{ value: string }[]>(
-    "SELECT value FROM settings WHERE key = 'imap_trash_spam_thread_repair_v1'",
-  );
-  if (trashSpamRepairFlag.length === 0) {
+  if (!doneFlags.has("imap_trash_spam_thread_repair_v1")) {
     const imapAccounts = await db.select<{ id: string }[]>(
       "SELECT id FROM accounts WHERE provider = 'imap'",
     );
@@ -1196,7 +1245,6 @@ export async function runMigrations(): Promise<void> {
         await repairScopedMessagesForAccount(db, accountId, "TRASH", ":trash", trashFolders);
         await repairScopedMessagesForAccount(db, accountId, "SPAM", ":spam", spamFolders);
 
-        // Strip stray TRASH/SPAM labels on active threads whose messages are not in those folders
         await db.execute(
           `DELETE FROM thread_labels
            WHERE account_id = $1
@@ -1205,6 +1253,7 @@ export async function runMigrations(): Promise<void> {
              AND thread_id NOT LIKE '%:spam'`,
           [accountId],
         );
+        mutatedThreads = true;
       }
     }
     await db.execute(
@@ -1212,12 +1261,8 @@ export async function runMigrations(): Promise<void> {
     );
   }
 
-  // One-time repair: isolate DRAFT messages into :draft threads, restore missing SENT /
-  // folder-* labels wiped by prior delta syncs, and fix stale message_count values.
-  const draftSentRepairFlag = await db.select<{ value: string }[]>(
-    "SELECT value FROM settings WHERE key = 'imap_draft_and_sent_repair_v1'",
-  );
-  if (draftSentRepairFlag.length === 0) {
+  // One-time repair: isolate DRAFT messages into :draft threads & restore missing labels
+  if (!doneFlags.has("imap_draft_and_sent_repair_v1")) {
     const imapAccounts = await db.select<{ id: string }[]>(
       "SELECT id FROM accounts WHERE provider = 'imap'",
     );
@@ -1233,7 +1278,6 @@ export async function runMigrations(): Promise<void> {
       console.log(`[repair] Isolating DRAFT threads & restoring SENT labels for IMAP account ${accountId}...`);
       await repairScopedMessagesForAccount(db, accountId, "DRAFT", ":draft", draftFolders);
 
-      // Strip stray DRAFT labels on non-draft threads (e.g. deleted drafts)
       await db.execute(
         `DELETE FROM thread_labels
          WHERE account_id = $1
@@ -1242,7 +1286,6 @@ export async function runMigrations(): Promise<void> {
         [accountId],
       );
 
-      // Restore missing SENT / INBOX / user folder labels from stored messages
       await db.execute(
         `INSERT OR IGNORE INTO thread_labels (account_id, thread_id, label_id)
          SELECT DISTINCT m.account_id, m.thread_id, l.id
@@ -1256,7 +1299,6 @@ export async function runMigrations(): Promise<void> {
         [accountId],
       );
 
-      // Recompute stale message_count / snippet / last_message_at caused by prior delta syncs
       const mismatchedThreads = await db.select<{ id: string }[]>(
         `SELECT t.id FROM threads t
          WHERE t.account_id = $1
@@ -1278,35 +1320,98 @@ export async function runMigrations(): Promise<void> {
           [accountId, tid],
         );
       }
+      mutatedThreads = true;
     }
     await db.execute(
       "INSERT OR REPLACE INTO settings (key, value) VALUES ('imap_draft_and_sent_repair_v1', '1')",
     );
   }
 
-  // Startup cleanup: remove local sent/moved placeholders (imap_uid IS NULL) when
-  // the real server-synced copy with the same Message-ID is already present.
-  await db.execute(
-    `DELETE FROM messages
-     WHERE imap_uid IS NULL
-       AND message_id_header IS NOT NULL
-       AND EXISTS (
-         SELECT 1 FROM messages srv
-         WHERE srv.account_id = messages.account_id
-           AND srv.imap_uid IS NOT NULL
-           AND srv.message_id_header IS NOT NULL
-           AND REPLACE(REPLACE(srv.message_id_header, '<', ''), '>', '') =
-               REPLACE(REPLACE(messages.message_id_header, '<', ''), '>', '')
-       )`,
-  );
+  // Drop old broad index that included all Gmail rows (imap_uid IS NULL) and create
+  // a narrow partial index covering ONLY local IMAP placeholders.
+  if (!doneFlags.has("drop_legacy_null_uid_idx_v1")) {
+    await db.execute("DROP INDEX IF EXISTS idx_messages_null_uid");
+    await db.execute(
+      "CREATE INDEX IF NOT EXISTS idx_messages_imap_placeholder ON messages(account_id, thread_id) WHERE imap_uid IS NULL AND (id LIKE 'imap-sent-%' OR imap_folder IS NOT NULL)",
+    );
+    await db.execute(
+      "INSERT OR REPLACE INTO settings (key, value) VALUES ('drop_legacy_null_uid_idx_v1', '1')",
+    );
+  }
 
-  // Startup cleanup: remove any orphan empty threads (0 messages) left behind
-  // by an interrupted initial sync or placeholder cleanup so they never surface as "Unknown".
-  await db.execute(
-    `DELETE FROM threads
-     WHERE NOT EXISTS (
-       SELECT 1 FROM messages m
-       WHERE m.account_id = threads.account_id AND m.thread_id = threads.id
-     )`,
+  // Fast check via narrow partial index (0ms when no local IMAP placeholders exist; never matches Gmail rows)
+  const hasPlaceholders = await db.select<{ id: string }[]>(
+    "SELECT id FROM messages WHERE imap_uid IS NULL AND (id LIKE 'imap-sent-%' OR imap_folder IS NOT NULL) LIMIT 1",
   );
+  let ranPlaceholderCleanup = false;
+  if (hasPlaceholders.length > 0) {
+    ranPlaceholderCleanup = true;
+    await db.execute(
+      `DELETE FROM messages
+       WHERE imap_uid IS NULL
+         AND (id LIKE 'imap-sent-%' OR imap_folder IS NOT NULL)
+         AND message_id_header IS NOT NULL
+         AND EXISTS (
+           SELECT 1 FROM messages srv
+           WHERE srv.account_id = messages.account_id
+             AND srv.imap_uid IS NOT NULL
+             AND srv.message_id_header IS NOT NULL
+             AND LOWER(REPLACE(REPLACE(TRIM(srv.message_id_header), '<', ''), '>', '')) =
+                 LOWER(REPLACE(REPLACE(TRIM(messages.message_id_header), '<', ''), '>', ''))
+         )`,
+    );
+
+    await db.execute(
+      `DELETE FROM messages
+       WHERE imap_uid IS NULL
+         AND id LIKE 'imap-sent-%'
+         AND EXISTS (
+           SELECT 1 FROM messages srv
+           WHERE srv.account_id = messages.account_id
+             AND srv.thread_id = messages.thread_id
+             AND srv.imap_uid IS NOT NULL
+             AND LOWER(COALESCE(srv.from_address, '')) = LOWER(COALESCE(messages.from_address, ''))
+             AND ABS(srv.date - messages.date) <= 180000
+         )`,
+    );
+    mutatedThreads = true;
+  }
+
+  // One-time repair (or after placeholder cleanup): clean orphan empty threads and
+  // reconcile cached threads.message_count.
+  if (ranPlaceholderCleanup || !doneFlags.has("threads_distinct_count_repair_v1")) {
+    await db.execute(
+      `DELETE FROM threads
+       WHERE NOT EXISTS (
+         SELECT 1 FROM messages m
+         WHERE m.account_id = threads.account_id AND m.thread_id = threads.id
+       )`,
+    );
+
+    await db.execute(
+      `UPDATE threads
+       SET message_count = (
+         SELECT COUNT(DISTINCT COALESCE(NULLIF(LOWER(REPLACE(REPLACE(TRIM(m.message_id_header), '<', ''), '>', '')), ''), m.id))
+         FROM messages m
+         WHERE m.account_id = threads.account_id AND m.thread_id = threads.id
+       )
+       WHERE message_count != (
+         SELECT COUNT(DISTINCT COALESCE(NULLIF(LOWER(REPLACE(REPLACE(TRIM(m.message_id_header), '<', ''), '>', '')), ''), m.id))
+         FROM messages m
+         WHERE m.account_id = threads.account_id AND m.thread_id = threads.id
+       )`,
+    );
+
+    if (!doneFlags.has("threads_distinct_count_repair_v1")) {
+      await db.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES ('threads_distinct_count_repair_v1', '1')",
+      );
+    }
+    mutatedThreads = true;
+  }
+
+  if (mutatedThreads && typeof window !== "undefined") {
+    window.dispatchEvent(new Event("velo-sync-done"));
+    window.dispatchEvent(new Event("velo-counts-changed"));
+  }
 }

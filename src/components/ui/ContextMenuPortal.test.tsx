@@ -6,6 +6,7 @@ const mockTrashThread = vi.fn(() => Promise.resolve({ success: true }));
 const mockUntrashThread = vi.fn(() => Promise.resolve({ success: true }));
 const mockDeleteThreadFromDb = vi.fn(() => Promise.resolve());
 const mockCloseMenu = vi.fn();
+const mockConfirmPermanentThreadDelete = vi.fn(() => Promise.resolve(true));
 let mockActiveLabel = "inbox";
 
 vi.mock("@/hooks/useClickOutside", () => ({
@@ -71,7 +72,17 @@ vi.mock("@/stores/accountStore", () => ({
 
 vi.mock("@/router/navigate", () => ({
   getActiveLabel: () => mockActiveLabel,
+  navigateToThread: vi.fn(),
 }));
+
+vi.mock("@/stores/confirmDialogStore", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/stores/confirmDialogStore")>();
+  return {
+    ...actual,
+    confirmPermanentThreadDelete: (...args: unknown[]) => mockConfirmPermanentThreadDelete(...args),
+    resolveThreadsWithLiveCounts: vi.fn(async (_acc: string, _ids: string[], fallback: unknown[]) => fallback),
+  };
+});
 
 vi.mock("@/stores/composerStore", () => ({
   useComposerStore: (selector: (s: Record<string, unknown>) => unknown) =>
@@ -93,6 +104,7 @@ vi.mock("@/services/emailActions", () => ({
   spamThread: vi.fn(),
   addThreadLabel: vi.fn(),
   removeThreadLabel: vi.fn(),
+  mergeThreads: vi.fn(() => Promise.resolve({ success: true, mergedThreadId: "t-1" })),
 }));
 
 vi.mock("@/services/db/threads", () => ({
@@ -105,6 +117,7 @@ vi.mock("@/services/db/threads", () => ({
 
 vi.mock("@/services/gmail/draftDeletion", () => ({
   deleteDraftsForThread: vi.fn(),
+  deleteDraftsForImapThread: vi.fn(),
 }));
 
 vi.mock("@/services/gmail/tokenManager", () => ({
@@ -191,5 +204,18 @@ describe("ContextMenuPortal permanent delete action", () => {
     await vi.waitFor(() => {
       expect(mockUntrashThread).toHaveBeenCalledWith("acct-1", "t-1", []);
     });
+  });
+
+  it("requires confirmation before deleting grouped/ungrouped drafts in Drafts view", async () => {
+    mockActiveLabel = "drafts";
+    mockConfirmPermanentThreadDelete.mockResolvedValueOnce(false);
+    render(<ContextMenuPortal />);
+
+    fireEvent.click(screen.getByText("Delete"));
+
+    await vi.waitFor(() => {
+      expect(mockConfirmPermanentThreadDelete).toHaveBeenCalledTimes(1);
+    });
+    expect(mockPermanentDeleteThread).not.toHaveBeenCalled();
   });
 });

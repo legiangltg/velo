@@ -10,11 +10,11 @@ import { useContextMenuStore } from "@/stores/contextMenuStore";
 import { markThreadRead, ungroupMessageFromThread, deleteSingleMessage } from "@/services/emailActions";
 import { getSetting } from "@/services/db/settings";
 import { getAllowlistedSenders } from "@/services/db/imageAllowlist";
-import { getThreadNote } from "@/services/db/threadNotes";
+import { getThreadNote, getMessageNotesForThread } from "@/services/db/threadNotes";
 import { VolumeX } from "lucide-react";
 import { escapeHtml, sanitizeHtml } from "@/utils/sanitize";
 import { isNoReplyAddress } from "@/utils/noReply";
-import { buildReplyAllRecipients } from "@/utils/emailUtils";
+import { buildReplyAllRecipients, resolveRelatedContactForMessage } from "@/utils/emailUtils";
 import { ThreadNoteBanner, THREAD_NOTE_CHANGED_EVENT } from "./ThreadNoteBanner";
 import { ThreadSummary } from "./ThreadSummary";
 import { SmartReplySuggestions } from "./SmartReplySuggestions";
@@ -74,6 +74,8 @@ export function ThreadView({ thread }: ThreadViewProps) {
   const [showTaskExtract, setShowTaskExtract] = useState(false);
   const [threadNote, setThreadNote] = useState<string | null>(null);
   const [isEditingNote, setIsEditingNote] = useState(false);
+  const [messageNotes, setMessageNotes] = useState<Map<string, string>>(new Map());
+  const [editingNoteMessageId, setEditingNoteMessageId] = useState<string | null>(null);
   const updateThread = useThreadStore((s) => s.updateThread);
   const searchMessageIds = useThreadStore((s) => s.searchMessageIds);
   const targetMessage = useThreadStore((s) => s.targetMessage);
@@ -104,7 +106,25 @@ export function ThreadView({ thread }: ThreadViewProps) {
       .then(setMessages)
       .catch(console.error)
       .finally(() => setLoading(false));
-  }, [activeAccountId, thread.id]);
+
+    const onMerged = (e: Event) => {
+      const detail = (e as CustomEvent).detail as
+        | { accountId?: string; threadId?: string }
+        | undefined;
+      if (detail?.accountId === activeAccountId && detail?.threadId === thread.id) {
+        reloadMessages();
+      }
+    };
+    const onSyncDone = () => {
+      reloadMessages();
+    };
+    window.addEventListener("velo-thread-merged", onMerged);
+    window.addEventListener("velo-sync-done", onSyncDone);
+    return () => {
+      window.removeEventListener("velo-thread-merged", onMerged);
+      window.removeEventListener("velo-sync-done", onSyncDone);
+    };
+  }, [activeAccountId, thread.id, reloadMessages]);
 
   // Check per-sender allowlist (single batch query instead of N queries)
   useEffect(() => {
@@ -253,15 +273,21 @@ export function ThreadView({ thread }: ThreadViewProps) {
   const [focusedMsgIdx, setFocusedMsgIdx] = useState(-1);
   const messageRefs = useRef<(HTMLDivElement | null)[]>([]);
   const scrollBlockRef = useRef<"nearest" | "start">("nearest");
+  const skipNextScrollRef = useRef(false);
 
   // Reset focused index when thread changes
   useEffect(() => {
     setFocusedMsgIdx(-1);
     scrollBlockRef.current = "nearest";
+    skipNextScrollRef.current = false;
   }, [thread.id]);
 
-  // Scroll focused message into view
+  // Scroll focused message into view (skip when selecting via direct pointer click inside a card)
   useEffect(() => {
+    if (skipNextScrollRef.current) {
+      skipNextScrollRef.current = false;
+      return;
+    }
     if (focusedMsgIdx >= 0 && messageRefs.current[focusedMsgIdx]) {
       messageRefs.current[focusedMsgIdx]!.scrollIntoView({
         behavior: "smooth",
@@ -343,11 +369,13 @@ export function ThreadView({ thread }: ThreadViewProps) {
     return () => window.removeEventListener("velo-view-raw-message", handler);
   }, []);
 
-  // Load private note for thread & react to external note changes
+  // Load private note for thread & per-message notes, and react to external note changes
   useEffect(() => {
     setIsEditingNote(false);
+    setEditingNoteMessageId(null);
     if (!activeAccountId) {
       setThreadNote(null);
+      setMessageNotes(new Map());
       return;
     }
     let cancelled = false;
@@ -359,11 +387,32 @@ export function ThreadView({ thread }: ThreadViewProps) {
         if (!cancelled) setThreadNote(null);
       });
 
+    if (typeof getMessageNotesForThread === "function") {
+      getMessageNotesForThread(activeAccountId, thread.id)
+        .then((map) => {
+          if (!cancelled) setMessageNotes(map);
+        })
+        .catch(() => {
+          if (!cancelled) setMessageNotes(new Map());
+        });
+    } else {
+      setMessageNotes(new Map());
+    }
+
     const onNoteChanged = (e: Event) => {
       const detail = (e as CustomEvent).detail as
-        | { accountId: string; threadId: string; note: string | null }
+        | { accountId: string; threadId: string; note: string | null; messageId?: string | null }
         | undefined;
-      if (detail && detail.accountId === activeAccountId && detail.threadId === thread.id) {
+      if (!detail || detail.accountId !== activeAccountId || detail.threadId !== thread.id) return;
+      if (detail.messageId) {
+        const targetMsgId = detail.messageId;
+        setMessageNotes((prev) => {
+          const next = new Map(prev);
+          if (detail.note) next.set(targetMsgId, detail.note);
+          else next.delete(targetMsgId);
+          return next;
+        });
+      } else {
         setThreadNote(detail.note);
       }
     };
@@ -480,15 +529,20 @@ export function ThreadView({ thread }: ThreadViewProps) {
     );
   }
 
-  // Detect no-reply senders — disable reply buttons but still allow forward
-  const noReply = isNoReplyAddress(lastMessage?.reply_to ?? lastMessage?.from_address);
-
-  // Get the primary sender for the contact sidebar
-  const primarySender = lastMessage?.from_address ?? null;
-  const primarySenderName = lastMessage?.from_name ?? null;
   const rawCurrentIdx = focusedMsgIdx >= 0 ? focusedMsgIdx : defaultExpandedIdx;
   const currentMsgIdx =
     rawCurrentIdx >= 0 && rawCurrentIdx < messages.length ? rawCurrentIdx : -1;
+  const activeMessage =
+    (currentMsgIdx >= 0 ? messages[currentMsgIdx] : undefined) ?? lastMessage;
+
+  // Detect no-reply senders — disable reply buttons but still allow forward
+  const noReply = isNoReplyAddress(activeMessage?.reply_to ?? activeMessage?.from_address);
+
+  // Get the related contact for the currently selected message in the conversation
+  const { email: primarySender, name: primarySenderName } = resolveRelatedContactForMessage(
+    activeMessage,
+    activeAccountEmail,
+  );
   const visibleIndexCount = Math.min(messages.length, 15);
 
   return (
@@ -604,11 +658,29 @@ export function ThreadView({ thread }: ThreadViewProps) {
                 isSpam={thread.labelIds.includes("SPAM")}
                 isTrashView={thread.labelIds.includes("TRASH")}
                 totalMessages={messages.length}
+                noteText={messageNotes.get(msg.id) ?? null}
+                isEditingNote={editingNoteMessageId === msg.id}
+                onToggleNote={(msgId) =>
+                  setEditingNoteMessageId((prev) => (prev === msgId ? null : msgId))
+                }
+                onEditingNoteChange={(msgId, editing) =>
+                  setEditingNoteMessageId((prev) =>
+                    editing ? msgId : prev === msgId ? null : prev,
+                  )
+                }
+                onNoteChange={(msgId, note) =>
+                  setMessageNotes((prev) => {
+                    const next = new Map(prev);
+                    if (note) next.set(msgId, note);
+                    else next.delete(msgId);
+                    return next;
+                  })
+                }
                 onContextMenu={(e) => handleMessageContextMenu(e, msg)}
                 onUngroup={handleUngroupMessage}
                 onDeleteMessage={handleDeleteSingleMessage}
                 onSelect={() => {
-                  scrollBlockRef.current = "nearest";
+                  skipNextScrollRef.current = true;
                   setFocusedMsgIdx(i);
                 }}
               />

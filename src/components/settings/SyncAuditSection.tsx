@@ -1,5 +1,10 @@
 import { useState, useCallback, useEffect, useRef, type ReactNode } from "react";
-import { RefreshCw, CheckCircle2, AlertTriangle, Loader2 } from "lucide-react";
+import { RefreshCw, CheckCircle2, AlertTriangle, Loader2, CopyMinus } from "lucide-react";
+import {
+  scanDuplicateEmails,
+  removeDuplicateEmails,
+  type DuplicateEmailScanResult,
+} from "@/services/db/deduplicateEmails";
 import { useAccountStore } from "@/stores/accountStore";
 import {
   auditAccountSync,
@@ -40,6 +45,10 @@ export function SyncAuditPanel({
   const [checking, setChecking] = useState(false);
   const [syncingKey, setSyncingKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [dedupeScanning, setDedupeScanning] = useState(false);
+  const [dedupeRemoving, setDedupeRemoving] = useState(false);
+  const [dedupeScan, setDedupeScan] = useState<DuplicateEmailScanResult | null>(null);
+  const [dedupeMessage, setDedupeMessage] = useState<string | null>(null);
 
   const filterYear = dateFilter?.year ?? null;
   const filterMonth = dateFilter?.month ?? null;
@@ -66,6 +75,8 @@ export function SyncAuditPanel({
       prevContextRef.current = ctxKey;
       setAudit(null);
       setError(null);
+      setDedupeScan(null);
+      setDedupeMessage(null);
     }
     if ((autoCheck || refreshKey > 0) && accountId) {
       runAudit(
@@ -81,6 +92,42 @@ export function SyncAuditPanel({
     filterYear !== null || filterMonth !== null
       ? { year: filterYear, month: filterMonth }
       : undefined;
+
+  const handleScanDuplicates = useCallback(async () => {
+    if (!accountId || dedupeScanning || dedupeRemoving) return;
+    setDedupeScanning(true);
+    setDedupeMessage(null);
+    setError(null);
+    try {
+      const scan = await scanDuplicateEmails(accountId);
+      setDedupeScan(scan);
+      if (scan.duplicateCount === 0) {
+        setDedupeMessage(t("emailList.dedupeNone"));
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDedupeScanning(false);
+    }
+  }, [accountId, dedupeScanning, dedupeRemoving, t]);
+
+  const handleRemoveDuplicates = useCallback(async () => {
+    if (!accountId || dedupeRemoving) return;
+    setDedupeRemoving(true);
+    setError(null);
+    try {
+      const res = await removeDuplicateEmails(accountId);
+      setDedupeScan(null);
+      setDedupeMessage(t("emailList.dedupeSuccess", { count: res.removedMessages }));
+      if (audit && audit.accountId === accountId) {
+        await runAudit(accountId, activeDateFilter);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDedupeRemoving(false);
+    }
+  }, [accountId, dedupeRemoving, audit, activeDateFilter, runAudit, t]);
 
   const handleSyncMissingFolder = useCallback(
     async (folderKey: string) => {
@@ -154,6 +201,20 @@ export function SyncAuditPanel({
           )}
           <button
             type="button"
+            onClick={handleScanDuplicates}
+            disabled={dedupeScanning || dedupeRemoving || !accountId}
+            title={t("emailList.dedupeTooltip")}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium bg-bg-tertiary text-text-primary border border-border-primary rounded-md hover:bg-bg-hover transition-colors disabled:opacity-50"
+          >
+            {dedupeScanning ? (
+              <Loader2 size={12} className="animate-spin" />
+            ) : (
+              <CopyMinus size={12} />
+            )}
+            {t("emailList.dedupeButton")}
+          </button>
+          <button
+            type="button"
             onClick={() => runAudit(accountId, activeDateFilter)}
             disabled={checking || !accountId}
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium bg-bg-tertiary text-text-primary border border-border-primary rounded-md hover:bg-bg-hover transition-colors disabled:opacity-50"
@@ -173,6 +234,43 @@ export function SyncAuditPanel({
       {error && (
         <div className="text-xs text-danger bg-danger/10 border border-danger/20 rounded-md px-3 py-2">
           {error}
+        </div>
+      )}
+
+      {dedupeScan && dedupeScan.duplicateCount > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs bg-amber-500/10 border border-amber-500/20 text-amber-700 dark:text-amber-300 rounded-md px-3 py-2">
+          <span>
+            {t("emailList.dedupeConfirmMessage", {
+              count: dedupeScan.duplicateCount,
+              groups: dedupeScan.duplicateGroups,
+            })}
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setDedupeScan(null)}
+              disabled={dedupeRemoving}
+              className="px-2 py-1 text-xs rounded border border-border-primary bg-bg-primary text-text-secondary hover:text-text-primary"
+            >
+              {t("common.cancel")}
+            </button>
+            <button
+              type="button"
+              onClick={handleRemoveDuplicates}
+              disabled={dedupeRemoving}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded bg-danger text-white hover:bg-danger/90 disabled:opacity-50"
+            >
+              {dedupeRemoving && <Loader2 size={11} className="animate-spin" />}
+              {t("emailList.dedupeConfirmAction", { count: dedupeScan.duplicateCount })}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {dedupeMessage && (
+        <div className="flex items-center gap-2 text-xs bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 dark:text-emerald-400 rounded-md px-3 py-2">
+          <CheckCircle2 size={13} className="shrink-0" />
+          <span>{dedupeMessage}</span>
         </div>
       )}
 

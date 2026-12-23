@@ -22,7 +22,26 @@ import { getAccount, type DbAccount } from "../db/accounts";
 import { findSpecialFolder, resolveFolderPathForLabel } from "../imap/messageHelper";
 import { ensureFreshToken } from "../oauth/oauthTokenManager";
 import { upsertMessage, getMessagesForThread } from "../db/messages";
-import { upsertThread, setThreadLabels, getThreadLabelIds } from "../db/threads";
+import { upsertThread, setThreadLabels, getThreadLabelIds, recomputeThreadStats } from "../db/threads";
+
+const AUTO_SENT_SMTP_HOSTS = new Set([
+  "smtp.gmail.com",
+  "smtp.googlemail.com",
+  "smtp.office365.com",
+  "smtp-mail.outlook.com",
+  "outlook.office365.com",
+  "smtp.live.com",
+  "smtp.hotmail.com",
+]);
+
+function isAutoSentSmtpHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase();
+  return (
+    AUTO_SENT_SMTP_HOSTS.has(normalized) ||
+    normalized.endsWith(".outlook.com") ||
+    normalized.endsWith(".office365.com")
+  );
+}
 
 /**
  * Decode base64url (Gmail/RFC 4648 URL-safe, no padding) to a UTF-8 string.
@@ -507,18 +526,21 @@ export class ImapSmtpProvider implements EmailProvider {
       console.warn("[IMAP] Failed to save sent message to local DB:", err);
     }
 
-    // Copy sent message to Sent folder on IMAP server
-    try {
-      const imapConfig = await this.getImapConfig();
-      const sentFolder =
-        (await findSpecialFolder(this.accountId, "\\Sent")) ?? "Sent";
-      await imapAppendMessage(imapConfig, sentFolder, rawBase64Url, "(\\Seen)");
-    } catch (err) {
-      // Non-fatal: message was sent successfully, just not copied to server Sent folder
-      console.error(
-        "[IMAP] Failed to copy sent message to Sent folder on server:",
-        err,
-      );
+    // Copy sent message to Sent folder on IMAP server unless the SMTP server
+    // automatically stores sent mail (e.g., Gmail, Outlook/Office 365).
+    if (!isAutoSentSmtpHost(smtpConfig.host)) {
+      try {
+        const imapConfig = await this.getImapConfig();
+        const sentFolder =
+          (await findSpecialFolder(this.accountId, "\\Sent")) ?? "Sent";
+        await imapAppendMessage(imapConfig, sentFolder, rawBase64Url, "(\\Seen)");
+      } catch (err) {
+        // Non-fatal: message was sent successfully, just not copied to server Sent folder
+        console.error(
+          "[IMAP] Failed to copy sent message to Sent folder on server:",
+          err,
+        );
+      }
     }
 
     return { id: messageId };
@@ -603,6 +625,10 @@ export class ImapSmtpProvider implements EmailProvider {
       referencesHeader: references,
       inReplyToHeader: inReplyTo,
     });
+
+    if (threadId && typeof recomputeThreadStats === "function") {
+      await recomputeThreadStats(this.accountId, effectiveThreadId);
+    }
   }
 
   async createDraft(

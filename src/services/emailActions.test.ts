@@ -56,6 +56,7 @@ import {
   splitThread,
   ungroupMessageFromThread,
   deleteSingleMessage,
+  mergeThreads,
   executeEmailAction,
 } from "./emailActions";
 import { navigateToThread, getSelectedThreadId } from "@/router/navigate";
@@ -362,6 +363,8 @@ describe("emailActions", () => {
       vi.mocked(useThreadStore.getState).mockReturnValue(createMockThreadStoreState({
         updateThread: mockUpdateThread,
         removeThread: mockRemoveThread,
+        clearMultiSelect: vi.fn(),
+        selectThread: vi.fn(),
       }) as never);
 
       const mockExecute = vi.fn(() => Promise.resolve());
@@ -394,6 +397,8 @@ describe("emailActions", () => {
       vi.mocked(useThreadStore.getState).mockReturnValue(createMockThreadStoreState({
         updateThread: mockUpdateThread,
         removeThread: mockRemoveThread,
+        clearMultiSelect: vi.fn(),
+        selectThread: vi.fn(),
       }) as never);
 
       const mockExecute = vi.fn(() => Promise.resolve());
@@ -598,6 +603,142 @@ describe("emailActions", () => {
         "UPDATE messages SET thread_id = $1 WHERE account_id = $2 AND id = $3",
         ["trash-m1", "acct-1", "m1"],
       );
+    });
+  });
+
+  describe("mergeThreads", () => {
+    function assertBindParamsMatch(sql: string, params: unknown[]) {
+      const matches = [...sql.matchAll(/\$(\d+)/g)].map((m) => Number(m[1]));
+      if (matches.length === 0) return;
+      const uniqueIndices = new Set(matches);
+      const maxIndex = Math.max(...uniqueIndices);
+      expect(uniqueIndices.size).toBe(maxIndex);
+      expect(params).toHaveLength(maxIndex);
+    }
+
+    it("merges multiple selected threads into one canonical thread with valid SQL bind params, preserving notes, labels, and selection", async () => {
+      const mockExecute = vi.fn(async (sql: string, params: unknown[] = []) => {
+        assertBindParamsMatch(sql, params);
+      });
+      const mockSelect = vi.fn(async (sql: string, params: unknown[] = []) => {
+        assertBindParamsMatch(sql, params);
+        if (sql.includes("FROM threads")) {
+          return [
+            { id: "split-m1", subject: "Follow up", last_message_at: 2000, is_pinned: 0, is_muted: 0 },
+            { id: "t-orig", subject: "Original email", last_message_at: 1000, is_pinned: 1, is_muted: 0 },
+          ];
+        }
+        if (sql.includes("SELECT DISTINCT label_id FROM thread_labels")) {
+          return [{ label_id: "INBOX" }, { label_id: "SENT" }];
+        }
+        if (sql.includes("FROM thread_notes")) {
+          return [
+            { thread_id: "t-orig", note: "First note" },
+            { thread_id: "split-m1", note: "Split note" },
+          ];
+        }
+        if (sql.includes("FROM follow_up_reminders") && sql.includes("ORDER BY remind_at")) {
+          return [{ id: "fu-1" }];
+        }
+        if (sql.includes("FROM messages")) {
+          return [
+            { subject: "Original email", snippet: "Hello", date: 1000, is_read: 1, is_starred: 0 },
+            { subject: "Re: Original email", snippet: "Reply", date: 2000, is_read: 0, is_starred: 1 },
+          ];
+        }
+        return [];
+      });
+      vi.mocked(getDb).mockResolvedValue({ execute: mockExecute, select: mockSelect } as never);
+      vi.mocked(getSelectedThreadId).mockReturnValue("split-m1");
+
+      const clearMultiSelect = vi.fn();
+      const selectThread = vi.fn();
+      vi.mocked(useThreadStore.getState).mockReturnValue(createMockThreadStoreState({
+        updateThread: mockUpdateThread,
+        removeThread: mockRemoveThread,
+        clearMultiSelect,
+        selectThread,
+      }) as never);
+
+      const res = await mergeThreads("acct-1", ["split-m1", "t-orig"]);
+
+      expect(res).toEqual({ success: true, mergedThreadId: "t-orig" });
+      expect(mockExecute).toHaveBeenCalledWith(
+        expect.stringContaining("UPDATE messages SET thread_id = $1"),
+        ["t-orig", "acct-1", "split-m1"],
+      );
+      expect(mockExecute).toHaveBeenCalledWith(
+        expect.stringContaining("UPDATE message_notes SET thread_id = $1"),
+        ["t-orig", "acct-1", "split-m1"],
+      );
+      expect(mockExecute).toHaveBeenCalledWith(
+        expect.stringContaining("DELETE FROM follow_up_reminders\n       WHERE account_id = $1 AND thread_id IN ($2)"),
+        ["acct-1", "split-m1"],
+      );
+      expect(mockExecute).toHaveBeenCalledWith(
+        expect.stringContaining("DELETE FROM thread_categories\n       WHERE account_id = $1 AND thread_id IN ($2)"),
+        ["acct-1", "split-m1"],
+      );
+      expect(mockExecute).toHaveBeenCalledWith(
+        expect.stringContaining("INSERT INTO thread_notes"),
+        ["acct-1", "t-orig", "First note\n\nSplit note"],
+      );
+      expect(mockRemoveThread).toHaveBeenCalledWith("split-m1");
+      expect(mockUpdateThread).toHaveBeenCalledWith(
+        "t-orig",
+        expect.objectContaining({
+          messageCount: 2,
+          isRead: false,
+          isStarred: true,
+          isPinned: true,
+          labelIds: ["INBOX", "SENT", "UNREAD", "STARRED"],
+        }),
+      );
+      expect(clearMultiSelect).toHaveBeenCalled();
+      expect(selectThread).toHaveBeenCalledWith("t-orig");
+      expect(navigateToThread).toHaveBeenCalledWith("t-orig");
+    });
+
+    it("honors preferredTargetThreadId when merging across folders even if another selected thread is older", async () => {
+      const mockExecute = vi.fn(async () => {});
+      const mockSelect = vi.fn(async (sql: string) => {
+        if (sql.includes("FROM threads")) {
+          return [
+            { id: "t-older-sent", subject: "Sent mail", last_message_at: 500, is_pinned: 0, is_muted: 0 },
+            { id: "t-chosen-target", subject: "Received mail", last_message_at: 2000, is_pinned: 0, is_muted: 0 },
+          ];
+        }
+        if (sql.includes("SELECT DISTINCT label_id FROM thread_labels")) {
+          return [{ label_id: "INBOX" }, { label_id: "SENT" }];
+        }
+        if (sql.includes("FROM messages")) {
+          return [
+            { subject: "Sent mail", snippet: "s1", date: 500, is_read: 1, is_starred: 0 },
+            { subject: "Received mail", snippet: "r1", date: 2000, is_read: 1, is_starred: 0 },
+          ];
+        }
+        return [];
+      });
+      vi.mocked(getDb).mockResolvedValue({ execute: mockExecute, select: mockSelect } as never);
+      vi.mocked(useThreadStore.getState).mockReturnValue(createMockThreadStoreState({
+        updateThread: mockUpdateThread,
+        removeThread: mockRemoveThread,
+        clearMultiSelect: vi.fn(),
+        selectThread: vi.fn(),
+      }) as never);
+
+      const res = await mergeThreads(
+        "acct-1",
+        ["t-chosen-target", "t-older-sent"],
+        "t-chosen-target",
+      );
+
+      expect(res).toEqual({ success: true, mergedThreadId: "t-chosen-target" });
+      expect(mockExecute).toHaveBeenCalledWith(
+        expect.stringContaining("UPDATE messages SET thread_id = $1"),
+        ["t-chosen-target", "acct-1", "t-older-sent"],
+      );
+      expect(mockRemoveThread).toHaveBeenCalledWith("t-older-sent");
     });
   });
 });

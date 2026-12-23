@@ -33,6 +33,12 @@ async function saveDraft(): Promise<void> {
   state.setIsSaving(true);
 
   try {
+    const { resolveReplyHeaders } = await import("@/utils/replyHeaders");
+    const { inReplyTo, references } = await resolveReplyHeaders(
+      accountId,
+      state.inReplyToMessageId,
+    );
+
     const raw = buildRawEmail({
       from: account.email,
       to: state.to.length > 0 ? state.to : [""],
@@ -40,7 +46,8 @@ async function saveDraft(): Promise<void> {
       bcc: state.bcc.length > 0 ? state.bcc : undefined,
       subject: state.subject,
       htmlBody: state.bodyHtml,
-      inReplyTo: state.inReplyToMessageId ?? undefined,
+      inReplyTo,
+      references,
       threadId: state.threadId ?? undefined,
       attachments: state.attachments.length > 0
         ? state.attachments.map((a) => ({

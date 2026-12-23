@@ -46,6 +46,7 @@ export interface ComposerState {
     threadId?: string | null;
     inReplyToMessageId?: string | null;
     draftId?: string | null;
+    attachments?: ComposerAttachment[];
   }) => void;
   closeComposer: () => void;
   setTo: (to: string[]) => void;
@@ -110,7 +111,7 @@ export const useComposerStore = create<ComposerState>((set) => ({
       viewMode: "modal",
       isMinimized: false,
       fromEmail: null,
-      attachments: [],
+      attachments: opts?.attachments ?? [],
       lastSavedAt: null,
       isSaving: false,
       signatureHtml: "",

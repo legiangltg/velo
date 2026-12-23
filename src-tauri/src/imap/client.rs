@@ -2433,7 +2433,7 @@ impl ImapIdleManager {
                     continue;
                 }
 
-                // Inner IDLE loop on the live INBOX session (RFC 2177: refresh every 5 min)
+                // Inner IDLE loop on the live INBOX session (RFC 2177: refresh every 2 min)
                 loop {
                     if *stop_rx.borrow() {
                         let _ = session.logout().await;
@@ -2453,10 +2453,10 @@ impl ImapIdleManager {
                         }
                     }
 
-                    // Wait up to 5 minutes for server unilateral update or cancellation
+                    // Wait up to 2 minutes for server unilateral update or cancellation
                     let outcome = {
                         let (idle_fut, stop_src) =
-                            idle.wait_with_timeout(Duration::from_secs(5 * 60));
+                            idle.wait_with_timeout(Duration::from_secs(2 * 60));
                         tokio::select! {
                             res = idle_fut => Some(res),
                             _ = stop_rx.changed() => {

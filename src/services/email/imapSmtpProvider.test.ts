@@ -587,6 +587,24 @@ describe("ImapSmtpProvider", () => {
       expect(savedMsg.bodyHtml).toContain('src="data:image/png;base64,iVBORw0KGgo="');
       expect(savedMsg.messageIdHeader).not.toMatch(/^<|>$/);
     });
+
+    it("skips redundant imapAppendMessage on auto-Sent SMTP hosts like Outlook and Gmail", async () => {
+      vi.mocked(smtpSendEmail).mockResolvedValue({ success: true, message: "OK" });
+      vi.mocked(buildSmtpConfig).mockReturnValue({
+        ...mockSmtpConfig,
+        host: "smtp.office365.com",
+      });
+
+      await provider.sendMessage(rawBase64Url);
+      expect(imapAppendMessage).not.toHaveBeenCalled();
+
+      vi.mocked(buildSmtpConfig).mockReturnValue({
+        ...mockSmtpConfig,
+        host: "smtp.gmail.com",
+      });
+      await provider.sendMessage(rawBase64Url);
+      expect(imapAppendMessage).not.toHaveBeenCalled();
+    });
   });
 
   describe("createDraft", () => {

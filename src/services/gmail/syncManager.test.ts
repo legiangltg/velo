@@ -333,6 +333,7 @@ describe("syncManager", () => {
         "a1",
         0,
         expect.any(Function),
+        expect.any(AbortSignal),
       );
     });
   });
@@ -386,6 +387,7 @@ describe("syncManager", () => {
         range.startDate,
         range.endExclusiveDate,
         expect.any(Function),
+        expect.any(AbortSignal),
       );
       expect(gmailSyncPeriod).not.toHaveBeenCalled();
     });
@@ -404,6 +406,7 @@ describe("syncManager", () => {
         range.endExclusiveDate,
         "900",
         expect.any(Function),
+        expect.any(AbortSignal),
       );
       expect(imapSyncPeriod).not.toHaveBeenCalled();
     });
@@ -417,7 +420,12 @@ describe("syncManager", () => {
       vi.mocked(imapSyncFolderMissing).mockResolvedValue({ fetched: 5 });
 
       await syncMissingForFolder("imap-1", "INBOX");
-      expect(imapSyncFolderMissing).toHaveBeenCalledWith("imap-1", "INBOX", expect.any(Function));
+      expect(imapSyncFolderMissing).toHaveBeenCalledWith(
+        "imap-1",
+        "INBOX",
+        expect.any(Function),
+        expect.any(AbortSignal),
+      );
 
       mockGetAccount.mockResolvedValue(makeGmailAccount("g-1", "900"));
       vi.mocked(syncMissingForLabel).mockResolvedValue({ fetched: 3 });
@@ -429,6 +437,7 @@ describe("syncManager", () => {
         "SENT",
         "900",
         expect.any(Function),
+        expect.any(AbortSignal),
       );
     });
 
@@ -458,10 +467,35 @@ describe("syncManager", () => {
 
       // Single-folder missing sync on fast-acc should finish immediately without waiting for slow-acc
       await syncMissingForFolder("fast-acc", "Drafts");
-      expect(imapSyncFolderMissing).toHaveBeenCalledWith("fast-acc", "Drafts", expect.any(Function));
+      expect(imapSyncFolderMissing).toHaveBeenCalledWith(
+        "fast-acc",
+        "Drafts",
+        expect.any(Function),
+        expect.any(AbortSignal),
+      );
 
       resolveSlow();
       await slowPromise;
+    });
+
+    it("triggers periodic background sync every 2 minutes", async () => {
+      vi.useFakeTimers();
+      try {
+        mockGetAccount.mockResolvedValue(makeGmailAccount("a1", "100"));
+        mockDeltaSync.mockResolvedValue(undefined);
+
+        startBackgroundSync(["a1"], true);
+        expect(mockDeltaSync).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(119_000);
+        expect(mockDeltaSync).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(mockDeltaSync).toHaveBeenCalledTimes(1);
+      } finally {
+        stopBackgroundSync();
+        vi.useRealTimers();
+      }
     });
   });
 });

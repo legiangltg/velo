@@ -82,11 +82,13 @@ vi.mock("@/stores/accountStore", () => ({
     }),
 }));
 
+let mockContactSidebarVisible = false;
+
 vi.mock("@/stores/uiStore", () => ({
   useUIStore: Object.assign(
     (selector: (s: Record<string, unknown>) => unknown) =>
       selector({
-        contactSidebarVisible: false,
+        contactSidebarVisible: mockContactSidebarVisible,
         toggleContactSidebar: vi.fn(),
         taskSidebarVisible: false,
         markAsReadBehavior: "instant",
@@ -125,10 +127,14 @@ vi.mock("@/services/db/imageAllowlist", () => ({
 }));
 
 const mockGetThreadNote = vi.fn();
+const mockGetMessageNotesForThread = vi.fn().mockResolvedValue(new Map());
 vi.mock("@/services/db/threadNotes", () => ({
   getThreadNote: (...args: unknown[]) => mockGetThreadNote(...args),
+  getMessageNotesForThread: (...args: unknown[]) => mockGetMessageNotesForThread(...args),
   upsertThreadNote: vi.fn().mockResolvedValue(undefined),
   deleteThreadNote: vi.fn().mockResolvedValue(undefined),
+  upsertMessageNote: vi.fn().mockResolvedValue(undefined),
+  deleteMessageNote: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock("./ActionBar", () => ({
@@ -165,7 +171,9 @@ vi.mock("./InlineReply", () => ({
   InlineReply: () => null,
 }));
 vi.mock("./ContactSidebar", () => ({
-  ContactSidebar: () => null,
+  ContactSidebar: ({ email, name }: { email: string; name: string | null }) => (
+    <div data-testid="contact-sidebar" data-email={email} data-name={name ?? ""} />
+  ),
 }));
 vi.mock("@/components/tasks/TaskSidebar", () => ({
   TaskSidebar: () => null,
@@ -184,14 +192,16 @@ vi.mock("./MessageItem", () => ({
       isLast: boolean;
       defaultExpanded?: boolean;
       focused?: boolean;
+      onSelect?: () => void;
     }
-  >(function MockMessageItem({ message, isLast, defaultExpanded, focused }, ref) {
+  >(function MockMessageItem({ message, isLast, defaultExpanded, focused, onSelect }, ref) {
     return (
       <div
         ref={ref}
         data-testid={`msg-${message.id}`}
         data-expanded={String(defaultExpanded ?? isLast)}
         data-focused={String(Boolean(focused))}
+        onClick={onSelect}
       >
         {message.from_name}
       </div>
@@ -224,6 +234,7 @@ function makeThread(overrides: Partial<Thread> = {}): Thread {
 describe("ThreadView target message expansion", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockContactSidebarVisible = false;
     mockReturnedMessages = mockMessages;
     mockGetThreadNote.mockResolvedValue(null);
     Element.prototype.scrollIntoView = vi.fn();
@@ -369,5 +380,60 @@ describe("ThreadView target message expansion", () => {
         cc: ["carol@example.com"],
       }),
     );
+  });
+
+  it("reloads messages when velo-sync-done fires so grouped thread count matches synced messages", async () => {
+    render(<ThreadView thread={makeThread({ messageCount: 2 })} />);
+
+    expect(await screen.findByText("2 messages in this thread")).toBeInTheDocument();
+
+    mockReturnedMessages = [
+      ...mockMessages,
+      {
+        ...mockMessages[1]!,
+        id: "m-newest",
+        date: 3000,
+      },
+    ];
+    window.dispatchEvent(new Event("velo-sync-done"));
+
+    expect(await screen.findByText("3 messages in this thread")).toBeInTheDocument();
+  });
+
+  it("updates ContactSidebar to reflect the selected email and resolves external recipient for sent replies", async () => {
+    mockContactSidebarVisible = true;
+    mockReturnedMessages = [
+      mockMessages[0]!, // Alice -> Me
+      {
+        ...mockMessages[1]!, // Me -> Bob
+        id: "m-sent-to-bob",
+        from_address: "me@example.com",
+        from_name: "Me",
+        to_addresses: '"Bob" <bob@partner.com>',
+      },
+      {
+        ...mockMessages[0]!,
+        id: "m-carol",
+        from_address: "carol@vendor.com",
+        from_name: "Carol",
+        date: 3000,
+      },
+    ];
+
+    render(<ThreadView thread={makeThread({ messageCount: 3 })} />);
+
+    // Initially focuses newest message (Carol)
+    await waitFor(() => {
+      expect(screen.getByTestId("contact-sidebar")).toHaveAttribute("data-email", "carol@vendor.com");
+    });
+
+    // Clicking first message selects Alice
+    fireEvent.click(screen.getByTestId("msg-m-older"));
+    expect(screen.getByTestId("contact-sidebar")).toHaveAttribute("data-email", "alice@example.com");
+
+    // Clicking second message (sent by user to Bob) resolves Bob rather than user's own email
+    fireEvent.click(screen.getByTestId("msg-m-sent-to-bob"));
+    expect(screen.getByTestId("contact-sidebar")).toHaveAttribute("data-email", "bob@partner.com");
+    expect(screen.getByTestId("contact-sidebar")).toHaveAttribute("data-name", "Bob");
   });
 });

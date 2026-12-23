@@ -1163,3 +1163,237 @@ export async function deleteSingleMessage(
     return { success: false, error: classified.message };
   }
 }
+
+/**
+ * Manually merge 2 or more threads into a single grouped conversation thread.
+ * Moves all messages, per-message notes, thread notes, tasks, follow-ups,
+ * scheduled emails, and merged labels into the canonical target thread.
+ */
+export async function mergeThreads(
+  accountId: string,
+  threadIds: string[],
+  preferredTargetThreadId?: string,
+): Promise<{ success: boolean; mergedThreadId?: string; error?: string }> {
+  const uniqueIds = [...new Set(threadIds.filter(Boolean))];
+  if (uniqueIds.length === 0) {
+    return { success: false, error: "No threads selected" };
+  }
+  if (uniqueIds.length === 1) {
+    return { success: true, mergedThreadId: uniqueIds[0] };
+  }
+
+  try {
+    const db = await getDb();
+    const placeholders = uniqueIds.map((_, i) => `$${i + 2}`).join(", ");
+    const threadRows = await db.select<
+      {
+        id: string;
+        subject: string | null;
+        last_message_at: number | null;
+        is_pinned: number;
+        is_muted: number;
+      }[]
+    >(
+      `SELECT id, subject, last_message_at, is_pinned, is_muted
+       FROM threads
+       WHERE account_id = $1 AND id IN (${placeholders})`,
+      [accountId, ...uniqueIds],
+    );
+
+    if (threadRows.length < 2) {
+      return { success: true, mergedThreadId: threadRows[0]?.id ?? uniqueIds[0] };
+    }
+
+    // If an explicit preferred target thread was chosen by the user, keep it as target.
+    // Otherwise prefer non-split thread ordered earliest first so original subject is kept.
+    const sortedRows = [...threadRows].sort((a, b) => {
+      if (preferredTargetThreadId) {
+        if (a.id === preferredTargetThreadId) return -1;
+        if (b.id === preferredTargetThreadId) return 1;
+      }
+      const aSplit = a.id.startsWith("split-") ? 1 : 0;
+      const bSplit = b.id.startsWith("split-") ? 1 : 0;
+      if (aSplit !== bSplit) return aSplit - bSplit;
+      const aTime = a.last_message_at ?? Number.MAX_SAFE_INTEGER;
+      const bTime = b.last_message_at ?? Number.MAX_SAFE_INTEGER;
+      if (aTime !== bTime) return aTime - bTime;
+      return a.id.localeCompare(b.id);
+    });
+
+    const targetThread = sortedRows[0]!;
+    const targetThreadId = targetThread.id;
+    const sourceIds = sortedRows.slice(1).map((r) => r.id);
+    const sourcePlaceholders = sourceIds.map((_, i) => `$${i + 3}`).join(", ");
+    const sourcePlaceholdersForAccount = sourceIds.map((_, i) => `$${i + 2}`).join(", ");
+
+    // Merge labels across all selected threads (UNREAD/STARRED recomputed below)
+    const labelRows = await db.select<{ label_id: string }[]>(
+      `SELECT DISTINCT label_id FROM thread_labels
+       WHERE account_id = $1 AND thread_id IN (${placeholders})`,
+      [accountId, ...uniqueIds],
+    );
+    const mergedLabels = new Set<string>();
+    for (const row of labelRows) {
+      if (row.label_id !== "UNREAD" && row.label_id !== "STARRED") {
+        mergedLabels.add(row.label_id);
+      }
+    }
+
+    // Merge thread_notes (preserve all notes if multiple threads had notes)
+    const noteRows = await db.select<{ thread_id: string; note: string }[]>(
+      `SELECT thread_id, note FROM thread_notes
+       WHERE account_id = $1 AND thread_id IN (${placeholders})`,
+      [accountId, ...uniqueIds],
+    );
+    const combinedNote = noteRows
+      .sort((a, b) => (a.thread_id === targetThreadId ? -1 : b.thread_id === targetThreadId ? 1 : 0))
+      .map((r) => r.note.trim())
+      .filter(Boolean)
+      .join("\n\n");
+
+    // Preserve pinned / muted flags if any merged thread had them
+    const anyPinned = threadRows.some((r) => r.is_pinned === 1) ? 1 : 0;
+    const anyMuted = threadRows.some((r) => r.is_muted === 1) ? 1 : 0;
+
+    // Move messages & message_notes & linked tasks / scheduled_emails to targetThreadId
+    await db.execute(
+      `UPDATE messages SET thread_id = $1
+       WHERE account_id = $2 AND thread_id IN (${sourcePlaceholders})`,
+      [targetThreadId, accountId, ...sourceIds],
+    );
+    await db.execute(
+      `UPDATE message_notes SET thread_id = $1
+       WHERE account_id = $2 AND thread_id IN (${sourcePlaceholders})`,
+      [targetThreadId, accountId, ...sourceIds],
+    );
+    await db.execute(
+      `UPDATE tasks SET thread_id = $1
+       WHERE thread_account_id = $2 AND thread_id IN (${sourcePlaceholders})`,
+      [targetThreadId, accountId, ...sourceIds],
+    );
+    await db.execute(
+      `UPDATE scheduled_emails SET thread_id = $1
+       WHERE account_id = $2 AND thread_id IN (${sourcePlaceholders})`,
+      [targetThreadId, accountId, ...sourceIds],
+    );
+
+    // Reassign follow-up reminder if target has none and a source has one
+    const targetFollowUps = await db.select<{ id: string }[]>(
+      "SELECT id FROM follow_up_reminders WHERE account_id = $1 AND thread_id = $2 LIMIT 1",
+      [accountId, targetThreadId],
+    );
+    if (targetFollowUps.length === 0) {
+      const sourceFollowUps = await db.select<{ id: string }[]>(
+        `SELECT id FROM follow_up_reminders
+         WHERE account_id = $1 AND thread_id IN (${sourcePlaceholdersForAccount})
+         ORDER BY remind_at ASC LIMIT 1`,
+        [accountId, ...sourceIds],
+      );
+      if (sourceFollowUps[0]) {
+        await db.execute(
+          "UPDATE follow_up_reminders SET thread_id = $1 WHERE id = $2",
+          [targetThreadId, sourceFollowUps[0].id],
+        );
+      }
+    }
+    await db.execute(
+      `DELETE FROM follow_up_reminders
+       WHERE account_id = $1 AND thread_id IN (${sourcePlaceholdersForAccount})`,
+      [accountId, ...sourceIds],
+    );
+
+    // Save combined thread note if any existed
+    await db.execute(
+      `DELETE FROM thread_notes
+       WHERE account_id = $1 AND thread_id IN (${sourcePlaceholdersForAccount})`,
+      [accountId, ...sourceIds],
+    );
+    if (combinedNote) {
+      await db.execute(
+        `INSERT INTO thread_notes (account_id, thread_id, note, created_at, updated_at)
+         VALUES ($1, $2, $3, unixepoch(), unixepoch())
+         ON CONFLICT(account_id, thread_id) DO UPDATE SET
+           note = $3, updated_at = unixepoch()`,
+        [accountId, targetThreadId, combinedNote],
+      );
+    }
+
+    // Clear stale AI cache & clean up source thread metadata
+    await db.execute(
+      `DELETE FROM ai_cache
+       WHERE account_id = $1 AND thread_id IN (${placeholders})`,
+      [accountId, ...uniqueIds],
+    );
+    await db.execute(
+      `DELETE FROM thread_categories
+       WHERE account_id = $1 AND thread_id IN (${sourcePlaceholdersForAccount})`,
+      [accountId, ...sourceIds],
+    );
+    await db.execute(
+      `DELETE FROM thread_labels
+       WHERE account_id = $1 AND thread_id IN (${sourcePlaceholdersForAccount})`,
+      [accountId, ...sourceIds],
+    );
+
+    for (const srcId of sourceIds) {
+      await deleteThreadIfEmpty(accountId, srcId);
+    }
+
+    // Recompute thread stats (count, last_message_at, snippet, is_read, is_starred, has_attachments)
+    const stats = await recomputeThreadStats(accountId, targetThreadId);
+    if (stats) {
+      if (!stats.isRead) mergedLabels.add("UNREAD");
+      if (stats.isStarred) mergedLabels.add("STARRED");
+    }
+
+    await db.execute(
+      "DELETE FROM thread_labels WHERE account_id = $1 AND thread_id = $2",
+      [accountId, targetThreadId],
+    );
+    for (const labelId of mergedLabels) {
+      await db.execute(
+        "INSERT OR IGNORE INTO thread_labels (account_id, thread_id, label_id) VALUES ($1, $2, $3)",
+        [accountId, targetThreadId, labelId],
+      );
+    }
+
+    await db.execute(
+      "UPDATE threads SET is_pinned = $1, is_muted = $2 WHERE account_id = $3 AND id = $4",
+      [anyPinned, anyMuted, accountId, targetThreadId],
+    );
+
+    // Update Zustand thread store & active selection
+    const store = useThreadStore.getState();
+    const currentlyViewedId = getSelectedThreadId();
+    for (const srcId of sourceIds) {
+      store.removeThread(srcId);
+    }
+    if (stats) {
+      store.updateThread(targetThreadId, {
+        messageCount: stats.messageCount,
+        isRead: stats.isRead,
+        isStarred: stats.isStarred,
+        isPinned: anyPinned === 1,
+        isMuted: anyMuted === 1,
+        labelIds: [...mergedLabels],
+      });
+    }
+    store.clearMultiSelect();
+    if (currentlyViewedId && sourceIds.includes(currentlyViewedId)) {
+      store.selectThread(targetThreadId);
+      navigateToThread(targetThreadId);
+    }
+
+    dispatchThreadListEvents();
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("velo-thread-merged", { detail: { accountId, threadId: targetThreadId } }),
+      );
+    }
+
+    return { success: true, mergedThreadId: targetThreadId };
+  } catch (err) {
+    const classified = classifyError(err);
+    return { success: false, error: classified.message };
+  }
+}

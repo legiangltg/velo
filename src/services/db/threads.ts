@@ -70,7 +70,24 @@ function buildScopedThreadQuery(
   return `
     WITH paged_threads AS (
       SELECT
-        t.*,
+        t.id,
+        t.account_id,
+        t.subject,
+        t.snippet,
+        t.last_message_at,
+        (
+          SELECT COUNT(DISTINCT COALESCE(NULLIF(LOWER(REPLACE(REPLACE(TRIM(m_cnt.message_id_header), '<', ''), '>', '')), ''), m_cnt.id))
+          FROM messages m_cnt
+          WHERE m_cnt.account_id = t.account_id AND m_cnt.thread_id = t.id
+        ) AS message_count,
+        t.is_read,
+        t.is_starred,
+        t.is_important,
+        t.has_attachments,
+        t.is_snoozed,
+        t.snooze_until,
+        t.is_pinned,
+        t.is_muted,
         (SELECT a.email FROM accounts a WHERE a.id = t.account_id LIMIT 1) AS account_email
       ${fromAndWhereSql}
       ORDER BY t.is_pinned DESC, t.last_message_at DESC
@@ -423,23 +440,36 @@ export async function recomputeThreadStats(
   threadId: string,
 ): Promise<{ isRead: boolean; isStarred: boolean; messageCount: number } | null> {
   const db = await getDb();
-  const msgs = await db.select<
+  const rawMsgs = await db.select<
     {
+      id?: string;
       subject: string | null;
       snippet: string | null;
       date: number;
       is_read: number;
       is_starred: number;
+      message_id_header?: string | null;
     }[]
   >(
-    `SELECT subject, snippet, date, is_read, is_starred
+    `SELECT id, subject, snippet, date, is_read, is_starred, message_id_header
      FROM messages
      WHERE account_id = $1 AND thread_id = $2
      ORDER BY date ASC`,
     [accountId, threadId],
   );
 
-  if (msgs.length === 0) return null;
+  if (rawMsgs.length === 0) return null;
+
+  // Deduplicate rows sharing the same normalized RFC Message-ID so Sent + All Mail
+  // copies count once, matching getMessagesForThread().
+  const seenRfcIds = new Set<string>();
+  const msgs = rawMsgs.filter((m) => {
+    const bare = (m.message_id_header ?? "").trim().replace(/^<|>$/g, "").trim().toLowerCase();
+    if (!bare) return true;
+    if (seenRfcIds.has(bare)) return false;
+    seenRfcIds.add(bare);
+    return true;
+  });
 
   const firstMsg = msgs[0]!;
   const lastMsg = msgs[msgs.length - 1]!;
@@ -481,7 +511,28 @@ export async function getThreadById(
 ): Promise<DbThread | undefined> {
   const db = await getDb();
   const rows = await db.select<DbThread[]>(
-    `SELECT t.*, m.from_name, m.from_address FROM threads t
+    `SELECT
+       t.id,
+       t.account_id,
+       t.subject,
+       t.snippet,
+       t.last_message_at,
+       (
+         SELECT COUNT(DISTINCT COALESCE(NULLIF(LOWER(REPLACE(REPLACE(TRIM(m_cnt.message_id_header), '<', ''), '>', '')), ''), m_cnt.id))
+         FROM messages m_cnt
+         WHERE m_cnt.account_id = t.account_id AND m_cnt.thread_id = t.id
+       ) AS message_count,
+       t.is_read,
+       t.is_starred,
+       t.is_important,
+       t.has_attachments,
+       t.is_snoozed,
+       t.snooze_until,
+       t.is_pinned,
+       t.is_muted,
+       m.from_name,
+       m.from_address
+     FROM threads t
      LEFT JOIN messages m ON m.account_id = t.account_id AND m.thread_id = t.id
        AND m.date = (SELECT MAX(m2.date) FROM messages m2 WHERE m2.account_id = t.account_id AND m2.thread_id = t.id)
      WHERE t.account_id = $1 AND t.id = $2

@@ -107,6 +107,17 @@ export function ContactSidebar({ email, name, accountId, onClose }: ContactSideb
     loadedRef.current = email;
     let cancelled = false;
 
+    setContact(null);
+    setAvatarUrl(null);
+    setStats(null);
+    setRecentThreads([]);
+    setAttachments([]);
+    setSameDomainContacts([]);
+    setAuthResults(null);
+    setNotes("");
+    setNotesExpanded(false);
+    setEditingName(false);
+
     // Load contact + avatar
     getContactByEmail(email).then((c) => {
       if (cancelled) return;

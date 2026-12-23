@@ -2,14 +2,19 @@ import { useState, useEffect } from "react";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { useContextMenuStore } from "@/stores/contextMenuStore";
 import { useThreadStore, type Thread } from "@/stores/threadStore";
-import { confirmGroupedThreadDelete, hasGroupedThreads } from "@/stores/confirmDialogStore";
+import {
+  confirmGroupedThreadDelete,
+  confirmPermanentThreadDelete,
+  hasGroupedThreads,
+  resolveThreadsWithLiveCounts,
+} from "@/stores/confirmDialogStore";
 import { useAccountStore } from "@/stores/accountStore";
-import { getActiveLabel } from "@/router/navigate";
+import { getActiveLabel, navigateToThread } from "@/router/navigate";
 import { useComposerStore } from "@/stores/composerStore";
 import { useLabelStore } from "@/stores/labelStore";
-import { archiveThread, trashThread, untrashThread, permanentDeleteThread, markThreadRead, starThread, spamThread, addThreadLabel, removeThreadLabel } from "@/services/emailActions";
+import { archiveThread, trashThread, untrashThread, permanentDeleteThread, markThreadRead, starThread, spamThread, addThreadLabel, removeThreadLabel, mergeThreads } from "@/services/emailActions";
 import { deleteThread as deleteThreadFromDb, pinThread as pinThreadDb, unpinThread as unpinThreadDb, muteThread as muteThreadDb, unmuteThread as unmuteThreadDb } from "@/services/db/threads";
-import { deleteDraftsForThread } from "@/services/gmail/draftDeletion";
+import { deleteDraftsForThread, deleteDraftsForImapThread } from "@/services/gmail/draftDeletion";
 import { getGmailClient } from "@/services/gmail/tokenManager";
 import { getMessagesForThread } from "@/services/db/messages";
 import { snoozeThread } from "@/services/snooze/snoozeManager";
@@ -43,6 +48,7 @@ import {
   Code,
   RefreshCw,
   Columns2,
+  Merge,
 } from "lucide-react";
 import { openCompareWindow } from "@/utils/compareWindow";
 import { triggerSync } from "@/services/gmail/syncManager";
@@ -208,6 +214,9 @@ function ThreadMenu({
   const activeLabel = getActiveLabel();
   const labels = useLabelStore((s) => s.labels);
   const openComposer = useComposerStore((s) => s.openComposer);
+  const mergeSession = useThreadStore((s) => s.mergeSession);
+  const startMergeSession = useThreadStore((s) => s.startMergeSession);
+  const addMergeSources = useThreadStore((s) => s.addMergeSources);
   const [quickSteps, setQuickSteps] = useState<DbQuickStep[]>([]);
 
   useEffect(() => {
@@ -312,9 +321,22 @@ function ThreadMenu({
     const targetThreads = targetIds
       .map((id) => threads.find((t) => t.id === id))
       .filter((t): t is Thread => Boolean(t));
-    if (
-      hasGroupedThreads(targetThreads) &&
-      !(await confirmGroupedThreadDelete(targetThreads, isTrashView || isDraftsView))
+    const resolvedThreads = await resolveThreadsWithLiveCounts(
+      activeAccountId,
+      targetIds,
+      targetThreads,
+    );
+    if (isTrashView || isDraftsView) {
+      if (
+        !(await confirmPermanentThreadDelete(resolvedThreads, targetIds.length, {
+          draftsOnly: isDraftsView,
+        }))
+      ) {
+        return;
+      }
+    } else if (
+      hasGroupedThreads(resolvedThreads) &&
+      !(await confirmGroupedThreadDelete(resolvedThreads, false))
     ) {
       return;
     }
@@ -325,7 +347,8 @@ function ThreadMenu({
       } else if (isDraftsView) {
         const account = useAccountStore.getState().accounts.find((a) => a.id === activeAccountId);
         if (account?.provider === "imap") {
-          await permanentDeleteThread(activeAccountId, id, []);
+          useThreadStore.getState().removeThread(id);
+          await deleteDraftsForImapThread(activeAccountId, id);
         } else {
           useThreadStore.getState().removeThread(id);
           try {
@@ -345,9 +368,15 @@ function ThreadMenu({
     const targetThreads = targetIds
       .map((id) => threads.find((t) => t.id === id))
       .filter((t): t is Thread => Boolean(t));
+    const resolvedThreads = await resolveThreadsWithLiveCounts(
+      activeAccountId,
+      targetIds,
+      targetThreads,
+    );
     if (
-      hasGroupedThreads(targetThreads) &&
-      !(await confirmGroupedThreadDelete(targetThreads, true))
+      !(await confirmPermanentThreadDelete(resolvedThreads, targetIds.length, {
+        draftsOnly: isDraftsView,
+      }))
     ) {
       return;
     }
@@ -355,8 +384,8 @@ function ThreadMenu({
       if (isDraftsView) {
         const account = useAccountStore.getState().accounts.find((a) => a.id === activeAccountId);
         if (account?.provider === "imap") {
-          await permanentDeleteThread(activeAccountId, id, []);
-          await deleteThreadFromDb(activeAccountId, id);
+          useThreadStore.getState().removeThread(id);
+          await deleteDraftsForImapThread(activeAccountId, id);
         } else {
           useThreadStore.getState().removeThread(id);
           try {
@@ -673,20 +702,66 @@ function ThreadMenu({
       disabled: isMulti,
       action: handlePopOut,
     },
-    ...(isMulti
-      ? [{
-        id: "compare",
-        label: t("contextMenu.compareEmails", { count: targetIds.length }),
-        icon: Columns2,
-        disabled: targetIds.length > 4,
-        action: () => {
-          openCompareWindow(
-            activeAccountId,
-            targetIds,
-            t("compare.windowTitle", { count: targetIds.length }),
-          );
+    ...(!isMulti
+      ? [
+        {
+          id: "set-merge-target",
+          label: t("contextMenu.setMergeTarget"),
+          icon: Merge,
+          action: () => {
+            startMergeSession(activeAccountId, thread);
+          },
         },
-      }]
+      ]
+      : []),
+    ...(mergeSession && mergeSession.accountId === activeAccountId
+      ? (() => {
+        const pickedThreads = targetIds
+          .map((id) => threads.find((th) => th.id === id))
+          .filter((th): th is Thread => th !== undefined && th.id !== mergeSession.target.id);
+        if (pickedThreads.length === 0) return [];
+        return [
+          {
+            id: "add-to-merge-session",
+            label: t("contextMenu.addToMergeSession", { count: pickedThreads.length }),
+            icon: Merge,
+            action: () => {
+              addMergeSources(activeAccountId, pickedThreads);
+            },
+          },
+        ];
+      })()
+      : []),
+    ...(isMulti
+      ? [
+        {
+          id: "merge-threads",
+          label: t("contextMenu.mergeThreads", { count: targetIds.length }),
+          icon: Merge,
+          action: async () => {
+            const res = await mergeThreads(activeAccountId, targetIds);
+            if (res.success && res.mergedThreadId) {
+              useThreadStore.getState().selectThread(res.mergedThreadId);
+              navigateToThread(res.mergedThreadId);
+            } else if (res.error) {
+              console.error("Failed to merge threads:", res.error);
+            }
+          },
+        },
+        {
+          id: "compare",
+          label: t("contextMenu.compareEmails", { count: targetIds.length }),
+          icon: Columns2,
+          disabled: targetIds.length > 4,
+          action: () => {
+            openCompareWindow(
+              activeAccountId,
+              targetIds,
+              t("compare.windowTitle", { count: targetIds.length }),
+            );
+          },
+        },
+      ]
       : []),
   ];
 

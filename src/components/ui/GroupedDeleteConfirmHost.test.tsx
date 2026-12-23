@@ -119,4 +119,23 @@ describe("GroupedDeleteConfirmHost & confirmGroupedThreadDelete", () => {
     fireEvent.click(screen.getByRole("button", { name: "Delete Permanently" }));
     expect(await multiPromise).toBe(true);
   });
+
+  it("reassures that non-draft sibling messages are preserved when deleting grouped drafts", async () => {
+    render(<GroupedDeleteConfirmHost />);
+
+    let draftPromise!: Promise<boolean>;
+    act(() => {
+      draftPromise = confirmPermanentThreadDelete([{ messageCount: 5 }], 1, { draftsOnly: true });
+    });
+
+    expect(screen.getByText("Delete draft(s) in grouped conversation?")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "This conversation groups 5 messages together. Only the draft message(s) will be permanently deleted; other received/sent emails in the group will be preserved.",
+      ),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete draft" }));
+    expect(await draftPromise).toBe(true);
+  });
 });

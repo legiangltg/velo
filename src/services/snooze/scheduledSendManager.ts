@@ -37,6 +37,12 @@ export async function checkScheduledEmails(): Promise<void> {
         }
       }
 
+      const { resolveReplyHeaders } = await import("@/utils/replyHeaders");
+      const { inReplyTo, references } = await resolveReplyHeaders(
+        email.account_id,
+        email.reply_to_message_id,
+      );
+
       const raw = buildRawEmail({
         from: account.email,
         to: email.to_addresses.split(",").map((a) => a.trim()).filter(Boolean),
@@ -48,6 +54,8 @@ export async function checkScheduledEmails(): Promise<void> {
           : undefined,
         subject: email.subject ?? "",
         htmlBody: email.body_html,
+        inReplyTo,
+        references,
         threadId: email.thread_id ?? undefined,
         attachments,
       });

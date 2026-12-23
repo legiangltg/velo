@@ -85,6 +85,13 @@ describe('normalizeSubject', () => {
   it('handles Re: with no space after colon', () => {
     expect(normalizeSubject('Re:Hello')).toBe('Hello');
   });
+
+  it('strips numbered and localized reply/forward prefixes', () => {
+    expect(normalizeSubject('Re[2]: Báo giá')).toBe('Báo giá');
+    expect(normalizeSubject('Trả lời: Hợp đồng')).toBe('Hợp đồng');
+    expect(normalizeSubject('V/v: Kế hoạch tuần')).toBe('Kế hoạch tuần');
+    expect(normalizeSubject('AW: Meeting notes')).toBe('Meeting notes');
+  });
 });
 
 // ---------------------------------------------------------------------------

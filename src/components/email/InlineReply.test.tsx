@@ -58,6 +58,7 @@ vi.mock("@/utils/quoteHydration", () => ({
 
 vi.mock("@/services/db/settings", () => ({
   getSetting: vi.fn().mockResolvedValue("0"),
+  setSetting: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock("@/stores/accountStore", () => ({
@@ -237,7 +238,8 @@ describe("InlineReply manual AI Draft Reply button", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Forward" }));
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    const forwardButtons = screen.getAllByRole("button", { name: "Forward" });
+    fireEvent.click(forwardButtons[forwardButtons.length - 1]!);
 
     await vi.waitFor(() => {
       expect(mockResolveCidImagesInHtml).toHaveBeenCalled();
@@ -258,5 +260,79 @@ describe("InlineReply manual AI Draft Reply button", () => {
     expect(rawEmail).toContain("QUJD");
     expect(rawEmail).toContain("pic.jpg");
     expect(rawEmail).toContain("AQID");
+  });
+
+  it("includes RFC Message-ID In-Reply-To and References headers instead of internal DB id when replying", async () => {
+    const replyMsgs: DbMessage[] = [
+      {
+        ...sampleMessages[0]!,
+        id: "imap-acct-1-INBOX-42",
+        message_id_header: "personA@example.com",
+        references_header: "<root@example.com>",
+      },
+    ];
+
+    render(
+      <InlineReply
+        thread={sampleThread}
+        messages={replyMsgs}
+        accountId="acct-1"
+        onSent={vi.fn()}
+      />,
+    );
+
+    const replyBtns = screen.getAllByRole("button", { name: "Reply" });
+    fireEvent.click(replyBtns[0]!);
+    const submitBtns = screen.getAllByRole("button", { name: "Reply" });
+    fireEvent.click(submitBtns[submitBtns.length - 1]!);
+
+    await vi.waitFor(() => {
+      expect(mockSendEmail).toHaveBeenCalledTimes(1);
+    });
+
+    const rawBase64Url = mockSendEmail.mock.calls[0]![1] as string;
+    let b64 = rawBase64Url.replace(/-/g, "+").replace(/_/g, "/");
+    while (b64.length % 4 !== 0) b64 += "=";
+    const rawEmail = atob(b64);
+    expect(rawEmail).toContain("In-Reply-To: <personA@example.com>");
+    expect(rawEmail).toContain("References: <root@example.com> <personA@example.com>");
+    expect(rawEmail).not.toContain("In-Reply-To: imap-acct-1-INBOX-42");
+  });
+
+  it("allows attaching and removing files in quick reply and includes them when sending", async () => {
+    const { container } = render(
+      <InlineReply
+        thread={sampleThread}
+        messages={sampleMessages}
+        accountId="acct-1"
+        onSent={vi.fn()}
+      />,
+    );
+
+    const replyBtns = screen.getAllByRole("button", { name: "Reply" });
+    fireEvent.click(replyBtns[0]!);
+
+    expect(container.querySelector("[data-native-context-menu]")).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Attach" })).toBeInTheDocument();
+
+    const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+    const file = new File(["hello attachment"], "notes.txt", { type: "text/plain" });
+    fireEvent.change(fileInput, { target: { files: [file] } });
+
+    expect(await screen.findByText("notes.txt")).toBeInTheDocument();
+
+    const submitBtns = screen.getAllByRole("button", { name: "Reply" });
+    fireEvent.click(submitBtns[submitBtns.length - 1]!);
+
+    await vi.waitFor(() => {
+      expect(mockSendEmail).toHaveBeenCalledTimes(1);
+    });
+
+    const rawBase64Url = mockSendEmail.mock.calls[0]![1] as string;
+    let b64 = rawBase64Url.replace(/-/g, "+").replace(/_/g, "/");
+    while (b64.length % 4 !== 0) b64 += "=";
+    const rawEmail = atob(b64);
+    expect(rawEmail).toContain("multipart/mixed");
+    expect(rawEmail).toContain("notes.txt");
   });
 });

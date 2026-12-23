@@ -12,7 +12,7 @@ import { getVisibleCalendars, upsertCalendar, updateCalendarSyncToken } from "..
 import { upsertCalendarEvent, deleteEventByRemoteId } from "../db/calendarEvents";
 import { useUIStore } from "@/stores/uiStore";
 
-const SYNC_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes — background sync alongside 5-min IMAP IDLE
+const SYNC_INTERVAL_MS = 2 * 60 * 1000; // 2 minutes — background sync alongside 2-min IMAP IDLE
 
 function parseSyncPeriodDays(raw: string | null): number {
   if (raw === null) return 0;

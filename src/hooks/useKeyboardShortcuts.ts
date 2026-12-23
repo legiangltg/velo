@@ -1,7 +1,12 @@
 import { useEffect, useRef } from "react";
 import { useUIStore } from "@/stores/uiStore";
 import { useThreadStore, type Thread } from "@/stores/threadStore";
-import { confirmGroupedThreadDelete, hasGroupedThreads } from "@/stores/confirmDialogStore";
+import {
+  confirmGroupedThreadDelete,
+  confirmPermanentThreadDelete,
+  hasGroupedThreads,
+  resolveThreadsWithLiveCounts,
+} from "@/stores/confirmDialogStore";
 import { useComposerStore } from "@/stores/composerStore";
 import { useAccountStore } from "@/stores/accountStore";
 import { useShortcutStore } from "@/stores/shortcutStore";
@@ -9,7 +14,7 @@ import { useContextMenuStore } from "@/stores/contextMenuStore";
 import { navigateToLabel, navigateToThread, navigateBack, getActiveLabel, getSelectedThreadId } from "@/router/navigate";
 import { archiveThread, trashThread, permanentDeleteThread, starThread, spamThread } from "@/services/emailActions";
 import { deleteThread as deleteThreadFromDb, pinThread as pinThreadDb, unpinThread as unpinThreadDb, muteThread as muteThreadDb, unmuteThread as unmuteThreadDb } from "@/services/db/threads";
-import { deleteDraftsForThread } from "@/services/gmail/draftDeletion";
+import { deleteDraftsForThread, deleteDraftsForImapThread } from "@/services/gmail/draftDeletion";
 import { getGmailClient } from "@/services/gmail/tokenManager";
 import { getMessagesForThread } from "@/services/db/messages";
 import { parseUnsubscribeUrl } from "@/components/email/MessageItem";
@@ -95,18 +100,31 @@ export function useKeyboardShortcuts() {
         return;
       }
 
-      const target = e.target as HTMLElement;
-      const isInputFocused =
-        target.tagName === "INPUT" ||
-        target.tagName === "TEXTAREA" ||
-        target.isContentEditable;
+      const target = e.target as HTMLElement | null;
+      const isInputFocused = Boolean(
+        target &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.tagName === "SELECT" ||
+            target.isContentEditable ||
+            target.closest?.('[contenteditable="true"], .ProseMirror, input, textarea')),
+      );
+      const isInComposerOrDialog = Boolean(
+        target?.closest?.('[data-testid="composer-panel"], [role="dialog"]'),
+      );
 
       const keyMap = useShortcutStore.getState().keyMap;
       const { singleKey, twoKeySequences, ctrlCombos } = getCachedReverseMap(keyMap);
 
-      // Ctrl/Cmd shortcuts work everywhere
+      // Ctrl/Cmd shortcuts work everywhere, except list-selection combos while editing text or inside Composer
       if (e.ctrlKey || e.metaKey) {
         for (const [actionId, binding] of ctrlCombos) {
+          if (
+            (isInputFocused || isInComposerOrDialog) &&
+            (actionId === "action.selectAll" || actionId === "action.selectFromHere")
+          ) {
+            continue;
+          }
           if (matchesKey(binding, e)) {
             e.preventDefault();
             executeAction(actionId);
@@ -325,9 +343,20 @@ async function executeAction(actionId: string): Promise<void> {
       const targetThreads = targetDeleteIds
         .map((id) => threads.find((t) => t.id === id))
         .filter((t): t is Thread => Boolean(t));
-      if (
-        hasGroupedThreads(targetThreads) &&
-        !(await confirmGroupedThreadDelete(targetThreads, isTrashView || isDraftsView))
+      const resolvedThreads = activeAccountId
+        ? await resolveThreadsWithLiveCounts(activeAccountId, targetDeleteIds, targetThreads)
+        : targetThreads;
+      if (isTrashView || isDraftsView) {
+        if (
+          !(await confirmPermanentThreadDelete(resolvedThreads, targetDeleteIds.length, {
+            draftsOnly: isDraftsView,
+          }))
+        ) {
+          break;
+        }
+      } else if (
+        hasGroupedThreads(resolvedThreads) &&
+        !(await confirmGroupedThreadDelete(resolvedThreads, false))
       ) {
         break;
       }
@@ -340,7 +369,8 @@ async function executeAction(actionId: string): Promise<void> {
           } else if (isDraftsView) {
             const account = useAccountStore.getState().accounts.find((a) => a.id === activeAccountId);
             if (account?.provider === "imap") {
-              await permanentDeleteThread(activeAccountId, id, []);
+              useThreadStore.getState().removeThread(id);
+              await deleteDraftsForImapThread(activeAccountId, id);
             } else {
               try {
                 const client = await getGmailClient(activeAccountId);
@@ -361,7 +391,8 @@ async function executeAction(actionId: string): Promise<void> {
         } else if (isDraftsView) {
           const account = useAccountStore.getState().accounts.find((a) => a.id === activeAccountId);
           if (account?.provider === "imap") {
-            await permanentDeleteThread(activeAccountId, selectedId, []);
+            useThreadStore.getState().removeThread(selectedId);
+            await deleteDraftsForImapThread(activeAccountId, selectedId);
           } else {
             try {
               const client = await getGmailClient(activeAccountId);

@@ -5,9 +5,10 @@ import { InlineAttachmentPreview } from "./InlineAttachmentPreview";
 import { AttachmentList, getAttachmentsForMessage } from "./AttachmentList";
 import type { DbMessage } from "@/services/db/messages";
 import type { DbAttachment } from "@/services/db/attachments";
-import { MailMinus, Split, Trash2 } from "lucide-react";
+import { MailMinus, Split, Trash2, StickyNote } from "lucide-react";
 import { AuthBadge } from "./AuthBadge";
 import { AuthWarningBanner } from "./AuthWarningBanner";
+import { ThreadNoteBanner } from "./ThreadNoteBanner";
 import { useTranslation } from "@/i18n";
 
 interface MessageItemProps {
@@ -22,13 +23,18 @@ interface MessageItemProps {
   isTrashView?: boolean;
   totalMessages?: number;
   focused?: boolean;
+  noteText?: string | null;
+  isEditingNote?: boolean;
+  onToggleNote?: (messageId: string) => void;
+  onEditingNoteChange?: (messageId: string, editing: boolean) => void;
+  onNoteChange?: (messageId: string, note: string | null) => void;
   onContextMenu?: (e: React.MouseEvent) => void;
   onUngroup?: (messageId: string) => void;
   onDeleteMessage?: (messageId: string) => void;
   onSelect?: () => void;
 }
 
-export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(function MessageItem({ message, isLast, defaultExpanded, blockImages, senderAllowlisted, accountId, threadId, isSpam, isTrashView = false, totalMessages = 1, focused, onContextMenu, onUngroup, onDeleteMessage, onSelect }, ref) {
+export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(function MessageItem({ message, isLast, defaultExpanded, blockImages, senderAllowlisted, accountId, threadId, isSpam, isTrashView = false, totalMessages = 1, focused, noteText, isEditingNote, onToggleNote, onEditingNoteChange, onNoteChange, onContextMenu, onUngroup, onDeleteMessage, onSelect }, ref) {
   const { t } = useTranslation();
   const initialExpanded = defaultExpanded ?? isLast;
   const [expanded, setExpanded] = useState(initialExpanded);
@@ -96,12 +102,22 @@ export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(fun
   const fromDisplay = message.from_name ?? message.from_address ?? t("common.unknown");
 
   return (
-    <div ref={ref} className={`border-b border-border-secondary last:border-b-0 ${isSpam ? "bg-red-500/8 dark:bg-red-500/10" : ""} ${focused ? "ring-2 ring-inset ring-accent/50" : ""}`} onContextMenu={onContextMenu}>
+    <div
+      ref={ref}
+      className={`border-b border-border-secondary last:border-b-0 ${isSpam ? "bg-red-500/8 dark:bg-red-500/10" : ""} ${focused ? "ring-2 ring-inset ring-accent/50" : ""}`}
+      onContextMenu={onContextMenu}
+      onClick={() => {
+        if (expanded) onSelect?.();
+      }}
+    >
       {/* Header — always visible, click to expand/collapse */}
       <div
         role="button"
         tabIndex={0}
-        onClick={handleToggle}
+        onClick={(e) => {
+          e.stopPropagation();
+          handleToggle();
+        }}
         onKeyDown={(e) => {
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
@@ -121,13 +137,47 @@ export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(fun
                 <AuthBadge authResults={message.auth_results} />
               </span>
               {!expanded && (
-                <span className="text-xs text-text-tertiary truncate block">
-                  {message.snippet}
-                </span>
+                <div className="flex items-center gap-1.5 min-w-0">
+                  {noteText && (
+                    <span
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[0.65rem] font-medium shrink-0 max-w-[180px] truncate"
+                      title={noteText}
+                    >
+                      <StickyNote size={10} className="shrink-0" />
+                      <span className="truncate">{noteText}</span>
+                    </span>
+                  )}
+                  <span className="text-xs text-text-tertiary truncate block">
+                    {message.snippet}
+                  </span>
+                </div>
               )}
             </div>
           </div>
           <div className="flex items-center gap-1 shrink-0 ml-2">
+            {onToggleNote && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (!expanded) {
+                    setExpanded(true);
+                    loadAttachments();
+                    onSelect?.();
+                  }
+                  onToggleNote(message.id);
+                }}
+                className={`p-1 rounded transition-colors ${
+                  noteText || isEditingNote
+                    ? "text-amber-600 dark:text-amber-400 bg-amber-500/15 hover:bg-amber-500/25"
+                    : "hover:bg-bg-tertiary text-text-tertiary hover:text-text-primary"
+                }`}
+                title={noteText ? t("message.editNote") : t("message.addNote")}
+                aria-label={noteText ? t("message.editNote") : t("message.addNote")}
+              >
+                <StickyNote size={13} />
+              </button>
+            )}
             {totalMessages > 1 && onUngroup && !isTrashView && (
               <button
                 type="button"
@@ -185,6 +235,17 @@ export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(fun
       {/* Body — shown when expanded and image setting resolved */}
       {expanded && (
         <div className="px-4 pb-4">
+          <ThreadNoteBanner
+            accountId={accountId ?? message.account_id}
+            threadId={threadId ?? message.thread_id}
+            messageId={message.id}
+            compact
+            noteText={noteText ?? null}
+            isEditing={Boolean(isEditingNote)}
+            onEditingChange={(editing) => onEditingNoteChange?.(message.id, editing)}
+            onNoteChange={(note) => onNoteChange?.(message.id, note)}
+          />
+
           {!authBannerDismissed && (
             <AuthWarningBanner
               authResults={message.auth_results}
@@ -214,6 +275,7 @@ export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(fun
               senderAllowlisted={senderAllowlisted}
               messageId={message.id}
               inlineAttachments={attachments.filter((a) => a.content_id)}
+              onInteract={onSelect}
             />
           ) : (
             <div className="py-8 text-center text-text-tertiary text-sm">{t("common.loading")}</div>

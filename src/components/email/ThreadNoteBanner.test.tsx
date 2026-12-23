@@ -3,10 +3,14 @@ import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 
 const mockUpsertThreadNote = vi.fn();
 const mockDeleteThreadNote = vi.fn();
+const mockUpsertMessageNote = vi.fn();
+const mockDeleteMessageNote = vi.fn();
 
 vi.mock("@/services/db/threadNotes", () => ({
   upsertThreadNote: (...args: unknown[]) => mockUpsertThreadNote(...args),
   deleteThreadNote: (...args: unknown[]) => mockDeleteThreadNote(...args),
+  upsertMessageNote: (...args: unknown[]) => mockUpsertMessageNote(...args),
+  deleteMessageNote: (...args: unknown[]) => mockDeleteMessageNote(...args),
 }));
 
 import { ThreadNoteBanner, THREAD_NOTE_CHANGED_EVENT } from "./ThreadNoteBanner";
@@ -18,6 +22,8 @@ describe("ThreadNoteBanner", () => {
     useUIStore.getState().setLanguage("en");
     mockUpsertThreadNote.mockResolvedValue(undefined);
     mockDeleteThreadNote.mockResolvedValue(undefined);
+    mockUpsertMessageNote.mockResolvedValue(undefined);
+    mockDeleteMessageNote.mockResolvedValue(undefined);
   });
 
   it("renders nothing when no note exists and not editing", () => {
@@ -62,7 +68,7 @@ describe("ThreadNoteBanner", () => {
       expect(onEditingChange).toHaveBeenCalledWith(false);
     });
     expect(events).toEqual([
-      { accountId: "acct-1", threadId: "t-1", note: "Call vendor on Friday" },
+      { accountId: "acct-1", threadId: "t-1", note: "Call vendor on Friday", messageId: null },
     ]);
 
     window.removeEventListener(THREAD_NOTE_CHANGED_EVENT, listener);

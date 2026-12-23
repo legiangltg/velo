@@ -5,12 +5,12 @@ import { useAccountStore } from "@/stores/accountStore";
 import { useActiveLabel } from "@/hooks/useRouteNavigation";
 import { archiveThread, trashThread, untrashThread, permanentDeleteThread, markThreadRead, starThread, spamThread, splitThread } from "@/services/emailActions";
 import { deleteThread as deleteThreadFromDb, pinThread as pinThreadDb, unpinThread as unpinThreadDb, muteThread as muteThreadDb, unmuteThread as unmuteThreadDb } from "@/services/db/threads";
-import { deleteDraftsForThread } from "@/services/gmail/draftDeletion";
+import { deleteDraftsForThread, deleteDraftsForImapThread } from "@/services/gmail/draftDeletion";
 import { snoozeThread } from "@/services/snooze/snoozeManager";
 import { getGmailClient } from "@/services/gmail/tokenManager";
 import { SnoozeDialog } from "./SnoozeDialog";
 import { FollowUpDialog } from "./FollowUpDialog";
-import { Archive, Trash2, RotateCcw, MailOpen, Mail, Star, Clock, Ban, Pin, MailMinus, BellRing, StickyNote, VolumeX, Reply, ReplyAll, Forward, FolderInput, Printer, Download, ExternalLink, PanelRightClose, PanelRightOpen, ListTodo, Split, X } from "lucide-react";
+import { Archive, Trash2, RotateCcw, MailOpen, Mail, Star, Clock, Ban, Pin, MailMinus, BellRing, StickyNote, VolumeX, Reply, ReplyAll, Forward, FolderInput, Printer, Download, ExternalLink, PanelRightClose, PanelRightOpen, ListTodo, Split, X, Merge } from "lucide-react";
 import type { DbMessage } from "@/services/db/messages";
 import { insertFollowUpReminder, getFollowUpForThread, cancelFollowUpForThread } from "@/services/db/followUpReminders";
 import { Button } from "@/components/ui/Button";
@@ -52,6 +52,9 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
   const removeThread = useThreadStore((s) => s.removeThread);
   const activeAccountId = useAccountStore((s) => s.activeAccountId);
   const activeLabel = useActiveLabel();
+  const mergeSession = useThreadStore((s) => s.mergeSession);
+  const startMergeSession = useThreadStore((s) => s.startMergeSession);
+  const toggleMergeSource = useThreadStore((s) => s.toggleMergeSource);
   const [showSnooze, setShowSnooze] = useState(false);
   const [showFollowUp, setShowFollowUp] = useState(false);
   const [hasFollowUp, setHasFollowUp] = useState(false);
@@ -100,11 +103,20 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
     if (!activeAccountId) return;
     const isTrashView = activeLabel === "trash";
     const isDraftsView = activeLabel === "drafts";
-    const effectiveMessageCount = Math.max(thread.messageCount, messages?.length ?? 0);
+    const effectiveMessageCount =
+      messages && messages.length > 0 ? messages.length : thread.messageCount;
     const targetForConfirm = [{ messageCount: effectiveMessageCount }];
-    if (
+    if (isTrashView || isDraftsView) {
+      if (
+        !(await confirmPermanentThreadDelete(targetForConfirm, 1, {
+          draftsOnly: isDraftsView,
+        }))
+      ) {
+        return;
+      }
+    } else if (
       hasGroupedThreads(targetForConfirm) &&
-      !(await confirmGroupedThreadDelete(targetForConfirm, isTrashView || isDraftsView))
+      !(await confirmGroupedThreadDelete(targetForConfirm, false))
     ) {
       return;
     }
@@ -114,7 +126,8 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
     } else if (isDraftsView) {
       const account = useAccountStore.getState().accounts.find((a) => a.id === activeAccountId);
       if (account?.provider === "imap") {
-        await permanentDeleteThread(activeAccountId, thread.id, []);
+        removeThread(thread.id);
+        await deleteDraftsForImapThread(activeAccountId, thread.id);
       } else {
         removeThread(thread.id);
         try {
@@ -131,7 +144,8 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
 
   const handlePermanentDelete = async () => {
     if (!activeAccountId) return;
-    const effectiveMessageCount = Math.max(thread.messageCount, messages?.length ?? 0);
+    const effectiveMessageCount =
+      messages && messages.length > 0 ? messages.length : thread.messageCount;
     if (!(await confirmPermanentThreadDelete([{ messageCount: effectiveMessageCount }], 1))) {
       return;
     }
@@ -418,6 +432,35 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
         <div className="ml-auto" />
 
         {/* Utility group */}
+        {activeAccountId && !isTrashView && (
+          mergeSession && mergeSession.accountId === activeAccountId && mergeSession.target.id !== thread.id ? (
+            <Button
+              variant="secondary"
+              iconOnly
+              icon={<Merge size={15} />}
+              onClick={() => toggleMergeSource(activeAccountId, thread)}
+              title={
+                mergeSession.sources.some((s) => s.id === thread.id)
+                  ? t("emailList.mergePickedToggle")
+                  : t("emailList.addToMergeSession")
+              }
+              className={
+                mergeSession.sources.some((s) => s.id === thread.id)
+                  ? "text-accent bg-accent/10"
+                  : ""
+              }
+            />
+          ) : (
+            <Button
+              variant="secondary"
+              iconOnly
+              icon={<Merge size={15} />}
+              onClick={() => startMergeSession(activeAccountId, thread)}
+              title={t("emailList.setAsMergeTarget")}
+              className={mergeSession?.target.id === thread.id ? "text-accent bg-accent/10" : ""}
+            />
+          )
+        )}
         {(messages?.length ?? thread.messageCount) > 1 && !isTrashView && (
           <Button variant="secondary" iconOnly icon={<Split size={15} />} onClick={handleSplit} title={t("action.splitThread")} />
         )}

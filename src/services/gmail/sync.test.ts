@@ -11,6 +11,7 @@ vi.mock("../db/threads", () => ({
   setThreadLabels: vi.fn(),
   getMutedThreadIds: vi.fn().mockResolvedValue(new Set()),
   getExistingThreadIds: vi.fn().mockResolvedValue(new Set()),
+  recomputeThreadStats: vi.fn(),
 }));
 vi.mock("../db/messages", () => ({
   upsertMessage: vi.fn(),
@@ -230,5 +231,10 @@ describe("syncPeriod prioritization", () => {
     );
     expect(fetchOrder.slice(0, 2)).toEqual(["t-missing-1", "t-missing-2"]);
     expect(fetchOrder[2]).toBe("t-existing");
+
+    const { recomputeThreadStats } = await import("../db/threads");
+    expect(recomputeThreadStats).toHaveBeenCalledWith("account-1", "t-missing-1");
+    expect(recomputeThreadStats).toHaveBeenCalledWith("account-1", "t-missing-2");
+    expect(recomputeThreadStats).toHaveBeenCalledWith("account-1", "t-existing");
   });
 });

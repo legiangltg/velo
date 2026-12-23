@@ -1,10 +1,13 @@
 import { useState, useEffect, useCallback, useMemo, type ReactNode } from "react";
 import { StickyNote, Search, X, ExternalLink, Pencil, Trash2, Check, LayoutGrid, List } from "lucide-react";
 import { useAccountStore } from "@/stores/accountStore";
+import { useThreadStore } from "@/stores/threadStore";
 import {
   getAllNotesForAccount,
   upsertThreadNote,
   deleteThreadNote,
+  upsertMessageNote,
+  deleteMessageNote,
   type ThreadNoteWithContext,
 } from "@/services/db/threadNotes";
 import {
@@ -74,9 +77,14 @@ export function NotesPage() {
   const [searchQuery, setSearchQuery] = useState("");
   const [sortOrder, setSortOrder] = useState<NoteSortOrder>("updatedDesc");
   const [viewMode, setViewMode] = useState<NotesViewMode>(getInitialViewMode);
-  const [editingThreadId, setEditingThreadId] = useState<string | null>(null);
+  const [editingNoteKey, setEditingNoteKey] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
   const [saving, setSaving] = useState(false);
+
+  const getNoteKey = useCallback(
+    (item: ThreadNoteWithContext) => `${item.account_id}:${item.thread_id}:${item.message_id ?? ""}`,
+    [],
+  );
 
   const handleViewModeChange = useCallback((nextMode: NotesViewMode) => {
     setViewMode(nextMode);
@@ -106,7 +114,7 @@ export function NotesPage() {
       setNotes([]);
       setLoading(false);
     }
-    setEditingThreadId(null);
+    setEditingNoteKey(null);
   }, [accountId, loadNotes]);
 
   useEffect(() => {
@@ -145,19 +153,23 @@ export function NotesPage() {
   }, [notes, searchQuery, sortOrder]);
 
   const startEditing = useCallback((item: ThreadNoteWithContext) => {
-    setEditingThreadId(item.thread_id);
+    setEditingNoteKey(getNoteKey(item));
     setEditDraft(item.note);
-  }, []);
+  }, [getNoteKey]);
 
   const handleSaveEdit = useCallback(
-    async (threadId: string) => {
+    async (item: ThreadNoteWithContext) => {
       if (!accountId || saving) return;
       setSaving(true);
       const trimmed = editDraft.trim();
       try {
-        await upsertThreadNote(accountId, threadId, trimmed);
-        emitThreadNoteChanged(accountId, threadId, trimmed || null);
-        setEditingThreadId(null);
+        if (item.message_id) {
+          await upsertMessageNote(accountId, item.message_id, item.thread_id, trimmed);
+        } else {
+          await upsertThreadNote(accountId, item.thread_id, trimmed);
+        }
+        emitThreadNoteChanged(accountId, item.thread_id, trimmed || null, item.message_id);
+        setEditingNoteKey(null);
       } finally {
         setSaving(false);
       }
@@ -166,21 +178,33 @@ export function NotesPage() {
   );
 
   const handleDelete = useCallback(
-    async (threadId: string) => {
+    async (item: ThreadNoteWithContext) => {
       if (!accountId || saving) return;
       setSaving(true);
+      const key = getNoteKey(item);
       try {
-        await deleteThreadNote(accountId, threadId);
-        emitThreadNoteChanged(accountId, threadId, null);
-        if (editingThreadId === threadId) {
-          setEditingThreadId(null);
+        if (item.message_id) {
+          await deleteMessageNote(accountId, item.message_id);
+        } else {
+          await deleteThreadNote(accountId, item.thread_id);
+        }
+        emitThreadNoteChanged(accountId, item.thread_id, null, item.message_id);
+        if (editingNoteKey === key) {
+          setEditingNoteKey(null);
         }
       } finally {
         setSaving(false);
       }
     },
-    [accountId, editingThreadId, saving],
+    [accountId, editingNoteKey, getNoteKey, saving],
   );
+
+  const handleOpenEmail = useCallback((item: ThreadNoteWithContext) => {
+    if (item.message_id) {
+      useThreadStore.getState().setTargetMessage(item.thread_id, item.message_id);
+    }
+    navigateToLabel("all", { threadId: item.thread_id });
+  }, []);
 
   return (
     <div className="flex-1 flex flex-col h-full overflow-hidden">
@@ -290,7 +314,8 @@ export function NotesPage() {
             }
           >
             {filtered.map((item) => {
-              const isEditing = editingThreadId === item.thread_id;
+              const noteKey = getNoteKey(item);
+              const isEditing = editingNoteKey === noteKey;
               const sender = item.from_name || item.from_address || t("common.unknown");
               const subject = item.subject || t("thread.noSubject");
               const editorBlock = (
@@ -301,10 +326,10 @@ export function NotesPage() {
                     onKeyDown={(e) => {
                       if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
                         e.preventDefault();
-                        handleSaveEdit(item.thread_id);
+                        handleSaveEdit(item);
                       } else if (e.key === "Escape") {
                         e.preventDefault();
-                        setEditingThreadId(null);
+                        setEditingNoteKey(null);
                       }
                     }}
                     rows={viewMode === "keep" ? 4 : 3}
@@ -315,7 +340,7 @@ export function NotesPage() {
                   <div className="flex items-center justify-end gap-1.5">
                     <button
                       type="button"
-                      onClick={() => setEditingThreadId(null)}
+                      onClick={() => setEditingNoteKey(null)}
                       disabled={saving}
                       className="inline-flex items-center gap-1 px-2.5 py-1 text-xs text-text-secondary hover:bg-bg-hover rounded transition-colors"
                     >
@@ -324,7 +349,7 @@ export function NotesPage() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => handleSaveEdit(item.thread_id)}
+                      onClick={() => handleSaveEdit(item)}
                       disabled={saving}
                       className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium bg-amber-600 hover:bg-amber-700 text-white rounded transition-colors disabled:opacity-50"
                     >
@@ -338,7 +363,7 @@ export function NotesPage() {
               if (viewMode === "keep") {
                 return (
                   <div
-                    key={`${item.account_id}:${item.thread_id}`}
+                    key={noteKey}
                     className="break-inside-avoid mb-3.5 rounded-xl border border-amber-500/35 bg-amber-50/75 dark:bg-amber-950/20 p-4 shadow-sm hover:shadow-md hover:border-amber-500/55 transition-all flex flex-col gap-3"
                   >
                     {/* Keep card: note content prominent on top */}
@@ -357,7 +382,7 @@ export function NotesPage() {
                     <div className="pt-2.5 border-t border-amber-500/20 flex items-end justify-between gap-2">
                       <button
                         type="button"
-                        onClick={() => navigateToLabel("all", { threadId: item.thread_id })}
+                        onClick={() => handleOpenEmail(item)}
                         className="text-left min-w-0 flex-1 group"
                         title={t("notesPage.openEmail")}
                       >
@@ -383,7 +408,7 @@ export function NotesPage() {
                           </button>
                           <button
                             type="button"
-                            onClick={() => handleDelete(item.thread_id)}
+                            onClick={() => handleDelete(item)}
                             disabled={saving}
                             title={t("thread.noteDelete")}
                             aria-label={t("thread.noteDelete")}
@@ -400,14 +425,14 @@ export function NotesPage() {
 
               return (
                 <div
-                  key={`${item.account_id}:${item.thread_id}`}
+                  key={noteKey}
                   className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3.5 transition-colors hover:border-amber-500/50"
                 >
                   {/* Email context header */}
                   <div className="flex items-start justify-between gap-3">
                     <button
                       type="button"
-                      onClick={() => navigateToLabel("all", { threadId: item.thread_id })}
+                      onClick={() => handleOpenEmail(item)}
                       className="text-left min-w-0 flex-1 group"
                       title={t("notesPage.openEmail")}
                     >
@@ -439,7 +464,7 @@ export function NotesPage() {
                         </button>
                         <button
                           type="button"
-                          onClick={() => handleDelete(item.thread_id)}
+                          onClick={() => handleDelete(item)}
                           disabled={saving}
                           title={t("thread.noteDelete")}
                           aria-label={t("thread.noteDelete")}

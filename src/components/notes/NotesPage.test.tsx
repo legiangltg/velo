@@ -5,12 +5,25 @@ import type { ThreadNoteWithContext } from "@/services/db/threadNotes";
 const mockGetAllNotesForAccount = vi.fn();
 const mockUpsertThreadNote = vi.fn();
 const mockDeleteThreadNote = vi.fn();
+const mockUpsertMessageNote = vi.fn();
+const mockDeleteMessageNote = vi.fn();
 const mockNavigateToLabel = vi.fn();
+const mockSetTargetMessage = vi.fn();
 
 vi.mock("@/services/db/threadNotes", () => ({
   getAllNotesForAccount: (...args: unknown[]) => mockGetAllNotesForAccount(...args),
   upsertThreadNote: (...args: unknown[]) => mockUpsertThreadNote(...args),
   deleteThreadNote: (...args: unknown[]) => mockDeleteThreadNote(...args),
+  upsertMessageNote: (...args: unknown[]) => mockUpsertMessageNote(...args),
+  deleteMessageNote: (...args: unknown[]) => mockDeleteMessageNote(...args),
+}));
+
+vi.mock("@/stores/threadStore", () => ({
+  useThreadStore: {
+    getState: () => ({
+      setTargetMessage: mockSetTargetMessage,
+    }),
+  },
 }));
 
 vi.mock("@/router/navigate", () => ({
@@ -63,6 +76,8 @@ describe("NotesPage", () => {
     mockGetAllNotesForAccount.mockResolvedValue(sampleNotes);
     mockUpsertThreadNote.mockResolvedValue(undefined);
     mockDeleteThreadNote.mockResolvedValue(undefined);
+    mockUpsertMessageNote.mockResolvedValue(undefined);
+    mockDeleteMessageNote.mockResolvedValue(undefined);
   });
 
   it("renders empty state when account has no notes", async () => {
@@ -159,5 +174,51 @@ describe("NotesPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Keep grid view (up to 4 columns)" }));
     expect(screen.getByTestId("notes-container")).toHaveAttribute("data-view-mode", "keep");
     expect(localStorage.getItem("velo_notes_view_mode")).toBe("keep");
+  });
+
+  it("edits, deletes, and jumps directly to specific earlier email for per-message notes", async () => {
+    mockGetAllNotesForAccount.mockResolvedValue([
+      {
+        account_id: "acct-1",
+        thread_id: "t-grouped",
+        message_id: "m-earlier-1",
+        note: "Note on earlier message",
+        created_at: 1000,
+        updated_at: 2500,
+        subject: "Grouped Deal",
+        from_name: "Partner",
+        from_address: "partner@example.com",
+        snippet: "Initial proposal",
+        last_message_at: 2500,
+      },
+    ]);
+
+    render(<NotesPage />);
+
+    expect(await screen.findByText("Grouped Deal")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTitle("Open email"));
+    expect(mockSetTargetMessage).toHaveBeenCalledWith("t-grouped", "m-earlier-1");
+    expect(mockNavigateToLabel).toHaveBeenCalledWith("all", { threadId: "t-grouped" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit note" }));
+    fireEvent.change(screen.getByLabelText("Private Note"), {
+      target: { value: "Updated earlier email note" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save note" }));
+
+    await waitFor(() => {
+      expect(mockUpsertMessageNote).toHaveBeenCalledWith(
+        "acct-1",
+        "m-earlier-1",
+        "t-grouped",
+        "Updated earlier email note",
+      );
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete note" }));
+    await waitFor(() => {
+      expect(mockDeleteMessageNote).toHaveBeenCalledWith("acct-1", "m-earlier-1");
+    });
   });
 });

@@ -342,4 +342,30 @@ describe("threads service - folder-aware queries and recompute", () => {
     expect(sql).toContain("AND t.is_read = 0");
     expect(params).toEqual(["acc-1", "t-trash", "TRASH", 1, 0]);
   });
+
+  it("computes message_count live from messages table in scoped list queries and getThreadById", async () => {
+    const { getThreadById } = await import("./threads");
+
+    mockDb.select.mockResolvedValueOnce([]);
+    await getThreadsForAccount("acc-1", "INBOX", 25, 0);
+    const listSql = mockDb.select.mock.calls[0]![0] as string;
+    expect(listSql).toContain("SELECT COUNT(DISTINCT COALESCE(");
+    expect(listSql).toContain("AS message_count");
+
+    mockDb.select.mockResolvedValueOnce([]);
+    await getThreadById("acc-1", "t-1");
+    const byIdSql = mockDb.select.mock.calls[1]![0] as string;
+    expect(byIdSql).toContain("SELECT COUNT(DISTINCT COALESCE(");
+    expect(byIdSql).toContain("AS message_count");
+  });
+
+  it("recomputeThreadStats deduplicates rows sharing the same normalized RFC Message-ID", async () => {
+    mockDb.select.mockResolvedValueOnce([
+      { id: "m1", subject: "Orig", snippet: "s1", date: 100, is_read: 1, is_starred: 0, message_id_header: "<abc@example.com>" },
+      { id: "m2", subject: "Orig", snippet: "s1", date: 100, is_read: 1, is_starred: 0, message_id_header: "ABC@example.com" },
+    ]);
+
+    const res = await recomputeThreadStats("acc-1", "t-1");
+    expect(res).toEqual({ isRead: true, isStarred: false, messageCount: 1 });
+  });
 });

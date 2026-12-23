@@ -4,6 +4,7 @@ import {
   splitAddressList,
   buildReplyAllRecipients,
   excludeSelfFromAddressArray,
+  resolveRelatedContactForMessage,
 } from "./emailUtils";
 
 describe("normalizeEmail", () => {
@@ -94,5 +95,31 @@ describe("buildReplyAllRecipients", () => {
     expect(excludeSelfFromAddressArray(["me@example.com", "bob@example.com"], ["Me@Example.com"])).toEqual([
       "bob@example.com",
     ]);
+  });
+});
+
+describe("resolveRelatedContactForMessage", () => {
+  it("returns sender for incoming messages and first non-self recipient for outgoing messages", () => {
+    expect(
+      resolveRelatedContactForMessage(
+        {
+          from_address: "alice@example.com",
+          from_name: "Alice",
+          to_addresses: "me@example.com",
+        },
+        "me@example.com",
+      ),
+    ).toEqual({ email: "alice@example.com", name: "Alice" });
+
+    expect(
+      resolveRelatedContactForMessage(
+        {
+          from_address: "me@example.com",
+          from_name: "Me",
+          to_addresses: '"Bob Nguyen" <bob@partner.com>, carol@partner.com',
+        },
+        "Me@Example.com",
+      ),
+    ).toEqual({ email: "bob@partner.com", name: "Bob Nguyen" });
   });
 });
