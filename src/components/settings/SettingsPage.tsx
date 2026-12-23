@@ -246,6 +246,7 @@ export function SettingsPage() {
   const [cacheSizeMb, setCacheSizeMb] = useState<number | null>(null);
   const [clearingCache, setClearingCache] = useState(false);
   const [reauthStatus, setReauthStatus] = useState<Record<string, "idle" | "authorizing" | "done" | "error">>({});
+  const [reauthError, setReauthError] = useState<Record<string, string | null>>({});
   const [resyncStatus, setResyncStatus] = useState<Record<string, "idle" | "syncing" | "done" | "error">>({});
   const [autoArchiveCategories, setAutoArchiveCategories] = useState<Set<string>>(() => new Set());
   const [smartNotifications, setSmartNotifications] = useState(true);
@@ -573,6 +574,7 @@ export function SettingsPage() {
   const handleReauthorizeAccount = useCallback(
     async (accountId: string, email: string) => {
       setReauthStatus((prev) => ({ ...prev, [accountId]: "authorizing" }));
+      setReauthError((prev) => ({ ...prev, [accountId]: null }));
       try {
         const { getAccount } = await import("@/services/db/accounts");
         const dbAccount = await getAccount(accountId);
@@ -583,15 +585,18 @@ export function SettingsPage() {
           await reauthorizeAccount(accountId, email);
         }
         setReauthStatus((prev) => ({ ...prev, [accountId]: "done" }));
+        void triggerSync([accountId]);
         setTimeout(() => {
           setReauthStatus((prev) => ({ ...prev, [accountId]: "idle" }));
         }, 3000);
       } catch (err) {
         console.error("Re-authorization failed:", err);
+        const msg = err instanceof Error ? err.message : String(err ?? "Re-authorization failed");
+        setReauthError((prev) => ({ ...prev, [accountId]: msg }));
         setReauthStatus((prev) => ({ ...prev, [accountId]: "error" }));
         setTimeout(() => {
           setReauthStatus((prev) => ({ ...prev, [accountId]: "idle" }));
-        }, 3000);
+        }, 5000);
       }
     },
     [],
@@ -1068,6 +1073,8 @@ export function SettingsPage() {
                         <option value="500">500 MB</option>
                         <option value="1000">1 GB</option>
                         <option value="2000">2 GB</option>
+                        <option value="5000">5 GB</option>
+                        <option value="10000">10 GB</option>
                       </select>
                     </SettingRow>
                   </Section>
@@ -1371,6 +1378,11 @@ export function SettingsPage() {
                                 <div className="text-xs text-text-tertiary">
                                   {account.email}
                                 </div>
+                                {reauthError[account.id] && (
+                                  <div className="text-xs text-danger mt-1">
+                                    {reauthError[account.id]}
+                                  </div>
+                                )}
                               </div>
                               <div className="flex items-center gap-3" onClick={(e) => e.stopPropagation()}>
                                 <button
@@ -1437,6 +1449,11 @@ export function SettingsPage() {
                                 <div className="text-xs text-text-tertiary">
                                   {account.email}
                                 </div>
+                                {reauthError[account.id] && (
+                                  <div className="text-xs text-danger mt-1">
+                                    {reauthError[account.id]}
+                                  </div>
+                                )}
                               </div>
                               <button
                                 onClick={(e) => {

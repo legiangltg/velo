@@ -14,6 +14,7 @@ export interface DbTask {
   parent_id: string | null;
   thread_id: string | null;
   thread_account_id: string | null;
+  thread_subject?: string | null;
   sort_order: number;
   recurrence_rule: string | null;
   next_recurrence_at: number | null;
@@ -37,14 +38,24 @@ export async function getTasksForAccount(
   const db = await getDb();
   if (includeCompleted) {
     return db.select<DbTask[]>(
-      `SELECT * FROM tasks WHERE (account_id = $1 OR account_id IS NULL) AND parent_id IS NULL
-       ORDER BY is_completed ASC, sort_order ASC, created_at DESC`,
+      `SELECT t.*, th.subject AS thread_subject
+       FROM tasks t
+       LEFT JOIN threads th
+         ON th.id = t.thread_id
+        AND th.account_id = COALESCE(t.thread_account_id, t.account_id)
+       WHERE (t.account_id = $1 OR t.account_id IS NULL) AND t.parent_id IS NULL
+       ORDER BY t.is_completed ASC, t.sort_order ASC, t.created_at DESC`,
       [accountId],
     );
   }
   return db.select<DbTask[]>(
-    `SELECT * FROM tasks WHERE (account_id = $1 OR account_id IS NULL) AND parent_id IS NULL AND is_completed = 0
-     ORDER BY sort_order ASC, created_at DESC`,
+    `SELECT t.*, th.subject AS thread_subject
+     FROM tasks t
+     LEFT JOIN threads th
+       ON th.id = t.thread_id
+      AND th.account_id = COALESCE(t.thread_account_id, t.account_id)
+     WHERE (t.account_id = $1 OR t.account_id IS NULL) AND t.parent_id IS NULL AND t.is_completed = 0
+     ORDER BY t.sort_order ASC, t.created_at DESC`,
     [accountId],
   );
 }

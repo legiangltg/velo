@@ -447,4 +447,22 @@ describe("SettingsPage Accounts OAuth visibility per account", () => {
       expect(mockSetSetting).toHaveBeenCalledWith("sync_period_days_acc-google-oauth", "0");
     });
   });
+
+  it("offers 5 GB and 10 GB attachment cache size options in General settings", async () => {
+    mockTab = "general";
+    mockGetAccount.mockResolvedValue(null);
+
+    render(<SettingsPage />);
+
+    const option5Gb = await screen.findByRole("option", { name: "5 GB" });
+    const option10Gb = await screen.findByRole("option", { name: "10 GB" });
+    expect((option5Gb as HTMLOptionElement).value).toBe("5000");
+    expect((option10Gb as HTMLOptionElement).value).toBe("10000");
+
+    const select = option5Gb.closest("select") as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: "10000" } });
+    await vi.waitFor(() => {
+      expect(mockSetSetting).toHaveBeenCalledWith("attachment_cache_max_mb", "10000");
+    });
+  });
 });

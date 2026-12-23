@@ -21,6 +21,7 @@ import {
 import { handleRecurringTaskCompletion } from "@/services/tasks/taskManager";
 import { TaskItem } from "./TaskItem";
 import { TaskQuickAdd } from "./TaskQuickAdd";
+import { navigateToLabel } from "@/router/navigate";
 
 const PRIORITY_ORDER: Record<TaskPriority, number> = {
   urgent: 0,
@@ -31,9 +32,9 @@ const PRIORITY_ORDER: Record<TaskPriority, number> = {
 };
 
 export function TasksPage() {
+  const activeAccountId = useAccountStore((s) => s.activeAccountId);
   const accounts = useAccountStore((s) => s.accounts);
-  const activeAccount = accounts.find((a) => a.isActive);
-  const accountId = activeAccount?.id ?? null;
+  const accountId = activeAccountId ?? accounts.find((a) => a.isActive)?.id ?? null;
 
   const tasks = useTaskStore((s) => s.tasks);
   const setTasks = useTaskStore((s) => s.setTasks);
@@ -97,7 +98,10 @@ export function TasksPage() {
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
       result = result.filter(
-        (t) => t.title.toLowerCase().includes(q) || t.description?.toLowerCase().includes(q),
+        (t) =>
+          t.title.toLowerCase().includes(q) ||
+          t.description?.toLowerCase().includes(q) ||
+          t.thread_subject?.toLowerCase().includes(q),
       );
     }
 
@@ -180,6 +184,18 @@ export function TasksPage() {
     await dbDeleteTask(id);
     await loadTasks();
   }, [loadTasks]);
+
+  const handleOpenThread = useCallback(
+    (task: DbTask) => {
+      if (!task.thread_id) return;
+      const targetAccountId = task.thread_account_id ?? task.account_id;
+      if (targetAccountId && targetAccountId !== activeAccountId) {
+        useAccountStore.getState().setActiveAccount(targetAccountId);
+      }
+      navigateToLabel("all", { threadId: task.thread_id });
+    },
+    [activeAccountId],
+  );
 
   const handleBulkComplete = useCallback(async () => {
     for (const id of selectedIds) {
@@ -322,6 +338,7 @@ export function TasksPage() {
                       onToggleComplete={handleToggleComplete}
                       onSelect={setSelectedTaskId}
                       onDelete={handleDelete}
+                      onOpenThread={handleOpenThread}
                       isSelected={selectedTaskId === task.id}
                     />
                   ))}

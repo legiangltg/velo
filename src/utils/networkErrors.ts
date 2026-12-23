@@ -27,6 +27,12 @@ const NETWORK_PATTERNS = [
   "tls handshake",
 ];
 
+const OAUTH_EXPIRED_PATTERNS = [
+  "invalid_grant",
+  "token refresh failed",
+  "expired or revoked",
+];
+
 const AUTH_PATTERNS = [
   "authentication failed",
   "login failed",
@@ -56,8 +62,11 @@ export function classifyError(error: unknown): ClassifiedError {
     return { type: "server", isRetryable: true, message };
   }
 
-  // Check IMAP auth error patterns
-  if (AUTH_PATTERNS.some((pattern) => lower.includes(pattern))) {
+  // Check OAuth token expiration / revocation and IMAP auth error patterns
+  if (
+    OAUTH_EXPIRED_PATTERNS.some((pattern) => lower.includes(pattern)) ||
+    AUTH_PATTERNS.some((pattern) => lower.includes(pattern))
+  ) {
     return { type: "auth", isRetryable: false, message };
   }
 
@@ -89,6 +98,9 @@ export function classifyError(error: unknown): ClassifiedError {
 export function formatSyncError(rawError: string): string {
   const lower = rawError.toLowerCase();
 
+  if (OAUTH_EXPIRED_PATTERNS.some((p) => lower.includes(p))) {
+    return translate("network.oauthExpired");
+  }
   if (AUTH_PATTERNS.some((p) => lower.includes(p))) {
     return translate("network.authFailed");
   }

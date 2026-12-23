@@ -48,6 +48,10 @@ describe("tasks DB service", () => {
         expect.not.stringContaining("is_completed = 0"),
         ["acc1"],
       );
+      expect(mockDb.select).toHaveBeenCalledWith(
+        expect.stringContaining("LEFT JOIN threads"),
+        ["acc1"],
+      );
     });
   });
 

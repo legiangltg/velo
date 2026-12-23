@@ -120,6 +120,14 @@ describe("classifyError", () => {
     expect(result.type).toBe("auth");
     expect(result.isRetryable).toBe(false);
   });
+
+  it("classifies Gmail OAuth invalid_grant / expired token errors as non-retryable auth", () => {
+    const result = classifyError(
+      'Token refresh failed: { "error": "invalid_grant", "error_description": "Token has been expired or revoked." }',
+    );
+    expect(result.type).toBe("auth");
+    expect(result.isRetryable).toBe(false);
+  });
 });
 
 describe("formatSyncError", () => {
@@ -133,6 +141,14 @@ describe("formatSyncError", () => {
     expect(formatSyncError("authentication failed for user@test.com")).toBe(
       "Authentication failed \u2014 check your password",
     );
+  });
+
+  it("translates OAuth invalid_grant / expired or revoked token errors", () => {
+    expect(
+      formatSyncError(
+        'Token refresh failed: { "error": "invalid_grant", "error_description": "Token has been expired or revoked." }',
+      ),
+    ).toBe("Session expired or revoked \u2014 go to Settings \u2192 Accounts and click Re-authorize");
   });
 
   it("translates TLS errors", () => {

@@ -8,8 +8,10 @@ import {
   Calendar,
   RepeatIcon,
   Link2,
+  ExternalLink,
 } from "lucide-react";
 import type { DbTask, TaskPriority } from "@/services/db/tasks";
+import { useTranslation } from "@/i18n";
 
 const PRIORITY_COLORS: Record<TaskPriority, string> = {
   none: "text-text-tertiary",
@@ -55,6 +57,7 @@ interface TaskItemProps {
   onToggleComplete: (id: string, completed: boolean) => void;
   onSelect?: (id: string) => void;
   onDelete?: (id: string) => void;
+  onOpenThread?: (task: DbTask) => void;
   isSelected?: boolean;
   compact?: boolean;
 }
@@ -65,9 +68,11 @@ export function TaskItem({
   onToggleComplete,
   onSelect,
   onDelete,
+  onOpenThread,
   isSelected,
   compact,
 }: TaskItemProps) {
+  const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
   const tags: string[] = (() => {
     try {
@@ -95,9 +100,8 @@ export function TaskItem({
     <div>
       <div
         onClick={() => onSelect?.(task.id)}
-        className={`group flex items-start gap-2 px-3 py-2 rounded-lg cursor-pointer transition-colors ${
-          isSelected ? "bg-accent/10 border border-accent/20" : "hover:bg-bg-hover border border-transparent"
-        } ${task.is_completed ? "opacity-60" : ""}`}
+        className={`group flex items-start gap-2 px-3 py-2 rounded-lg cursor-pointer transition-colors ${isSelected ? "bg-accent/10 border border-accent/20" : "hover:bg-bg-hover border border-transparent"
+          } ${task.is_completed ? "opacity-60" : ""}`}
       >
         {/* Checkbox */}
         <button onClick={handleToggle} className="mt-0.5 shrink-0">
@@ -115,9 +119,8 @@ export function TaskItem({
               <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${PRIORITY_DOT_COLORS[task.priority]}`} />
             )}
             <span
-              className={`text-sm truncate ${
-                task.is_completed ? "line-through text-text-tertiary" : "text-text-primary"
-              }`}
+              className={`text-sm truncate ${task.is_completed ? "line-through text-text-tertiary" : "text-text-primary"
+                }`}
             >
               {task.title}
             </span>
@@ -137,9 +140,27 @@ export function TaskItem({
                 </span>
               )}
               {task.thread_id && (
-                <span className="inline-flex items-center gap-0.5 text-[0.6875rem] text-accent/70">
-                  <Link2 size={10} />
-                </span>
+                onOpenThread ? (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenThread(task);
+                    }}
+                    title={t("tasks.openEmail")}
+                    className="inline-flex items-center gap-1 max-w-[260px] text-[0.6875rem] px-1.5 py-0.5 rounded bg-accent/10 text-accent hover:bg-accent/20 transition-colors"
+                  >
+                    <Link2 size={10} className="shrink-0" />
+                    <span className="truncate">
+                      {task.thread_subject?.trim() || t("tasks.linkedEmailFallback")}
+                    </span>
+                    <ExternalLink size={10} className="shrink-0 opacity-75" />
+                  </button>
+                ) : (
+                  <span className="inline-flex items-center gap-0.5 text-[0.6875rem] text-accent/70">
+                    <Link2 size={10} />
+                  </span>
+                )
               )}
               {hasSubtasks && (
                 <span className="text-[0.6875rem] text-text-tertiary">

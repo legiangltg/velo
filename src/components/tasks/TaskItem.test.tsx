@@ -82,4 +82,47 @@ describe("TaskItem", () => {
     );
     expect(screen.getByText("Tomorrow")).toBeInTheDocument();
   });
+
+  it("renders linked email subject button and calls onOpenThread without triggering onSelect", () => {
+    const onOpenThread = vi.fn();
+    const onSelect = vi.fn();
+    const task = makeTask({
+      thread_id: "th-123",
+      thread_account_id: "acc1",
+      thread_subject: "Quarterly Budget Review",
+    });
+
+    render(
+      <TaskItem
+        task={task}
+        onToggleComplete={vi.fn()}
+        onSelect={onSelect}
+        onOpenThread={onOpenThread}
+      />,
+    );
+
+    const openEmailBtn = screen.getByRole("button", { name: /Quarterly Budget Review/i });
+    expect(openEmailBtn).toBeInTheDocument();
+    fireEvent.click(openEmailBtn);
+
+    expect(onOpenThread).toHaveBeenCalledWith(task);
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it("renders fallback label when linked email has no subject", () => {
+    const task = makeTask({
+      thread_id: "th-456",
+      thread_subject: null,
+    });
+
+    render(
+      <TaskItem
+        task={task}
+        onToggleComplete={vi.fn()}
+        onOpenThread={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole("button", { name: /Linked email/i })).toBeInTheDocument();
+  });
 });
