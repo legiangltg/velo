@@ -3,7 +3,12 @@ import { ImageOff } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { stripRemoteImages, hasBlockedImages } from "@/utils/imageBlocker";
 import { addToAllowlist } from "@/services/db/imageAllowlist";
-import { escapeHtml, sanitizeHtml } from "@/utils/sanitize";
+import { sanitizeHtml } from "@/utils/sanitize";
+import {
+  collapseQuotesInElement,
+  formatPlainTextWithQuotes,
+  toggleQuoteElement,
+} from "@/utils/quoteCollapse";
 import { useUIStore } from "@/stores/uiStore";
 import { dispatchTextSelection, dispatchClearTextSelection } from "@/components/ai/SelectionTranslator";
 import type { DbAttachment } from "@/services/db/attachments";
@@ -40,6 +45,16 @@ export function EmailRenderer({
   onInteractRef.current = onInteract;
   const [overrideShow, setOverrideShow] = useState(false);
   const [cidMap, setCidMap] = useState<Map<string, string>>(new Map());
+  const expandedQuotesRef = useRef<Set<number>>(new Set());
+  const contentKey = `${messageId ?? ""}\0${html ?? ""}\0${text ?? ""}`;
+  const prevContentKeyRef = useRef(contentKey);
+  if (prevContentKeyRef.current !== contentKey) {
+    prevContentKeyRef.current = contentKey;
+    expandedQuotesRef.current = new Set();
+  }
+
+  const showQuotedLabel = t("message.showQuoted");
+  const hideQuotedLabel = t("message.hideQuoted");
 
   const theme = useUIStore((s) => s.theme);
   const isDark = theme === "dark"
@@ -103,8 +118,7 @@ export function EmailRenderer({
   const isPlainText = !sanitizedBody;
 
   const bodyHtml = useMemo(() => {
-    let body = sanitizedBody
-      ?? `<pre style="white-space: pre-wrap; font-family: inherit;">${escapeHtml(text ?? "")}</pre>`;
+    let body = sanitizedBody ?? formatPlainTextWithQuotes(text ?? "");
 
     if (shouldBlock && sanitizedBody) {
       body = stripRemoteImages(body);
@@ -167,18 +181,69 @@ export function EmailRenderer({
     }
     pre { overflow-x: auto; }
     table { max-width: 100%; }
+    .velo-quote-container {
+      margin: 8px 0;
+    }
+    .velo-quote-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 10px;
+      font-family: inherit;
+      font-size: 12px;
+      line-height: 1.5;
+      font-weight: 500;
+      border-radius: 9999px;
+      cursor: pointer;
+      user-select: none;
+      transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+      background: ${plainTextDark ? "rgba(255, 255, 255, 0.08)" : "#f3f4f6"};
+      color: ${plainTextDark ? "#d1d5db" : "#4b5563"};
+      border: 1px solid ${plainTextDark ? "rgba(255, 255, 255, 0.15)" : "#e5e7eb"};
+    }
+    .velo-quote-toggle:hover {
+      background: ${plainTextDark ? "rgba(255, 255, 255, 0.14)" : "#e5e7eb"};
+      color: ${plainTextDark ? "#f9fafb" : "#111827"};
+    }
+    .velo-quote-toggle:focus-visible {
+      outline: 2px solid #3b82f6;
+      outline-offset: 2px;
+    }
+    .velo-quote-dots {
+      letter-spacing: 1px;
+      font-size: 11px;
+      opacity: 0.8;
+    }
+    .velo-quote-content {
+      margin-top: 6px;
+    }
+    .velo-quote-content[hidden] {
+      display: none !important;
+    }
   </style>
 </head>
 <body>${bodyHtml}</body>
 </html>`);
     doc.close();
 
+    if (doc.body) {
+      collapseQuotesInElement(doc.body, {
+        showLabel: showQuotedLabel,
+        hideLabel: hideQuotedLabel,
+        expandedIndices: expandedQuotesRef.current,
+      });
+    }
+
     // Calculate and set height synchronously before paint
     const applyHeight = () => {
       if (!doc.body) return;
+      const prevHeight = iframe.style.height;
+      iframe.style.height = "0px";
       const h = doc.body.scrollHeight;
       if (h > 0) {
-        iframe.style.height = h + "px";
+        iframe.style.height = `${h}px`;
+      } else {
+        iframe.style.height = prevHeight;
       }
     };
     applyHeight();
@@ -191,9 +256,24 @@ export function EmailRenderer({
     resizeObserver.observe(doc.body);
     observerRef.current = resizeObserver;
 
-    // Open links in external browser via Tauri opener
+    // Handle quote toggles and open links in external browser via Tauri opener
     const handleClick = (e: MouseEvent) => {
-      const target = e.target as HTMLElement;
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+
+      const quoteToggle = target.closest<HTMLButtonElement>(".velo-quote-toggle");
+      if (quoteToggle) {
+        e.preventDefault();
+        e.stopPropagation();
+        toggleQuoteElement(quoteToggle, {
+          showLabel: showQuotedLabel,
+          hideLabel: hideQuotedLabel,
+          expandedIndices: expandedQuotesRef.current,
+        });
+        applyHeight();
+        return;
+      }
+
       const anchor = target.closest("a");
       if (anchor?.href) {
         e.preventDefault();
@@ -240,7 +320,7 @@ export function EmailRenderer({
       observerRef.current?.disconnect();
       cancelAnimationFrame(rafRef.current);
     };
-  }, [bodyHtml, isDark, isPlainText]);
+  }, [bodyHtml, isDark, isPlainText, showQuotedLabel, hideQuotedLabel]);
 
   const handleLoadImages = useCallback(() => {
     setOverrideShow(true);

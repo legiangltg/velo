@@ -190,4 +190,53 @@ describe("EmailRenderer", () => {
 
     expect(mockFetchAttachment).not.toHaveBeenCalled();
   });
+
+  it("collapses HTML quotes by default and expands when clicked", () => {
+    const { container } = render(
+      <EmailRenderer
+        html='<p>Sounds good!</p><blockquote><p>On Mon, Alice wrote:</p><p>Earlier text</p></blockquote>'
+        text={null}
+      />,
+    );
+
+    const iframe = container.querySelector("iframe")!;
+    const doc = iframe.contentDocument!;
+    const toggle = doc.querySelector<HTMLButtonElement>(".velo-quote-toggle")!;
+    const content = doc.querySelector<HTMLElement>(".velo-quote-content")!;
+
+    expect(toggle).toBeTruthy();
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(content.hidden).toBe(true);
+
+    toggle.click();
+
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(content.hidden).toBe(false);
+
+    toggle.click();
+
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(content.hidden).toBe(true);
+  });
+
+  it("collapses plain-text > quotes by default and expands when clicked", () => {
+    const { container } = render(
+      <EmailRenderer
+        html={null}
+        text={"Got it.\n\nOn Mon, Alice wrote:\n> Original line 1\n> Original line 2"}
+      />,
+    );
+
+    const iframe = container.querySelector("iframe")!;
+    const doc = iframe.contentDocument!;
+    const toggle = doc.querySelector<HTMLButtonElement>(".velo-quote-toggle")!;
+    const content = doc.querySelector<HTMLElement>(".velo-quote-content")!;
+
+    expect(toggle).toBeTruthy();
+    expect(content.hidden).toBe(true);
+    expect(content.textContent).toContain("> Original line 1");
+
+    toggle.click();
+    expect(content.hidden).toBe(false);
+  });
 });
