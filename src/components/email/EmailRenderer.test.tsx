@@ -239,4 +239,101 @@ describe("EmailRenderer", () => {
     toggle.click();
     expect(content.hidden).toBe(false);
   });
+
+  it("collapses and toggles multi-level plain-text quotes (>, >>) independently", () => {
+    const { container } = render(
+      <EmailRenderer
+        html={null}
+        text={"Newest\n\n> Level 1\n>> Level 2"}
+      />,
+    );
+
+    const iframe = container.querySelector("iframe")!;
+    const doc = iframe.contentDocument!;
+    const toggles = doc.querySelectorAll<HTMLButtonElement>(".velo-quote-toggle");
+    const contents = doc.querySelectorAll<HTMLElement>(".velo-quote-content");
+
+    expect(toggles).toHaveLength(2);
+    expect(contents[0]!.hidden).toBe(true);
+    expect(contents[1]!.hidden).toBe(true);
+
+    toggles[0]!.click();
+    expect(contents[0]!.hidden).toBe(false);
+    expect(contents[1]!.hidden).toBe(true);
+
+    toggles[1]!.click();
+    expect(contents[1]!.hidden).toBe(false);
+  });
+
+  it("hides HTML and plain-text signatures by default and shows when clicked", () => {
+    const htmlView = render(
+      <EmailRenderer
+        html='<div>Hi Alice,</div>-- <br><div class="gmail_signature">Bob Smith</div><blockquote><p>Old</p></blockquote>'
+        text={null}
+      />,
+    );
+
+    const htmlDoc = htmlView.container.querySelector("iframe")!.contentDocument!;
+    const sigToggle = htmlDoc.querySelector<HTMLButtonElement>(".velo-signature-toggle")!;
+    const sigContent = htmlDoc.querySelector<HTMLElement>(".velo-signature-content")!;
+    const quoteContent = htmlDoc.querySelector<HTMLElement>(".velo-quote-content")!;
+
+    expect(sigToggle).toBeTruthy();
+    expect(sigToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(sigContent.hidden).toBe(true);
+    expect(quoteContent.hidden).toBe(true);
+
+    sigToggle.click();
+    expect(sigToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(sigContent.hidden).toBe(false);
+    expect(sigContent.textContent).toContain("Bob Smith");
+    expect(quoteContent.hidden).toBe(true);
+
+    const plainView = render(
+      <EmailRenderer
+        html={null}
+        text={"Thanks!\n\n-- \nBob\n\nOn Mon, Alice wrote:\n> Hello"}
+      />,
+    );
+
+    const plainDoc = plainView.container.querySelector("iframe")!.contentDocument!;
+    const plainSigToggle = plainDoc.querySelector<HTMLButtonElement>(".velo-signature-toggle")!;
+    const plainSigContent = plainDoc.querySelector<HTMLElement>(".velo-signature-content")!;
+
+    expect(plainSigToggle).toBeTruthy();
+    expect(plainSigContent.hidden).toBe(true);
+    plainSigToggle.click();
+    expect(plainSigContent.hidden).toBe(false);
+    expect(plainSigContent.textContent).toContain("Bob");
+  });
+
+  it("hides corporate signature without explicit class in EmailRenderer and reveals on click", () => {
+    const { container } = render(
+      <EmailRenderer
+        html={`
+          <div>
+            <p>Em gửi anh báo giá ạ.</p>
+            <p>Best Regards.</p>
+            <p>NGUYỄN TRẦN NAM PHƯƠNG - Hành chính nhân sự HCM</p>
+            <p>CÔNG TY CỔ PHẦN DỊCH VỤ T-VAN HILO</p>
+            <p>Add: 5B Phổ Quang</p>
+            <p>Email: phuongntn@hilo.com.vn</p>
+            <p>Hotline: 1900 29 29 62</p>
+          </div>
+        `}
+        text={null}
+      />,
+    );
+
+    const doc = container.querySelector("iframe")!.contentDocument!;
+    const sigToggle = doc.querySelector<HTMLButtonElement>(".velo-signature-toggle")!;
+    const sigContent = doc.querySelector<HTMLElement>(".velo-signature-content")!;
+
+    expect(sigToggle).toBeTruthy();
+    expect(sigContent.hidden).toBe(true);
+    expect(sigContent.textContent).toContain("NGUYỄN TRẦN NAM PHƯƠNG");
+
+    sigToggle.click();
+    expect(sigContent.hidden).toBe(false);
+  });
 });

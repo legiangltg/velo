@@ -105,4 +105,11 @@ describe("sanitizeHtml", () => {
   it("handles empty string", () => {
     expect(sanitizeHtml("")).toBe("");
   });
+
+  it("marks Outlook/Gmail signature ids with data-velo-sig while stripping id", () => {
+    const html = '<p>Hi</p><div id="Signature"><p>Bob</p></div>';
+    const result = sanitizeHtml(html);
+    expect(result).toContain('data-velo-sig="1"');
+    expect(result).not.toContain('id="Signature"');
+  });
 });

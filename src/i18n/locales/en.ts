@@ -245,6 +245,8 @@ export const en = {
   "message.bcc": "Bcc:",
   "message.showQuoted": "Show quoted text",
   "message.hideQuoted": "Hide quoted text",
+  "message.showSignature": "Show signature",
+  "message.hideSignature": "Hide signature",
   "message.loadImages": "Load remote images",
   "message.alwaysAllowImages": "Always allow from this sender",
   "message.imagesBlocked": "Remote images are hidden to protect your privacy.",

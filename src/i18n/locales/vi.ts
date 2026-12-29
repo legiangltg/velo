@@ -247,6 +247,8 @@ export const vi: Record<TranslationKey, string> = {
   "message.bcc": "Bcc:",
   "message.showQuoted": "Hiện nội dung trích dẫn",
   "message.hideQuoted": "Ẩn nội dung trích dẫn",
+  "message.showSignature": "Hiện chữ ký",
+  "message.hideSignature": "Ẩn chữ ký",
   "message.loadImages": "Tải ảnh từ xa",
   "message.alwaysAllowImages": "Luôn hiển thị ảnh từ người gửi này",
   "message.imagesBlocked": "Ảnh từ xa đang được ẩn để bảo vệ quyền riêng tư.",

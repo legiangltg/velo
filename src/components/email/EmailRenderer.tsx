@@ -9,6 +9,10 @@ import {
   formatPlainTextWithQuotes,
   toggleQuoteElement,
 } from "@/utils/quoteCollapse";
+import {
+  collapseSignaturesInElement,
+  toggleSignatureElement,
+} from "@/utils/signatureCollapse";
 import { useUIStore } from "@/stores/uiStore";
 import { dispatchTextSelection, dispatchClearTextSelection } from "@/components/ai/SelectionTranslator";
 import type { DbAttachment } from "@/services/db/attachments";
@@ -46,15 +50,19 @@ export function EmailRenderer({
   const [overrideShow, setOverrideShow] = useState(false);
   const [cidMap, setCidMap] = useState<Map<string, string>>(new Map());
   const expandedQuotesRef = useRef<Set<number>>(new Set());
+  const expandedSignaturesRef = useRef<Set<number>>(new Set());
   const contentKey = `${messageId ?? ""}\0${html ?? ""}\0${text ?? ""}`;
   const prevContentKeyRef = useRef(contentKey);
   if (prevContentKeyRef.current !== contentKey) {
     prevContentKeyRef.current = contentKey;
     expandedQuotesRef.current = new Set();
+    expandedSignaturesRef.current = new Set();
   }
 
   const showQuotedLabel = t("message.showQuoted");
   const hideQuotedLabel = t("message.hideQuoted");
+  const showSignatureLabel = t("message.showSignature");
+  const hideSignatureLabel = t("message.hideSignature");
 
   const theme = useUIStore((s) => s.theme);
   const isDark = theme === "dark"
@@ -181,10 +189,12 @@ export function EmailRenderer({
     }
     pre { overflow-x: auto; }
     table { max-width: 100%; }
-    .velo-quote-container {
+    .velo-quote-container,
+    .velo-signature-container {
       margin: 8px 0;
     }
-    .velo-quote-toggle {
+    .velo-quote-toggle,
+    .velo-signature-toggle {
       display: inline-flex;
       align-items: center;
       gap: 6px;
@@ -201,23 +211,28 @@ export function EmailRenderer({
       color: ${plainTextDark ? "#d1d5db" : "#4b5563"};
       border: 1px solid ${plainTextDark ? "rgba(255, 255, 255, 0.15)" : "#e5e7eb"};
     }
-    .velo-quote-toggle:hover {
+    .velo-quote-toggle:hover,
+    .velo-signature-toggle:hover {
       background: ${plainTextDark ? "rgba(255, 255, 255, 0.14)" : "#e5e7eb"};
       color: ${plainTextDark ? "#f9fafb" : "#111827"};
     }
-    .velo-quote-toggle:focus-visible {
+    .velo-quote-toggle:focus-visible,
+    .velo-signature-toggle:focus-visible {
       outline: 2px solid #3b82f6;
       outline-offset: 2px;
     }
-    .velo-quote-dots {
+    .velo-quote-dots,
+    .velo-signature-icon {
       letter-spacing: 1px;
       font-size: 11px;
       opacity: 0.8;
     }
-    .velo-quote-content {
+    .velo-quote-content,
+    .velo-signature-content {
       margin-top: 6px;
     }
-    .velo-quote-content[hidden] {
+    .velo-quote-content[hidden],
+    .velo-signature-content[hidden] {
       display: none !important;
     }
   </style>
@@ -231,6 +246,11 @@ export function EmailRenderer({
         showLabel: showQuotedLabel,
         hideLabel: hideQuotedLabel,
         expandedIndices: expandedQuotesRef.current,
+      });
+      collapseSignaturesInElement(doc.body, {
+        showLabel: showSignatureLabel,
+        hideLabel: hideSignatureLabel,
+        expandedIndices: expandedSignaturesRef.current,
       });
     }
 
@@ -269,6 +289,19 @@ export function EmailRenderer({
           showLabel: showQuotedLabel,
           hideLabel: hideQuotedLabel,
           expandedIndices: expandedQuotesRef.current,
+        });
+        applyHeight();
+        return;
+      }
+
+      const signatureToggle = target.closest<HTMLButtonElement>(".velo-signature-toggle");
+      if (signatureToggle) {
+        e.preventDefault();
+        e.stopPropagation();
+        toggleSignatureElement(signatureToggle, {
+          showLabel: showSignatureLabel,
+          hideLabel: hideSignatureLabel,
+          expandedIndices: expandedSignaturesRef.current,
         });
         applyHeight();
         return;
@@ -320,7 +353,7 @@ export function EmailRenderer({
       observerRef.current?.disconnect();
       cancelAnimationFrame(rafRef.current);
     };
-  }, [bodyHtml, isDark, isPlainText, showQuotedLabel, hideQuotedLabel]);
+  }, [bodyHtml, isDark, isPlainText, showQuotedLabel, hideQuotedLabel, showSignatureLabel, hideSignatureLabel]);
 
   const handleLoadImages = useCallback(() => {
     setOverrideShow(true);

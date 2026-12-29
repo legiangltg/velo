@@ -63,6 +63,91 @@ describe("quoteCollapse", () => {
 
       expect(container.querySelectorAll("blockquote.velo-plaintext-quote")).toHaveLength(2);
     });
+
+    it("nests multi-level plain-text quotes (>, >>, >>>) so each level collapses separately", () => {
+      const text = [
+        "Reply 3",
+        "On Tue, Bob wrote:",
+        "> Reply 2",
+        "> On Mon, Alice wrote:",
+        ">> Msg 1",
+        ">> On Sun, Carol wrote:",
+        ">>> Msg 0",
+        "> Back to level 1",
+      ].join("\n");
+
+      const html = formatPlainTextWithQuotes(text);
+      const root = document.createElement("div");
+      root.innerHTML = html;
+
+      const count = collapseQuotesInElement(root, opts);
+      expect(count).toBe(3);
+
+      const contents = root.querySelectorAll<HTMLElement>(".velo-quote-content");
+      const toggles = root.querySelectorAll<HTMLButtonElement>(".velo-quote-toggle");
+      expect(contents).toHaveLength(3);
+      expect(contents[0]!.hidden).toBe(true);
+      expect(contents[1]!.hidden).toBe(true);
+      expect(contents[2]!.hidden).toBe(true);
+
+      // Open level 1: reveals Reply 2 + Back to level 1, while level 2 remains closed
+      toggleQuoteElement(toggles[0]!, opts);
+      expect(contents[0]!.hidden).toBe(false);
+      expect(contents[1]!.hidden).toBe(true);
+      expect(contents[2]!.hidden).toBe(true);
+      expect(contents[0]!.textContent).toContain("> Reply 2");
+      expect(contents[0]!.textContent).toContain("> Back to level 1");
+
+      // Open level 2: reveals Msg 1, while level 3 remains closed
+      toggleQuoteElement(toggles[1]!, opts);
+      expect(contents[1]!.hidden).toBe(false);
+      expect(contents[2]!.hidden).toBe(true);
+      expect(contents[1]!.textContent).toContain(">> Msg 1");
+
+      // Open level 3: reveals Msg 0
+      toggleQuoteElement(toggles[2]!, opts);
+      expect(contents[2]!.hidden).toBe(false);
+      expect(contents[2]!.textContent).toContain(">>> Msg 0");
+    });
+
+    it("supports space-separated > > markers and prunes empty intermediate levels", () => {
+      const text = [
+        "Hello",
+        "> > Deep quote directly",
+      ].join("\n");
+
+      const html = formatPlainTextWithQuotes(text);
+      const root = document.createElement("div");
+      root.innerHTML = html;
+
+      const count = collapseQuotesInElement(root, opts);
+      expect(count).toBe(1);
+      expect(root.querySelector(".velo-quote-content")?.textContent).toContain("> > Deep quote directly");
+    });
+
+    it("wraps plain-text -- signature separately from trailing attribution and quote", () => {
+      const text = [
+        "Sounds good!",
+        "",
+        "-- ",
+        "Bob Smith",
+        "Engineer",
+        "",
+        "On Mon, Alice wrote:",
+        "> Earlier message",
+      ].join("\n");
+
+      const html = formatPlainTextWithQuotes(text);
+      const root = document.createElement("div");
+      root.innerHTML = html;
+
+      const sig = root.querySelector(".velo-signature");
+      expect(sig).toBeTruthy();
+      expect(sig?.textContent).toContain("-- ");
+      expect(sig?.textContent).toContain("Bob Smith");
+      expect(sig?.textContent).not.toContain("On Mon, Alice wrote:");
+      expect(root.querySelector("blockquote.velo-plaintext-quote")?.textContent).toContain("> Earlier message");
+    });
   });
 
   describe("collapseQuotesInElement", () => {
@@ -179,6 +264,36 @@ describe("quoteCollapse", () => {
       const count = collapseQuotesInElement(root, opts);
       expect(count).toBe(0);
       expect(root.querySelectorAll(".velo-quote-toggle")).toHaveLength(0);
+    });
+
+    it("unwraps redundant empty outer quote shell around a single inner quote", () => {
+      const root = document.createElement("div");
+      root.innerHTML = `
+        <p>Hello</p>
+        <div class="gmail_quote"><blockquote class="gmail_quote"><p>Inner text</p></blockquote></div>
+      `;
+
+      const count = collapseQuotesInElement(root, opts);
+      expect(count).toBe(1);
+      expect(root.querySelectorAll(".velo-quote-toggle")).toHaveLength(1);
+      expect(root.querySelector(".velo-quote-content")?.textContent).toContain("Inner text");
+    });
+
+    it("does not double-wrap gmail_quote when blockquote is inside a wrapper div", () => {
+      const root = document.createElement("div");
+      root.innerHTML = `
+        <p>Reply</p>
+        <div class="gmail_quote">
+          <div>
+            <div class="gmail_attr">On Mon, Alice wrote:</div>
+            <blockquote class="gmail_quote"><p>Quoted body</p></blockquote>
+          </div>
+        </div>
+      `;
+
+      const count = collapseQuotesInElement(root, opts);
+      expect(count).toBe(1);
+      expect(root.querySelectorAll(".velo-quote-toggle")).toHaveLength(1);
     });
 
     it("restores previously expanded quotes via expandedIndices", () => {
