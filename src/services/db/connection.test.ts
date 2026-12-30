@@ -1,29 +1,43 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-// Mock Database before importing module under test
-const mockExecute = vi.fn();
-const mockSelect = vi.fn();
-const mockDb = { execute: mockExecute, select: mockSelect };
+const mockInvoke = vi.fn();
 
-vi.mock("@tauri-apps/plugin-sql", () => ({
-  default: {
-    load: vi.fn(() => Promise.resolve(mockDb)),
-  },
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (...args: unknown[]) => mockInvoke(...args),
 }));
 
-// Use dynamic import so mocks are in place
-const { withTransaction, getDb } = await import("./connection");
+const { withTransaction, getDb, resetDbConnectionCache } = await import("./connection");
 
 describe("withTransaction", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockExecute.mockResolvedValue(undefined);
+    resetDbConnectionCache();
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "db_status") {
+        return { exists: true, isEncrypted: false, isUnlocked: false };
+      }
+      if (cmd === "db_init_unencrypted") {
+        return { exists: true, isEncrypted: false, isUnlocked: true };
+      }
+      if (cmd === "db_execute") {
+        return { rowsAffected: 1, lastInsertId: 1 };
+      }
+      if (cmd === "db_select") {
+        return [];
+      }
+      return undefined;
+    });
   });
 
   it("executes callback with database instance without cross-IPC BEGIN/COMMIT", async () => {
     const callOrder: string[] = [];
-    mockExecute.mockImplementation(async (sql: string) => {
-      callOrder.push(sql);
+    mockInvoke.mockImplementation(async (cmd: string, args?: { query?: string }) => {
+      if (cmd === "db_status") return { exists: true, isEncrypted: false, isUnlocked: true };
+      if (cmd === "db_execute" && args?.query) {
+        callOrder.push(args.query);
+        return { rowsAffected: 1, lastInsertId: 1 };
+      }
+      return undefined;
     });
 
     await withTransaction(async (database) => {
@@ -48,10 +62,8 @@ describe("withTransaction", () => {
   it("serialises concurrent transactions via mutex", async () => {
     const executionLog: string[] = [];
 
-    // Launch two transactions concurrently
     const tx1 = withTransaction(async () => {
       executionLog.push("tx1-work");
-      // Simulate async work
       await new Promise((r) => setTimeout(r, 10));
       executionLog.push("tx1-done");
     });
@@ -66,14 +78,12 @@ describe("withTransaction", () => {
   });
 
   it("unblocks next transaction even if current one fails", async () => {
-    // First transaction fails
     const tx1 = withTransaction(async () => {
       throw new Error("tx1 failed");
     }).catch(() => {
       /* expected */
     });
 
-    // Second transaction should still run
     let tx2Ran = false;
     const tx2 = withTransaction(async () => {
       tx2Ran = true;
@@ -86,9 +96,52 @@ describe("withTransaction", () => {
 });
 
 describe("getDb", () => {
-  it("returns the same instance on repeated calls", async () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resetDbConnectionCache();
+  });
+
+  it("auto-initializes unencrypted DB and returns the same instance on repeated calls", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "db_status") return { exists: false, isEncrypted: false, isUnlocked: false };
+      if (cmd === "db_init_unencrypted") return { exists: true, isEncrypted: false, isUnlocked: true };
+      return undefined;
+    });
+
     const db1 = await getDb();
     const db2 = await getDb();
     expect(db1).toBe(db2);
+    expect(mockInvoke).toHaveBeenCalledWith("db_init_unencrypted");
+  });
+
+  it("throws when database is encrypted and locked, then succeeds after unlock", async () => {
+    let unlocked = false;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "db_status") return { exists: true, isEncrypted: true, isUnlocked: unlocked };
+      return undefined;
+    });
+
+    await expect(getDb()).rejects.toThrow(/locked/i);
+
+    unlocked = true;
+    const db = await getDb();
+    expect(db).toBeDefined();
+  });
+
+  it("routes selectPriority queries with priority: true", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "db_status") return { exists: true, isEncrypted: false, isUnlocked: true };
+      if (cmd === "db_select") return [{ id: "m1" }];
+      return undefined;
+    });
+
+    const db = await getDb();
+    const rows = await db.selectPriority!("SELECT * FROM messages WHERE id = $1", ["m1"]);
+    expect(rows).toEqual([{ id: "m1" }]);
+    expect(mockInvoke).toHaveBeenCalledWith("db_select", {
+      query: "SELECT * FROM messages WHERE id = $1",
+      params: ["m1"],
+      priority: true,
+    });
   });
 });

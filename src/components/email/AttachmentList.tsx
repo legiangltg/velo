@@ -7,6 +7,7 @@ import {
   saveAttachmentBytes,
   openAttachmentBytesWithDefaultApp,
   saveMultipleAttachmentsToDirectory,
+  resolveAttachmentPartId,
 } from "@/utils/attachmentDownload";
 import { Download, ExternalLink, Loader2 } from "lucide-react";
 import { formatFileSize, isPdf, isText, canPreview, getFileIcon } from "@/utils/fileTypeHelpers";
@@ -57,8 +58,7 @@ export function AttachmentList({
 
   if (fileAttachments.length === 0) return null;
 
-  const downloadableAttachments = fileAttachments
-    .filter((a): a is DbAttachment & { gmail_attachment_id: string } => Boolean(a.gmail_attachment_id));
+  const downloadableAttachments = fileAttachments.filter((a) => Boolean(resolveAttachmentPartId(a)));
 
   const handleDownloadAll = async () => {
     if (downloadingAll || downloadableAttachments.length === 0) return;
@@ -153,16 +153,20 @@ export function AttachmentPreview({
   const bytesRef = useRef<Uint8Array | null>(null);
 
   const isPreviewable = canPreview(attachment.mime_type, attachment.filename);
+  const partId = resolveAttachmentPartId(attachment);
 
   const fetchData = useCallback(async (): Promise<Uint8Array> => {
     if (bytesRef.current) return bytesRef.current;
-    const bytes = await fetchAttachmentBytes(accountId, messageId, attachment.gmail_attachment_id!);
+    if (!partId) {
+      throw new Error("Missing attachment part identifier");
+    }
+    const bytes = await fetchAttachmentBytes(accountId, messageId, partId);
     bytesRef.current = bytes;
     return bytes;
-  }, [accountId, messageId, attachment.gmail_attachment_id]);
+  }, [accountId, messageId, partId]);
 
   const handlePreviewLoad = useCallback(async () => {
-    if (!attachment.gmail_attachment_id || !isPreviewable || blobUrl) return;
+    if (!partId || !isPreviewable || blobUrl) return;
 
     setLoading(true);
     try {
@@ -192,7 +196,7 @@ export function AttachmentPreview({
   }, [isPreviewable, blobUrl, loading, error, handlePreviewLoad]);
 
   const handleDownload = async () => {
-    if (!attachment.gmail_attachment_id || saving) return;
+    if (!partId || saving) return;
 
     setSaving(true);
     try {
@@ -206,7 +210,7 @@ export function AttachmentPreview({
   };
 
   const handleOpenDefault = async () => {
-    if (!attachment.gmail_attachment_id || openingDefault) return;
+    if (!partId || openingDefault) return;
 
     setOpeningDefault(true);
     setError(null);

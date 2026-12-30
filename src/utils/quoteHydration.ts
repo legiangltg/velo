@@ -1,5 +1,5 @@
 import { getAttachmentsForMessage, type DbAttachment } from "@/services/db/attachments";
-import { fetchAttachmentBytes } from "@/utils/attachmentDownload";
+import { fetchAttachmentBytes, resolveAttachmentPartId } from "@/utils/attachmentDownload";
 import { bytesToBase64 } from "@/utils/fileUtils";
 
 export interface HydratedForwardAttachment {
@@ -56,7 +56,7 @@ export async function resolveCidImagesInHtml(
   await Promise.all(
     Array.from(referenced).map(async (cidKey) => {
       const att = cidLookup.get(cidKey);
-      const partId = att?.gmail_attachment_id ?? att?.id;
+      const partId = att ? resolveAttachmentPartId(att) ?? att.id : null;
       if (!att || !partId) return;
       try {
         const bytes = await fetchAttachmentBytes(accountId, messageId, partId);
@@ -102,12 +102,12 @@ export async function loadForwardAttachments(
     const key = `${att.filename ?? ""}:${att.size ?? 0}`;
     if (seen.has(key)) return false;
     seen.add(key);
-    return Boolean(att.gmail_attachment_id ?? att.id);
+    return Boolean(resolveAttachmentPartId(att) ?? att.id);
   });
 
   const hydrated: HydratedForwardAttachment[] = [];
   for (const att of candidates) {
-    const partId = att.gmail_attachment_id ?? att.id;
+    const partId = resolveAttachmentPartId(att) ?? att.id;
     if (!partId) continue;
     try {
       const bytes = await fetchAttachmentBytes(accountId, messageId, partId);

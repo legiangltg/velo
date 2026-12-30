@@ -5,7 +5,7 @@ import { EmptyState } from "../ui/EmptyState";
 import { ReadingPaneIllustration } from "../ui/illustrations";
 import { useTranslation } from "@/i18n";
 
-export function ReadingPane() {
+export function ReadingPane({ onBack }: { onBack?: () => void } = {}) {
   const { t } = useTranslation();
   const selectedThreadId = useSelectedThreadId();
   const selectedThread = useThreadStore((s) => selectedThreadId ? s.threadMap.get(selectedThreadId) ?? null : null);
@@ -20,7 +20,7 @@ export function ReadingPane() {
 
   return (
     <div className="flex-1 bg-bg-primary/50 overflow-hidden glass-panel">
-      <ThreadView thread={selectedThread} />
+      <ThreadView thread={selectedThread} onBack={onBack} />
     </div>
   );
 }

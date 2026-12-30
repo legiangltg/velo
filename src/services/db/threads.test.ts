@@ -368,4 +368,31 @@ describe("threads service - folder-aware queries and recompute", () => {
     const res = await recomputeThreadStats("acc-1", "t-1");
     expect(res).toEqual({ isRead: true, isStarred: false, messageCount: 1 });
   });
+
+  it("defers expensive label_ids_raw, account_email, and message_count subqueries until after LIMIT via EXISTS predicates", async () => {
+    const { getThreadsForCategory } = await import("./threads");
+
+    mockDb.select.mockResolvedValueOnce([]);
+    await getThreadsForAccount("acc-1", "INBOX", 50, 0);
+    const accSql = mockDb.select.mock.calls[0]![0] as string;
+    expect(accSql).toContain("EXISTS (");
+    expect(accSql).not.toContain("INNER JOIN thread_labels");
+    expect(accSql).not.toContain("GROUP BY t.account_id, t.id");
+    expect(accSql).toContain("GROUP_CONCAT(tl_all.label_id, char(31))");
+    const limitIdx = accSql.indexOf("LIMIT $3 OFFSET $4");
+    const rankedIdx = accSql.indexOf("ranked_threads AS");
+    const groupConcatIdx = accSql.indexOf("AS label_ids_raw");
+    const msgCountIdx = accSql.indexOf("AS message_count");
+    expect(limitIdx).toBeGreaterThan(-1);
+    expect(rankedIdx).toBeGreaterThan(limitIdx);
+    expect(groupConcatIdx).toBeGreaterThan(rankedIdx);
+    expect(msgCountIdx).toBeGreaterThan(rankedIdx);
+
+    mockDb.select.mockResolvedValueOnce([]);
+    await getThreadsForCategory("acc-1", "Updates", 50, 0);
+    const catSql = mockDb.select.mock.calls[1]![0] as string;
+    expect(catSql).toContain("EXISTS (");
+    expect(catSql).not.toContain("INNER JOIN thread_labels");
+    expect(catSql).not.toContain("GROUP BY t.account_id, t.id");
+  });
 });

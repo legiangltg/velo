@@ -246,4 +246,22 @@ describe("uiStore", () => {
     useUIStore.getState().setOnline(false);
     expect(useUIStore.getState().isOnline).toBe(false);
   });
+
+  it("persists emailListHeight, autoCollapseQuotes, and autoCollapseSignatures", () => {
+    expect(useUIStore.getState().emailListHeight).toBe(40);
+    expect(useUIStore.getState().autoCollapseQuotes).toBe(true);
+    expect(useUIStore.getState().autoCollapseSignatures).toBe(true);
+
+    useUIStore.getState().setEmailListHeight(55);
+    expect(setSetting).toHaveBeenCalledWith("email_list_height", "55");
+    expect(useUIStore.getState().emailListHeight).toBe(55);
+
+    useUIStore.getState().setAutoCollapseQuotes(false);
+    expect(setSetting).toHaveBeenCalledWith("auto_collapse_quotes", "false");
+    expect(useUIStore.getState().autoCollapseQuotes).toBe(false);
+
+    useUIStore.getState().setAutoCollapseSignatures(false);
+    expect(setSetting).toHaveBeenCalledWith("auto_collapse_signatures", "false");
+    expect(useUIStore.getState().autoCollapseSignatures).toBe(false);
+  });
 });

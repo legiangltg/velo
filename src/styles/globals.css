@@ -1,18 +1,18 @@
 @import "tailwindcss";
 
 @theme {
-  --color-bg-primary: #ffffff;
-  --color-bg-secondary: #ffffff;
-  --color-bg-tertiary: #f4f4f5;
-  --color-bg-hover: #f4f4f5;
-  --color-bg-selected: rgba(224, 231, 255, 0.75);
+  --color-bg-primary: #f3f4f6;
+  --color-bg-secondary: #f8f9fa;
+  --color-bg-tertiary: #eaecf0;
+  --color-bg-hover: #e5e7eb;
+  --color-bg-selected: rgba(224, 231, 255, 0.85);
 
   --color-text-primary: #18181b;
   --color-text-secondary: #52525b;
   --color-text-tertiary: #71717a;
 
-  --color-border-primary: rgba(0, 0, 0, 0.08);
-  --color-border-secondary: rgba(0, 0, 0, 0.05);
+  --color-border-primary: rgba(15, 23, 42, 0.1);
+  --color-border-secondary: rgba(15, 23, 42, 0.06);
 
   --color-accent: #4f46e5;
   --color-accent-hover: #4338ca;
@@ -22,9 +22,9 @@
   --color-warning: #d97706;
   --color-success: #059669;
 
-  --color-sidebar-bg: #ffffff;
+  --color-sidebar-bg: #eceef2;
   --color-sidebar-text: #18181b;
-  --color-sidebar-hover: #f4f4f5;
+  --color-sidebar-hover: #e2e5ea;
   --color-sidebar-active: #4f46e5;
 
   --glass-blur: 20px;
@@ -70,10 +70,21 @@
 }
 
 /* Font scale — set on <html> like .dark */
-html.font-scale-small { font-size: 82%; }
-html.font-scale-default { font-size: 100%; }
-html.font-scale-large { font-size: 118%; }
-html.font-scale-xlarge { font-size: 136%; }
+html.font-scale-small {
+  font-size: 82%;
+}
+
+html.font-scale-default {
+  font-size: 100%;
+}
+
+html.font-scale-large {
+  font-size: 118%;
+}
+
+html.font-scale-xlarge {
+  font-size: 136%;
+}
 
 /* Base styles */
 html,
@@ -88,7 +99,7 @@ body {
   font-family:
     -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue",
     Arial, sans-serif;
-  background: #ffffff;
+  background: #f3f4f6;
   background-attachment: fixed;
   color: var(--color-text-primary);
   -webkit-font-smoothing: antialiased;
@@ -180,15 +191,19 @@ html:not(.dark) .animated-bg {
   0% {
     transform: translate3d(0, 0, 0);
   }
+
   25% {
     transform: translate3d(60px, -40px, 0);
   }
+
   50% {
     transform: translate3d(-30px, 50px, 0);
   }
+
   75% {
     transform: translate3d(40px, 30px, 0);
   }
+
   100% {
     transform: translate3d(-20px, -60px, 0);
   }
@@ -249,6 +264,7 @@ html:not(.dark) .animated-bg {
   scrollbar-width: none;
   -ms-overflow-style: none;
 }
+
 .hide-scrollbar::-webkit-scrollbar {
   display: none;
 }
@@ -285,83 +301,220 @@ html:not(.dark) .animated-bg {
 
 /* Keyframes */
 @keyframes fadeIn {
-  from { opacity: 0; }
-  to { opacity: 1; }
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
 }
 
 @keyframes fadeOut {
-  from { opacity: 1; }
-  to { opacity: 0; }
+  from {
+    opacity: 1;
+  }
+
+  to {
+    opacity: 0;
+  }
 }
 
 @keyframes slideUp {
-  from { transform: translateY(16px); }
-  to { transform: translateY(0); }
+  from {
+    transform: translateY(16px);
+  }
+
+  to {
+    transform: translateY(0);
+  }
 }
 
 @keyframes slideDown {
-  from { transform: translateY(-16px); }
-  to { transform: translateY(0); }
+  from {
+    transform: translateY(-16px);
+  }
+
+  to {
+    transform: translateY(0);
+  }
 }
 
 @keyframes scaleIn {
-  from { transform: scale(0.95); opacity: 0; }
-  to { transform: scale(1); opacity: 1; }
+  from {
+    transform: scale(0.95);
+    opacity: 0;
+  }
+
+  to {
+    transform: scale(1);
+    opacity: 1;
+  }
 }
 
 @keyframes scaleOut {
-  from { transform: scale(1); opacity: 1; }
-  to { transform: scale(0.95); opacity: 0; }
+  from {
+    transform: scale(1);
+    opacity: 1;
+  }
+
+  to {
+    transform: scale(0.95);
+    opacity: 0;
+  }
 }
 
 @keyframes slideInRight {
-  from { transform: translateX(100%); }
-  to { transform: translateX(0); }
+  from {
+    transform: translateX(100%);
+  }
+
+  to {
+    transform: translateX(0);
+  }
 }
 
 @keyframes slideOutRight {
-  from { transform: translateX(0); }
-  to { transform: translateX(100%); }
+  from {
+    transform: translateX(0);
+  }
+
+  to {
+    transform: translateX(100%);
+  }
 }
 
 @keyframes countdownBar {
-  from { width: 100%; }
-  to { width: 0%; }
+  from {
+    width: 100%;
+  }
+
+  to {
+    width: 0%;
+  }
 }
 
 @keyframes starPop {
-  0% { transform: scale(1); }
-  50% { transform: scale(1.3); }
-  100% { transform: scale(1); }
+  0% {
+    transform: scale(1);
+  }
+
+  50% {
+    transform: scale(1.3);
+  }
+
+  100% {
+    transform: scale(1);
+  }
 }
 
 /* CSSTransition: modal (scale + fade overlay, scale panel) */
-.modal-enter { opacity: 0; }
-.modal-enter .modal-panel { transform: scale(0.95); }
-.modal-enter-active { opacity: 1; transition: opacity var(--anim-normal) ease-out; }
-.modal-enter-active .modal-panel { transform: scale(1); transition: transform var(--anim-normal) ease-out; }
-.modal-exit { opacity: 1; }
-.modal-exit-active { opacity: 0; transition: opacity var(--anim-fast) ease-in; }
-.modal-exit-active .modal-panel { transform: scale(0.95); transition: transform var(--anim-fast) ease-in; }
+.modal-enter {
+  opacity: 0;
+}
+
+.modal-enter .modal-panel {
+  transform: scale(0.95);
+}
+
+.modal-enter-active {
+  opacity: 1;
+  transition: opacity var(--anim-normal) ease-out;
+}
+
+.modal-enter-active .modal-panel {
+  transform: scale(1);
+  transition: transform var(--anim-normal) ease-out;
+}
+
+.modal-exit {
+  opacity: 1;
+}
+
+.modal-exit-active {
+  opacity: 0;
+  transition: opacity var(--anim-fast) ease-in;
+}
+
+.modal-exit-active .modal-panel {
+  transform: scale(0.95);
+  transition: transform var(--anim-fast) ease-in;
+}
 
 /* CSSTransition: slide-up (backdrop fades in independently, panel slides up) */
-.slide-up-enter .slide-up-panel { opacity: 0; transform: translateY(16px); }
-.slide-up-enter-active .slide-up-panel { opacity: 1; transform: translateY(0); transition: opacity var(--anim-normal) ease-out, transform var(--anim-normal) ease-out; }
-.slide-up-exit .slide-up-panel { opacity: 1; }
-.slide-up-exit-active .backdrop-animate { opacity: 0; transition: opacity var(--anim-fast) ease-in; }
-.slide-up-exit-active .slide-up-panel { opacity: 0; transform: translateY(16px); transition: opacity var(--anim-fast) ease-in, transform var(--anim-fast) ease-in; }
+.slide-up-enter .slide-up-panel {
+  opacity: 0;
+  transform: translateY(16px);
+}
+
+.slide-up-enter-active .slide-up-panel {
+  opacity: 1;
+  transform: translateY(0);
+  transition: opacity var(--anim-normal) ease-out, transform var(--anim-normal) ease-out;
+}
+
+.slide-up-exit .slide-up-panel {
+  opacity: 1;
+}
+
+.slide-up-exit-active .backdrop-animate {
+  opacity: 0;
+  transition: opacity var(--anim-fast) ease-in;
+}
+
+.slide-up-exit-active .slide-up-panel {
+  opacity: 0;
+  transform: translateY(16px);
+  transition: opacity var(--anim-fast) ease-in, transform var(--anim-fast) ease-in;
+}
 
 /* CSSTransition: slide-down (multi-select bar) */
-.slide-down-enter { opacity: 0; max-height: 0; overflow: hidden; }
-.slide-down-enter-active { opacity: 1; max-height: 60px; transition: all var(--anim-fast) ease-out; }
-.slide-down-exit { opacity: 1; max-height: 60px; }
-.slide-down-exit-active { opacity: 0; max-height: 0; overflow: hidden; transition: all var(--anim-fast) ease-in; }
+.slide-down-enter {
+  opacity: 0;
+  max-height: 0;
+  overflow: hidden;
+}
+
+.slide-down-enter-active {
+  opacity: 1;
+  max-height: 60px;
+  transition: all var(--anim-fast) ease-out;
+}
+
+.slide-down-exit {
+  opacity: 1;
+  max-height: 60px;
+}
+
+.slide-down-exit-active {
+  opacity: 0;
+  max-height: 0;
+  overflow: hidden;
+  transition: all var(--anim-fast) ease-in;
+}
 
 /* CSSTransition: toast (slide up from bottom + fade) */
-.toast-enter { opacity: 0; transform: translateY(16px); }
-.toast-enter-active { opacity: 1; transform: translateY(0); transition: all var(--anim-normal) ease-out; }
-.toast-exit { opacity: 1; transform: translateY(0); }
-.toast-exit-active { opacity: 0; transform: translateY(16px); transition: all var(--anim-normal) ease-in; }
+.toast-enter {
+  opacity: 0;
+  transform: translateY(16px);
+}
+
+.toast-enter-active {
+  opacity: 1;
+  transform: translateY(0);
+  transition: all var(--anim-normal) ease-out;
+}
+
+.toast-exit {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.toast-exit-active {
+  opacity: 0;
+  transform: translateY(16px);
+  transition: all var(--anim-normal) ease-in;
+}
 
 /* Utility: hover lift — includes color transitions so it can replace transition-colors */
 .hover-lift {
@@ -369,6 +522,7 @@ html:not(.dark) .animated-bg {
   transition-duration: var(--anim-fast);
   transition-timing-function: ease;
 }
+
 .hover-lift:hover:not(:active) {
   transform: translateY(-1px);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
@@ -385,10 +539,12 @@ html:not(.dark) .animated-bg {
   transition-duration: var(--anim-fast);
   transition-timing-function: ease;
 }
+
 .interactive-btn:hover {
   transform: translateY(-1px);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
 }
+
 .interactive-btn:active {
   transform: scale(0.97);
   box-shadow: none;
@@ -410,6 +566,7 @@ html:not(.dark) .animated-bg {
     -webkit-backdrop-filter: blur(0px);
     background-color: rgba(0, 0, 0, 0);
   }
+
   to {
     backdrop-filter: blur(var(--backdrop-blur-overlay));
     -webkit-backdrop-filter: blur(var(--backdrop-blur-overlay));
@@ -424,6 +581,7 @@ html:not(.dark) .animated-bg {
 
 /* Accessibility: respect reduced motion preference */
 @media (prefers-reduced-motion: reduce) {
+
   *,
   *::before,
   *::after {
@@ -448,13 +606,13 @@ html:not(.dark) .animated-bg {
   word-break: break-word;
 }
 
-.prose > :first-child,
-.ProseMirror > :first-child {
+.prose> :first-child,
+.ProseMirror> :first-child {
   margin-top: 0;
 }
 
-.prose > :last-child,
-.ProseMirror > :last-child {
+.prose> :last-child,
+.ProseMirror> :last-child {
   margin-bottom: 0;
 }
 
@@ -542,8 +700,8 @@ html:not(.dark) .animated-bg {
   margin: 0.15em 0;
 }
 
-.prose li > p,
-.ProseMirror li > p {
+.prose li>p,
+.ProseMirror li>p {
   margin: 0;
 }
 

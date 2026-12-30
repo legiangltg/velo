@@ -7,7 +7,7 @@ import { useUIStore } from "@/stores/uiStore";
 import { useActiveLabel } from "@/hooks/useRouteNavigation";
 import { useClickOutside } from "@/hooks/useClickOutside";
 import { InputDialog } from "@/components/ui/InputDialog";
-import { Search, X, FolderPlus, HelpCircle } from "lucide-react";
+import { Search, X, FolderPlus, HelpCircle, Command, Sparkles } from "lucide-react";
 import { translate, useTranslation, type TranslationKey } from "@/i18n";
 
 const SEARCH_GUIDE_ITEMS: { token: string; insert: string; descKey: TranslationKey }[] = [
@@ -102,21 +102,21 @@ export function SearchBar() {
           const hits =
             readFilter !== "all"
               ? await searchMessages(
-                  value,
-                  activeAccountId ?? undefined,
-                  SEARCH_RESULT_LIMIT,
-                  dateFilter,
-                  readFilter,
-                  scopeLabelId,
-                )
+                value,
+                activeAccountId ?? undefined,
+                SEARCH_RESULT_LIMIT,
+                dateFilter,
+                readFilter,
+                scopeLabelId,
+              )
               : await searchMessages(
-                  value,
-                  activeAccountId ?? undefined,
-                  SEARCH_RESULT_LIMIT,
-                  dateFilter,
-                  undefined,
-                  scopeLabelId,
-                );
+                value,
+                activeAccountId ?? undefined,
+                SEARCH_RESULT_LIMIT,
+                dateFilter,
+                undefined,
+                scopeLabelId,
+              );
           if (reqId !== requestIdRef.current) return;
           const threadIds = new Set<string>();
           const messageIds = new Map<string, string>();
@@ -214,15 +214,32 @@ export function SearchBar() {
         </div>
         <button
           type="button"
+          onClick={() => window.dispatchEvent(new Event("velo-toggle-ask-inbox"))}
+          title={t("search.askAiHint")}
+          aria-label={t("search.askAiHint")}
+          className="p-1.5 rounded-md border bg-bg-tertiary border-border-primary text-text-tertiary hover:text-accent hover:border-accent/40 transition-colors shrink-0"
+        >
+          <Sparkles size={15} />
+        </button>
+        <button
+          type="button"
+          onClick={() => window.dispatchEvent(new Event("velo-toggle-command-palette"))}
+          title={t("search.commandPaletteHint")}
+          aria-label={t("search.commandPaletteHint")}
+          className="p-1.5 rounded-md border bg-bg-tertiary border-border-primary text-text-tertiary hover:text-text-primary transition-colors shrink-0"
+        >
+          <Command size={15} />
+        </button>
+        <button
+          type="button"
           onClick={() => setShowGuide((v) => !v)}
           title={t("search.guideTitle")}
           aria-label={t("search.guideTitle")}
           aria-expanded={showGuide}
-          className={`p-1.5 rounded-md border transition-colors shrink-0 ${
-            showGuide
-              ? "bg-accent/10 border-accent text-accent"
-              : "bg-bg-tertiary border-border-primary text-text-tertiary hover:text-text-primary"
-          }`}
+          className={`p-1.5 rounded-md border transition-colors shrink-0 ${showGuide
+            ? "bg-accent/10 border-accent text-accent"
+            : "bg-bg-tertiary border-border-primary text-text-tertiary hover:text-text-primary"
+            }`}
         >
           <HelpCircle size={15} />
         </button>

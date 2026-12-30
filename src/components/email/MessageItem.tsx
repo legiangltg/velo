@@ -5,7 +5,8 @@ import { InlineAttachmentPreview } from "./InlineAttachmentPreview";
 import { AttachmentList, getAttachmentsForMessage } from "./AttachmentList";
 import type { DbMessage } from "@/services/db/messages";
 import type { DbAttachment } from "@/services/db/attachments";
-import { MailMinus, Split, Trash2, StickyNote } from "lucide-react";
+import { MailMinus, Split, Trash2, StickyNote, Paperclip } from "lucide-react";
+import { splitAddressList } from "@/utils/emailUtils";
 import { AuthBadge } from "./AuthBadge";
 import { AuthWarningBanner } from "./AuthWarningBanner";
 import { ThreadNoteBanner } from "./ThreadNoteBanner";
@@ -15,6 +16,7 @@ interface MessageItemProps {
   message: DbMessage;
   isLast: boolean;
   defaultExpanded?: boolean;
+  expandCommand?: { expanded: boolean; version: number } | null;
   blockImages?: boolean | null;
   senderAllowlisted?: boolean;
   accountId?: string;
@@ -34,11 +36,13 @@ interface MessageItemProps {
   onSelect?: () => void;
 }
 
-export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(function MessageItem({ message, isLast, defaultExpanded, blockImages, senderAllowlisted, accountId, threadId, isSpam, isTrashView = false, totalMessages = 1, focused, noteText, isEditingNote, onToggleNote, onEditingNoteChange, onNoteChange, onContextMenu, onUngroup, onDeleteMessage, onSelect }, ref) {
+export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(function MessageItem({ message, isLast, defaultExpanded, expandCommand, blockImages, senderAllowlisted, accountId, threadId, isSpam, isTrashView = false, totalMessages = 1, focused, noteText, isEditingNote, onToggleNote, onEditingNoteChange, onNoteChange, onContextMenu, onUngroup, onDeleteMessage, onSelect }, ref) {
   const { t } = useTranslation();
   const initialExpanded = defaultExpanded ?? isLast;
   const [expanded, setExpanded] = useState(initialExpanded);
+  const [showAllRecipients, setShowAllRecipients] = useState(false);
   const [attachments, setAttachments] = useState<DbAttachment[]>([]);
+  const [attachmentsLoaded, setAttachmentsLoaded] = useState(false);
   const [previewAttachment, setPreviewAttachment] = useState<DbAttachment | null>(null);
   const [authBannerDismissed, setAuthBannerDismissed] = useState(false);
   const attachmentsLoadedRef = useRef(false);
@@ -51,6 +55,8 @@ export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(fun
       setAttachments(atts);
     } catch {
       // Non-critical — just show no attachments
+    } finally {
+      setAttachmentsLoaded(true);
     }
   };
 
@@ -78,6 +84,15 @@ export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(fun
     }
   }, [focused]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Apply explicit Expand All / Collapse All command from ThreadView
+  useEffect(() => {
+    if (!expandCommand) return;
+    setExpanded(expandCommand.expanded);
+    if (expandCommand.expanded) {
+      loadAttachments();
+    }
+  }, [expandCommand?.version]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const handleToggle = () => {
     const willExpand = !expanded;
     setExpanded(willExpand);
@@ -99,12 +114,46 @@ export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(fun
     return cids;
   }, [message.body_html]);
 
+  const visibleAttachments = useMemo(() => {
+    const seen = new Set<string>();
+    return attachments.filter((a) => {
+      if (a.content_id && referencedCids.has(a.content_id)) return false;
+      if (a.is_inline && !a.filename) return false;
+      const key = `${a.filename}:${a.size}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }, [attachments, referencedCids]);
+
+  const parsedAttachmentNames = useMemo(() => {
+    if (attachmentsLoaded) {
+      return visibleAttachments.map((a) => a.filename).filter((n): n is string => Boolean(n));
+    }
+    if (!message.attachment_names) return [];
+    return Array.from(new Set(message.attachment_names.split("\x1f").filter(Boolean)));
+  }, [attachmentsLoaded, visibleAttachments, message.attachment_names]);
+
+  const collapsedAttachmentCount = attachmentsLoaded
+    ? visibleAttachments.length
+    : (message.attachment_count ?? parsedAttachmentNames.length);
+
   const fromDisplay = message.from_name ?? message.from_address ?? t("common.unknown");
 
   return (
     <div
       ref={ref}
-      className={`border-b border-border-secondary last:border-b-0 ${isSpam ? "bg-red-500/8 dark:bg-red-500/10" : ""} ${focused ? "ring-2 ring-inset ring-accent/50" : ""}`}
+      className={`overflow-hidden transition-colors dark:mx-0 dark:my-0 dark:rounded-none dark:border-0 dark:border-b dark:border-border-secondary dark:last:border-b-0 dark:shadow-none ${
+        expanded
+          ? "mx-3 my-2.5 rounded-xl border border-border-primary shadow-[0_1px_3px_rgba(15,23,42,0.05)]"
+          : "mx-3 my-1.5 rounded-lg border border-border-secondary"
+      } ${
+        isSpam
+          ? "bg-red-500/8 dark:bg-red-500/10"
+          : expanded
+            ? "bg-white dark:bg-transparent"
+            : "bg-bg-secondary dark:bg-transparent"
+      } ${focused ? "ring-2 ring-inset ring-accent/50" : ""}`}
       onContextMenu={onContextMenu}
       onClick={() => {
         if (expanded) onSelect?.();
@@ -155,6 +204,26 @@ export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(fun
             </div>
           </div>
           <div className="flex items-center gap-1 shrink-0 ml-2">
+            {!expanded && collapsedAttachmentCount > 0 && (
+              <span
+                data-testid="collapsed-attachment-badge"
+                title={
+                  parsedAttachmentNames.length > 0
+                    ? parsedAttachmentNames.join(", ")
+                    : String(collapsedAttachmentCount)
+                }
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-bg-tertiary border border-border-secondary text-text-secondary text-[11px] font-medium shrink-0 max-w-[190px]"
+              >
+                <Paperclip size={11} className="shrink-0 text-text-tertiary" />
+                <span className="truncate">
+                  {parsedAttachmentNames.length > 0
+                    ? collapsedAttachmentCount > 1
+                      ? `${parsedAttachmentNames[0]} (+${collapsedAttachmentCount - 1})`
+                      : parsedAttachmentNames[0]
+                    : collapsedAttachmentCount}
+                </span>
+              </span>
+            )}
             {onToggleNote && (
               <button
                 type="button"
@@ -212,23 +281,13 @@ export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(fun
           </div>
         </div>
         {expanded && (message.to_addresses || message.cc_addresses || message.bcc_addresses) && (
-          <div className="mt-1.5 space-y-0.5 text-xs text-text-tertiary">
-            {message.to_addresses && (
-              <div className="break-words">
-                <span className="font-medium text-text-secondary">{t("message.to")}</span> {message.to_addresses}
-              </div>
-            )}
-            {message.cc_addresses && (
-              <div className="break-words">
-                <span className="font-medium text-text-secondary">{t("message.cc")}</span> {message.cc_addresses}
-              </div>
-            )}
-            {message.bcc_addresses && (
-              <div className="break-words">
-                <span className="font-medium text-text-secondary">{t("message.bcc")}</span> {message.bcc_addresses}
-              </div>
-            )}
-          </div>
+          <RecipientHeaders
+            to={message.to_addresses}
+            cc={message.cc_addresses}
+            bcc={message.bcc_addresses}
+            showAll={showAllRecipients}
+            onToggleShowAll={() => setShowAllRecipients((v) => !v)}
+          />
         )}
       </div>
 
@@ -302,6 +361,78 @@ export const MessageItem = memo(forwardRef<HTMLDivElement, MessageItemProps>(fun
     </div>
   );
 }));
+
+function RecipientHeaders({
+  to,
+  cc,
+  bcc,
+  showAll,
+  onToggleShowAll,
+}: {
+  to: string | null;
+  cc: string | null;
+  bcc: string | null;
+  showAll: boolean;
+  onToggleShowAll: () => void;
+}) {
+  const { t } = useTranslation();
+  const MAX_VISIBLE_PER_FIELD = 3;
+
+  const renderField = (label: string, raw: string | null) => {
+    if (!raw) return null;
+    const list = splitAddressList(raw);
+    const hasOverflow = !showAll && list.length > MAX_VISIBLE_PER_FIELD;
+    const displayed = hasOverflow
+      ? list.slice(0, MAX_VISIBLE_PER_FIELD).join(", ")
+      : raw;
+    const hiddenCount = list.length - MAX_VISIBLE_PER_FIELD;
+
+    return (
+      <div className="break-words">
+        <span className="font-medium text-text-secondary">{label}</span> {displayed}
+        {hasOverflow && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleShowAll();
+            }}
+            className="ml-1.5 text-accent hover:text-accent-hover font-medium"
+          >
+            {t("message.moreRecipients", { count: hiddenCount })}
+          </button>
+        )}
+      </div>
+    );
+  };
+
+  const totalItems =
+    splitAddressList(to).length + splitAddressList(cc).length + splitAddressList(bcc).length;
+  const anyFieldExceeds =
+    splitAddressList(to).length > MAX_VISIBLE_PER_FIELD ||
+    splitAddressList(cc).length > MAX_VISIBLE_PER_FIELD ||
+    splitAddressList(bcc).length > MAX_VISIBLE_PER_FIELD;
+
+  return (
+    <div className="mt-1.5 space-y-0.5 text-xs text-text-tertiary">
+      {renderField(t("message.to"), to)}
+      {renderField(t("message.cc"), cc)}
+      {renderField(t("message.bcc"), bcc)}
+      {showAll && anyFieldExceeds && totalItems > MAX_VISIBLE_PER_FIELD && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleShowAll();
+          }}
+          className="text-accent hover:text-accent-hover font-medium"
+        >
+          {t("message.hideRecipients")}
+        </button>
+      )}
+    </div>
+  );
+}
 
 export function parseUnsubscribeUrl(header: string): string | null {
   // Prefer https URL over mailto

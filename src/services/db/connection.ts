@@ -1,23 +1,58 @@
-import Database from "@tauri-apps/plugin-sql";
-import { getPortableConfig } from "@/utils/portable";
+import { invoke } from "@tauri-apps/api/core";
+import { getDbStatus, initUnencryptedDatabase } from "@/services/security/dbLock";
 
-let db: Database | null = null;
-let dbPromise: Promise<Database> | null = null;
+export interface DbExecuteResult {
+  rowsAffected: number;
+  lastInsertId: number;
+}
 
-export async function getDb(): Promise<Database> {
+export interface AppDatabase {
+  select<T = unknown>(query: string, bindValues?: unknown[]): Promise<T>;
+  selectPriority?: <T = unknown>(query: string, bindValues?: unknown[]) => Promise<T>;
+  execute(query: string, bindValues?: unknown[]): Promise<DbExecuteResult>;
+}
+
+const tauriCipherDb: AppDatabase = {
+  select<T = unknown>(query: string, bindValues: unknown[] = []): Promise<T> {
+    return invoke<T>("db_select", { query, params: bindValues });
+  },
+  selectPriority<T = unknown>(query: string, bindValues: unknown[] = []): Promise<T> {
+    return invoke<T>("db_select", { query, params: bindValues, priority: true });
+  },
+  execute(query: string, bindValues: unknown[] = []): Promise<DbExecuteResult> {
+    return invoke<DbExecuteResult>("db_execute", { query, params: bindValues });
+  },
+};
+
+let db: AppDatabase | null = null;
+let dbPromise: Promise<AppDatabase> | null = null;
+
+export async function getDb(): Promise<AppDatabase> {
   if (db) return db;
   if (!dbPromise) {
     dbPromise = (async () => {
-      const config = await getPortableConfig();
-      const loaded = await Database.load(config.db_url);
-      // Enable WAL journal mode so concurrent UI reads never block background sync writes.
-      await loaded.execute("PRAGMA journal_mode = WAL", []).catch(() => {});
-      await loaded.execute("PRAGMA synchronous = NORMAL", []).catch(() => {});
-      db = loaded;
-      return loaded;
+      try {
+        const status = await getDbStatus();
+        if (!status.isUnlocked) {
+          if (status.isEncrypted) {
+            throw new Error("Database is locked; unlock with password first");
+          }
+          await initUnencryptedDatabase();
+        }
+        db = tauriCipherDb;
+        return tauriCipherDb;
+      } catch (err) {
+        dbPromise = null;
+        throw err;
+      }
     })();
   }
   return dbPromise;
+}
+
+export function resetDbConnectionCache(): void {
+  db = null;
+  dbPromise = null;
 }
 
 /**
@@ -50,17 +85,10 @@ export function buildDynamicUpdate(
 
 /**
  * Simple async mutex to serialize multi-step SQLite write blocks.
- *
- * NOTE: tauri-plugin-sql executes each query on a multi-connection `sqlx::Pool<Sqlite>`
- * without pinning a connection across JS IPC calls. Issuing `BEGIN TRANSACTION` / `COMMIT`
- * across separate `execute()` calls can hit different pool connections and self-deadlock
- * with `SQLITE_BUSY` ("database is locked"), so we serialize logical write blocks via
- * `txQueue` and rely on SQLite WAL mode + auto-commit statements instead.
  */
 let txQueue: Promise<void> = Promise.resolve();
 
-export async function withTransaction(fn: (db: Database) => Promise<void>): Promise<void> {
-  // Queue this write block behind any currently-running one.
+export async function withTransaction(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const prev = txQueue;
   let resolve!: () => void;
   txQueue = new Promise<void>((r) => {
@@ -68,16 +96,16 @@ export async function withTransaction(fn: (db: Database) => Promise<void>): Prom
   });
 
   try {
-    await prev; // wait for previous block to finish
+    await prev;
   } catch {
-    // previous block errored — that's fine, we can still proceed
+    // previous block errored — proceed with next
   }
 
   const database = await getDb();
   try {
     await fn(database);
   } finally {
-    resolve(); // always unblock the next queued block
+    resolve();
   }
 }
 
@@ -88,8 +116,8 @@ export async function selectFirstBy<T>(
   query: string,
   params: unknown[] = [],
 ): Promise<T | null> {
-  const db = await getDb();
-  const rows = await db.select<T[]>(query, params);
+  const database = await getDb();
+  const rows = await database.select<T[]>(query, params);
   return rows[0] ?? null;
 }
 
@@ -100,8 +128,8 @@ export async function existsBy(
   query: string,
   params: unknown[] = [],
 ): Promise<boolean> {
-  const db = await getDb();
-  const rows = await db.select<{ count: number }[]>(query, params);
+  const database = await getDb();
+  const rows = await database.select<{ count: number }[]>(query, params);
   return (rows[0]?.count ?? 0) > 0;
 }
 

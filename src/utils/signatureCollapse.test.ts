@@ -282,4 +282,21 @@ describe("signatureCollapse", () => {
     gmailPrefixedRoot.innerHTML = `<p>Hello</p><div class="m_12345_gmail_signature"><p>Prefixed</p></div>`;
     expect(collapseSignaturesInElement(gmailPrefixedRoot, sigOpts)).toBe(1);
   });
+
+  it("does not misclassify a quote attribution line with email address after Best regards as a signature", () => {
+    const root = document.createElement("div");
+    root.innerHTML = `
+      <div>
+        <p>See you tomorrow.</p>
+        <p>Best regards,</p>
+        <p>On Mon, Alice &lt;alice@example.com&gt; wrote:</p>
+        <blockquote><p>When?</p></blockquote>
+      </div>
+    `;
+
+    collapseQuotesInElement(root, quoteOpts);
+    const sigCount = collapseSignaturesInElement(root, sigOpts);
+    expect(sigCount).toBe(0);
+    expect(root.querySelectorAll(".velo-quote-toggle")).toHaveLength(1);
+  });
 });

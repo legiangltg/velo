@@ -13,9 +13,11 @@ import {
   collapseSignaturesInElement,
   toggleSignatureElement,
 } from "@/utils/signatureCollapse";
+import { syncCollapsibleOnBeforeMatch } from "@/utils/collapsibleBlock";
 import { useUIStore } from "@/stores/uiStore";
 import { dispatchTextSelection, dispatchClearTextSelection } from "@/components/ai/SelectionTranslator";
 import type { DbAttachment } from "@/services/db/attachments";
+import { resolveAttachmentPartId } from "@/utils/attachmentDownload";
 import { useTranslation } from "@/i18n";
 
 interface EmailRendererProps {
@@ -65,6 +67,8 @@ export function EmailRenderer({
   const hideSignatureLabel = t("message.hideSignature");
 
   const theme = useUIStore((s) => s.theme);
+  const autoCollapseQuotes = useUIStore((s) => s.autoCollapseQuotes ?? true);
+  const autoCollapseSignatures = useUIStore((s) => s.autoCollapseSignatures ?? true);
   const isDark = theme === "dark"
     || (theme === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
 
@@ -75,7 +79,7 @@ export function EmailRenderer({
     if (!accountId || !messageId || !inlineAttachments?.length) return;
 
     const cidAttachments = inlineAttachments.filter(
-      (a) => a.content_id && a.gmail_attachment_id,
+      (a) => Boolean(a.content_id && resolveAttachmentPartId(a)),
     );
     if (cidAttachments.length === 0) return;
 
@@ -88,18 +92,21 @@ export function EmailRenderer({
 
         await Promise.all(
           cidAttachments.map(async (att) => {
+            const partId = resolveAttachmentPartId(att);
+            if (!partId || !att.content_id) return;
             try {
               const bytes = await fetchAttachmentBytes(
                 accountId,
                 messageId,
-                att.gmail_attachment_id!,
+                partId,
               );
               let binary = "";
               for (let i = 0; i < bytes.length; i++) {
                 binary += String.fromCharCode(bytes[i]!);
               }
               const base64 = btoa(binary);
-              resolved.set(att.content_id!, `data:${att.mime_type ?? "image/png"};base64,${base64}`);
+              const normalizedCid = att.content_id.trim().replace(/^<|>$/g, "").toLowerCase();
+              resolved.set(normalizedCid, `data:${att.mime_type ?? "image/png"};base64,${base64}`);
             } catch {
               // Skip individual failures
             }
@@ -135,8 +142,9 @@ export function EmailRenderer({
     // Replace cid: references with resolved data URIs
     if (cidMap.size > 0) {
       body = body.replace(
-        /\bcid:([^"'\s)]+)/gi,
-        (match, cidRef: string) => cidMap.get(cidRef) ?? match,
+        /\bcid:([^"'\s)<>]+)/gi,
+        (match, cidRef: string) =>
+          cidMap.get(cidRef.trim().replace(/^<|>$/g, "").toLowerCase()) ?? match,
       );
     }
 
@@ -174,7 +182,7 @@ export function EmailRenderer({
       font-size: 14px;
       line-height: 1.6;
       color: ${plainTextDark ? "#e5e7eb" : "#1f2937"};
-      background: ${htmlDark ? "#f8f9fa" : "transparent"};
+      background: ${htmlDark ? "#f8f9fa" : plainTextDark ? "transparent" : "#ffffff"};
       word-wrap: break-word;
       overflow-wrap: break-word;
       overflow: hidden;
@@ -191,30 +199,32 @@ export function EmailRenderer({
     table { max-width: 100%; }
     .velo-quote-container,
     .velo-signature-container {
-      margin: 8px 0;
+      margin: 10px 0;
     }
     .velo-quote-toggle,
     .velo-signature-toggle {
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      padding: 2px 10px;
+      padding: 4px 12px;
       font-family: inherit;
       font-size: 12px;
-      line-height: 1.5;
+      line-height: 1.4;
       font-weight: 500;
       border-radius: 9999px;
       cursor: pointer;
       user-select: none;
-      transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
-      background: ${plainTextDark ? "rgba(255, 255, 255, 0.08)" : "#f3f4f6"};
-      color: ${plainTextDark ? "#d1d5db" : "#4b5563"};
-      border: 1px solid ${plainTextDark ? "rgba(255, 255, 255, 0.15)" : "#e5e7eb"};
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+      transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+      background: ${plainTextDark ? "rgba(96, 165, 250, 0.12)" : "#f3f4f6"};
+      color: ${plainTextDark ? "#bfdbfe" : "#374151"};
+      border: 1px solid ${plainTextDark ? "rgba(96, 165, 250, 0.28)" : "#d1d5db"};
     }
     .velo-quote-toggle:hover,
     .velo-signature-toggle:hover {
-      background: ${plainTextDark ? "rgba(255, 255, 255, 0.14)" : "#e5e7eb"};
-      color: ${plainTextDark ? "#f9fafb" : "#111827"};
+      background: ${plainTextDark ? "rgba(96, 165, 250, 0.22)" : "#e5e7eb"};
+      border-color: ${plainTextDark ? "rgba(96, 165, 250, 0.45)" : "#9ca3af"};
+      color: ${plainTextDark ? "#ffffff" : "#111827"};
     }
     .velo-quote-toggle:focus-visible,
     .velo-signature-toggle:focus-visible {
@@ -242,16 +252,20 @@ export function EmailRenderer({
     doc.close();
 
     if (doc.body) {
-      collapseQuotesInElement(doc.body, {
-        showLabel: showQuotedLabel,
-        hideLabel: hideQuotedLabel,
-        expandedIndices: expandedQuotesRef.current,
-      });
-      collapseSignaturesInElement(doc.body, {
-        showLabel: showSignatureLabel,
-        hideLabel: hideSignatureLabel,
-        expandedIndices: expandedSignaturesRef.current,
-      });
+      if (autoCollapseQuotes) {
+        collapseQuotesInElement(doc.body, {
+          showLabel: showQuotedLabel,
+          hideLabel: hideQuotedLabel,
+          expandedIndices: expandedQuotesRef.current,
+        });
+      }
+      if (autoCollapseSignatures) {
+        collapseSignaturesInElement(doc.body, {
+          showLabel: showSignatureLabel,
+          hideLabel: hideSignatureLabel,
+          expandedIndices: expandedSignaturesRef.current,
+        });
+      }
     }
 
     // Calculate and set height synchronously before paint
@@ -340,20 +354,56 @@ export function EmailRenderer({
       }
     };
 
+    const handleBeforeMatch = (e: Event) => {
+      const target = e.target as Element | null;
+      if (!target) return;
+      const matchedQuote = syncCollapsibleOnBeforeMatch(target, {
+        containerClass: "velo-quote-container",
+        toggleClass: "velo-quote-toggle",
+        labelClass: "velo-quote-label",
+        indexDatasetKey: "veloQuoteIndex",
+        hideLabel: hideQuotedLabel,
+        expandedIndices: expandedQuotesRef.current,
+      });
+      const matchedSig = syncCollapsibleOnBeforeMatch(target, {
+        containerClass: "velo-signature-container",
+        toggleClass: "velo-signature-toggle",
+        labelClass: "velo-signature-label",
+        indexDatasetKey: "veloSignatureIndex",
+        hideLabel: hideSignatureLabel,
+        expandedIndices: expandedSignaturesRef.current,
+      });
+      if (matchedQuote || matchedSig) {
+        applyHeight();
+      }
+    };
+
     doc.addEventListener("click", handleClick);
+    doc.addEventListener("beforematch", handleBeforeMatch, true);
     doc.addEventListener("mouseup", handleMouseUp);
     doc.addEventListener("mousedown", handleMouseDown);
     doc.addEventListener("keyup", handleKeyUp);
 
     return () => {
       doc.removeEventListener("click", handleClick);
+      doc.removeEventListener("beforematch", handleBeforeMatch, true);
       doc.removeEventListener("mouseup", handleMouseUp);
       doc.removeEventListener("mousedown", handleMouseDown);
       doc.removeEventListener("keyup", handleKeyUp);
       observerRef.current?.disconnect();
       cancelAnimationFrame(rafRef.current);
     };
-  }, [bodyHtml, isDark, isPlainText, showQuotedLabel, hideQuotedLabel, showSignatureLabel, hideSignatureLabel]);
+  }, [
+    bodyHtml,
+    isDark,
+    isPlainText,
+    autoCollapseQuotes,
+    autoCollapseSignatures,
+    showQuotedLabel,
+    hideQuotedLabel,
+    showSignatureLabel,
+    hideSignatureLabel,
+  ]);
 
   const handleLoadImages = useCallback(() => {
     setOverrideShow(true);

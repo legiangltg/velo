@@ -275,4 +275,105 @@ describe("MessageItem", () => {
 
     expect(screen.getByLabelText("Email Note")).toHaveValue("Check price clause");
   });
+
+  it("collapses long recipient lists beyond 3 addresses with a +N more toggle", async () => {
+    render(
+      <MessageItem
+        message={makeMessage({
+          to_addresses: "a@ex.com, b@ex.com, c@ex.com, d@ex.com, e@ex.com",
+        })}
+        isLast={true}
+        blockImages={false}
+      />,
+    );
+
+    expect(screen.getByText(/a@ex\.com, b@ex\.com, c@ex\.com/)).toBeInTheDocument();
+    expect(screen.queryByText(/d@ex\.com/)).toBeNull();
+
+    const moreBtn = screen.getByRole("button", { name: "+2 more" });
+    await act(async () => {
+      moreBtn.click();
+    });
+
+    expect(screen.getByText(/d@ex\.com, e@ex\.com/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show fewer" })).toBeInTheDocument();
+  });
+
+  it("responds to expandCommand version updates for Expand All / Collapse All", () => {
+    const { container, rerender } = render(
+      <MessageItem
+        message={makeMessage()}
+        isLast={false}
+        defaultExpanded={false}
+        expandCommand={null}
+        blockImages={false}
+      />,
+    );
+    expect(container.querySelector("[data-testid='email-renderer']")).toBeNull();
+
+    rerender(
+      <MessageItem
+        message={makeMessage()}
+        isLast={false}
+        defaultExpanded={false}
+        expandCommand={{ expanded: true, version: 1 }}
+        blockImages={false}
+      />,
+    );
+    expect(container.querySelector("[data-testid='email-renderer']")).toBeInTheDocument();
+
+    rerender(
+      <MessageItem
+        message={makeMessage()}
+        isLast={false}
+        defaultExpanded={false}
+        expandCommand={{ expanded: false, version: 2 }}
+        blockImages={false}
+      />,
+    );
+    expect(container.querySelector("[data-testid='email-renderer']")).toBeNull();
+  });
+
+  it("displays attachment badge with filename and count when message is collapsed", () => {
+    render(
+      <MessageItem
+        message={makeMessage({
+          attachment_count: 3,
+          attachment_names: "hop_dong.pdf\x1fphu_luc.xlsx\x1fhop_dong.pdf",
+        })}
+        isLast={false}
+        defaultExpanded={false}
+        blockImages={false}
+      />,
+    );
+
+    const badge = screen.getByTestId("collapsed-attachment-badge");
+    expect(badge).toHaveTextContent("hop_dong.pdf (+2)");
+    expect(badge).toHaveAttribute("title", "hop_dong.pdf, phu_luc.xlsx");
+  });
+
+  it("hides collapsed attachment badge when expanded or when message has zero attachments", () => {
+    const { rerender } = render(
+      <MessageItem
+        message={makeMessage({ attachment_count: 0, attachment_names: null })}
+        isLast={false}
+        defaultExpanded={false}
+        blockImages={false}
+      />,
+    );
+    expect(screen.queryByTestId("collapsed-attachment-badge")).not.toBeInTheDocument();
+
+    rerender(
+      <MessageItem
+        message={makeMessage({
+          attachment_count: 1,
+          attachment_names: "invoice.pdf",
+        })}
+        isLast={true}
+        defaultExpanded={true}
+        blockImages={false}
+      />,
+    );
+    expect(screen.queryByTestId("collapsed-attachment-badge")).not.toBeInTheDocument();
+  });
 });

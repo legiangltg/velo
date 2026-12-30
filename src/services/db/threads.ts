@@ -21,6 +21,7 @@ export interface DbThread {
   folder_snippet?: string | null;
   account_email?: string | null;
   picked_message_id?: string | null;
+  label_ids_raw?: string | null;
 }
 
 type ThreadQueryScope = "inbox" | "sent" | "draft" | "folder" | "all";
@@ -75,11 +76,6 @@ function buildScopedThreadQuery(
         t.subject,
         t.snippet,
         t.last_message_at,
-        (
-          SELECT COUNT(DISTINCT COALESCE(NULLIF(LOWER(REPLACE(REPLACE(TRIM(m_cnt.message_id_header), '<', ''), '>', '')), ''), m_cnt.id))
-          FROM messages m_cnt
-          WHERE m_cnt.account_id = t.account_id AND m_cnt.thread_id = t.id
-        ) AS message_count,
         t.is_read,
         t.is_starred,
         t.is_important,
@@ -87,8 +83,7 @@ function buildScopedThreadQuery(
         t.is_snoozed,
         t.snooze_until,
         t.is_pinned,
-        t.is_muted,
-        (SELECT a.email FROM accounts a WHERE a.id = t.account_id LIMIT 1) AS account_email
+        t.is_muted
       ${fromAndWhereSql}
       ORDER BY t.is_pinned DESC, t.last_message_at DESC
       LIMIT ${limitParam} OFFSET ${offsetParam}
@@ -96,6 +91,17 @@ function buildScopedThreadQuery(
     ranked_threads AS (
       SELECT
         p.*,
+        (
+          SELECT COUNT(DISTINCT COALESCE(NULLIF(LOWER(REPLACE(REPLACE(TRIM(m_cnt.message_id_header), '<', ''), '>', '')), ''), m_cnt.id))
+          FROM messages m_cnt
+          WHERE m_cnt.account_id = p.account_id AND m_cnt.thread_id = p.id
+        ) AS message_count,
+        (SELECT a.email FROM accounts a WHERE a.id = p.account_id LIMIT 1) AS account_email,
+        (
+          SELECT GROUP_CONCAT(tl_all.label_id, char(31))
+          FROM thread_labels tl_all
+          WHERE tl_all.account_id = p.account_id AND tl_all.thread_id = p.id
+        ) AS label_ids_raw,
         (
           SELECT m2.id FROM messages m2
           WHERE m2.account_id = p.account_id AND m2.thread_id = p.id
@@ -213,15 +219,19 @@ export async function getThreadsForAccount(
     const dateClause = appendDateFilterClause(dateFilter, params, isCustomLabelOrFolder);
     const sql = buildScopedThreadQuery(
       `FROM threads t
-       INNER JOIN thread_labels tl ON tl.account_id = t.account_id AND tl.thread_id = t.id
-       WHERE t.account_id = $1 AND tl.label_id = $2${dateClause}${readClause}
-         AND EXISTS (SELECT 1 FROM messages m_has WHERE m_has.account_id = t.account_id AND m_has.thread_id = t.id)
-       GROUP BY t.account_id, t.id`,
+       WHERE t.account_id = $1
+         AND EXISTS (
+           SELECT 1 FROM thread_labels tl
+           WHERE tl.account_id = t.account_id AND tl.thread_id = t.id AND tl.label_id = $2
+         )${dateClause}${readClause}
+         AND EXISTS (SELECT 1 FROM messages m_has WHERE m_has.account_id = t.account_id AND m_has.thread_id = t.id)`,
       "$3",
       "$4",
       scope,
     );
-    return db.select<DbThread[]>(sql, params);
+    return db.selectPriority
+      ? db.selectPriority<DbThread[]>(sql, params)
+      : db.select<DbThread[]>(sql, params);
   }
 
   // All Mail excludes Trash and Spam threads
@@ -240,7 +250,9 @@ export async function getThreadsForAccount(
     "$3",
     "all",
   );
-  return db.select<DbThread[]>(sql, params);
+  return db.selectPriority
+    ? db.selectPriority<DbThread[]>(sql, params)
+    : db.select<DbThread[]>(sql, params);
 }
 
 export interface GetThreadsByIdsOptions {
@@ -337,31 +349,51 @@ export async function getThreadsForCategory(
     const dateClause = appendDateFilterClause(dateFilter, params);
     const sql = buildScopedThreadQuery(
       `FROM threads t
-       INNER JOIN thread_labels tl ON tl.account_id = t.account_id AND tl.thread_id = t.id
-       LEFT JOIN thread_categories tc ON tc.account_id = t.account_id AND tc.thread_id = t.id
-       WHERE t.account_id = $1 AND tl.label_id = 'INBOX' AND (tc.category IS NULL OR tc.category = 'Primary')
-         AND EXISTS (SELECT 1 FROM messages m_has WHERE m_has.account_id = t.account_id AND m_has.thread_id = t.id)${dateClause}${readClause}
-       GROUP BY t.account_id, t.id`,
+       WHERE t.account_id = $1
+         AND EXISTS (
+           SELECT 1 FROM thread_labels tl
+           WHERE tl.account_id = t.account_id AND tl.thread_id = t.id AND tl.label_id = 'INBOX'
+         )
+         AND (
+           NOT EXISTS (
+             SELECT 1 FROM thread_categories tc
+             WHERE tc.account_id = t.account_id AND tc.thread_id = t.id AND tc.category IS NOT NULL
+           )
+           OR EXISTS (
+             SELECT 1 FROM thread_categories tc
+             WHERE tc.account_id = t.account_id AND tc.thread_id = t.id AND tc.category = 'Primary'
+           )
+         )
+         AND EXISTS (SELECT 1 FROM messages m_has WHERE m_has.account_id = t.account_id AND m_has.thread_id = t.id)${dateClause}${readClause}`,
       "$2",
       "$3",
       "inbox",
     );
-    return db.select<DbThread[]>(sql, params);
+    return db.selectPriority
+      ? db.selectPriority<DbThread[]>(sql, params)
+      : db.select<DbThread[]>(sql, params);
   }
   const params: unknown[] = [accountId, category, limit, offset];
   const dateClause = appendDateFilterClause(dateFilter, params);
   const sql = buildScopedThreadQuery(
     `FROM threads t
-     INNER JOIN thread_labels tl ON tl.account_id = t.account_id AND tl.thread_id = t.id
-     INNER JOIN thread_categories tc ON tc.account_id = t.account_id AND tc.thread_id = t.id
-     WHERE t.account_id = $1 AND tl.label_id = 'INBOX' AND tc.category = $2
-       AND EXISTS (SELECT 1 FROM messages m_has WHERE m_has.account_id = t.account_id AND m_has.thread_id = t.id)${dateClause}${readClause}
-     GROUP BY t.account_id, t.id`,
+     WHERE t.account_id = $1
+       AND EXISTS (
+         SELECT 1 FROM thread_labels tl
+         WHERE tl.account_id = t.account_id AND tl.thread_id = t.id AND tl.label_id = 'INBOX'
+       )
+       AND EXISTS (
+         SELECT 1 FROM thread_categories tc
+         WHERE tc.account_id = t.account_id AND tc.thread_id = t.id AND tc.category = $2
+       )
+       AND EXISTS (SELECT 1 FROM messages m_has WHERE m_has.account_id = t.account_id AND m_has.thread_id = t.id)${dateClause}${readClause}`,
     "$3",
     "$4",
     "inbox",
   );
-  return db.select<DbThread[]>(sql, params);
+  return db.selectPriority
+    ? db.selectPriority<DbThread[]>(sql, params)
+    : db.select<DbThread[]>(sql, params);
 }
 
 export async function upsertThread(thread: {

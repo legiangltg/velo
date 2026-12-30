@@ -30,6 +30,7 @@ import {
   TEXT_COLOR_SWATCHES,
   insertImageFilesIntoEditor,
 } from "./editorConfig";
+import { useTranslation } from "@/i18n";
 
 interface EditorToolbarProps {
   editor: Editor | null;
@@ -51,6 +52,7 @@ export function EditorToolbar({
   aiAssistOpen,
   compact = false,
 }: EditorToolbarProps) {
+  const { t } = useTranslation();
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const popoverContainerRef = useRef<HTMLDivElement | null>(null);
   const [showLinkDialog, setShowLinkDialog] = useState(false);
@@ -102,11 +104,10 @@ export function EditorToolbar({
       disabled={disabled}
       title={title}
       aria-label={title}
-      className={`p-1.5 rounded transition-colors disabled:opacity-35 disabled:cursor-not-allowed ${
-        isActive
-          ? "bg-accent/15 text-accent"
-          : "text-text-secondary hover:bg-bg-hover hover:text-text-primary"
-      }`}
+      className={`p-1.5 rounded transition-colors disabled:opacity-35 disabled:cursor-not-allowed ${isActive
+        ? "bg-accent/15 text-accent"
+        : "text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+        }`}
     >
       {icon}
     </button>
@@ -151,36 +152,35 @@ export function EditorToolbar({
   return (
     <div
       ref={popoverContainerRef}
-      className={`flex items-center gap-0.5 px-3 border-b border-border-secondary bg-bg-secondary flex-wrap select-none ${
-        compact ? "py-1" : "py-1.5"
-      }`}
+      className={`flex items-center gap-0.5 px-3 border-b border-border-secondary bg-bg-secondary flex-wrap select-none ${compact ? "py-1" : "py-1.5"
+        }`}
     >
       {!compact && (
         <>
           {/* Paragraph / Heading selector */}
           <select
-            aria-label="Text style"
-            title="Text style"
+            aria-label={t("editor.textStyle")}
+            title={t("editor.textStyle")}
             value={currentBlockValue}
             onChange={(e) => handleBlockChange(e.target.value)}
             className="h-7 px-1.5 text-xs bg-transparent text-text-secondary hover:bg-bg-hover rounded border border-transparent hover:border-border-primary outline-none cursor-pointer"
           >
-            <option value="p">Normal</option>
-            <option value="h1">Heading 1</option>
-            <option value="h2">Heading 2</option>
-            <option value="h3">Heading 3</option>
+            <option value="p">{t("editor.normal")}</option>
+            <option value="h1">{t("editor.heading1")}</option>
+            <option value="h2">{t("editor.heading2")}</option>
+            <option value="h3">{t("editor.heading3")}</option>
           </select>
 
           {/* Font size selector */}
           {supportsFontSize && (
             <select
-              aria-label="Font size"
-              title="Font size"
+              aria-label={t("editor.fontSize")}
+              title={t("editor.fontSize")}
               value={currentFontSize}
               onChange={(e) => handleFontSizeChange(e.target.value)}
               className="h-7 px-1.5 text-xs bg-transparent text-text-secondary hover:bg-bg-hover rounded border border-transparent hover:border-border-primary outline-none cursor-pointer"
             >
-              <option value="">Size</option>
+              <option value="">{t("editor.sizeDefault")}</option>
               {FONT_SIZE_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
                   {opt.label}
@@ -197,25 +197,25 @@ export function EditorToolbar({
         <Bold size={14} />,
         editor.isActive("bold"),
         () => editor.chain().focus().toggleBold().run(),
-        "Bold (Ctrl+B)",
+        t("editor.bold"),
       )}
       {iconBtn(
         <Italic size={14} />,
         editor.isActive("italic"),
         () => editor.chain().focus().toggleItalic().run(),
-        "Italic (Ctrl+I)",
+        t("editor.italic"),
       )}
       {iconBtn(
         <Underline size={14} />,
         editor.isActive("underline"),
         () => editor.chain().focus().toggleUnderline().run(),
-        "Underline (Ctrl+U)",
+        t("editor.underline"),
       )}
       {iconBtn(
         <Strikethrough size={14} />,
         editor.isActive("strike"),
         () => editor.chain().focus().toggleStrike().run(),
-        "Strikethrough",
+        t("editor.strike"),
       )}
 
       {/* Text Color & Highlight */}
@@ -226,13 +226,12 @@ export function EditorToolbar({
               type="button"
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => setOpenMenu((m) => (m === "color" ? null : "color"))}
-              title="Text color"
-              aria-label="Text color"
-              className={`p-1.5 rounded transition-colors flex flex-col items-center justify-center ${
-                openMenu === "color" || currentColor
-                  ? "bg-accent/15 text-accent"
-                  : "text-text-secondary hover:bg-bg-hover hover:text-text-primary"
-              }`}
+              title={t("editor.textColor")}
+              aria-label={t("editor.textColor")}
+              className={`p-1.5 rounded transition-colors flex flex-col items-center justify-center ${openMenu === "color" || currentColor
+                ? "bg-accent/15 text-accent"
+                : "text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+                }`}
             >
               <Palette size={13} />
               <span
@@ -249,13 +248,12 @@ export function EditorToolbar({
               onClick={() =>
                 setOpenMenu((m) => (m === "highlight" ? null : "highlight"))
               }
-              title="Highlight"
-              aria-label="Highlight"
-              className={`p-1.5 rounded transition-colors flex flex-col items-center justify-center ${
-                openMenu === "highlight" || currentHighlight
-                  ? "bg-accent/15 text-accent"
-                  : "text-text-secondary hover:bg-bg-hover hover:text-text-primary"
-              }`}
+              title={t("editor.highlight")}
+              aria-label={t("editor.highlight")}
+              className={`p-1.5 rounded transition-colors flex flex-col items-center justify-center ${openMenu === "highlight" || currentHighlight
+                ? "bg-accent/15 text-accent"
+                : "text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+                }`}
             >
               <Highlighter size={13} />
               <span
@@ -279,11 +277,10 @@ export function EditorToolbar({
                     setOpenMenu(null);
                   }}
                   title={swatch.label}
-                  className={`w-5 h-5 rounded-full border transition-transform hover:scale-110 flex items-center justify-center text-[10px] ${
-                    currentColor === swatch.value
-                      ? "ring-2 ring-accent ring-offset-1 border-accent"
-                      : "border-border-primary"
-                  }`}
+                  className={`w-5 h-5 rounded-full border transition-transform hover:scale-110 flex items-center justify-center text-[10px] ${currentColor === swatch.value
+                    ? "ring-2 ring-accent ring-offset-1 border-accent"
+                    : "border-border-primary"
+                    }`}
                   style={{
                     backgroundColor: swatch.value || "transparent",
                   }}
@@ -308,11 +305,10 @@ export function EditorToolbar({
                     setOpenMenu(null);
                   }}
                   title={swatch.label}
-                  className={`w-5 h-5 rounded-full border transition-transform hover:scale-110 flex items-center justify-center text-[10px] ${
-                    currentHighlight === swatch.value
-                      ? "ring-2 ring-accent ring-offset-1 border-accent"
-                      : "border-border-primary"
-                  }`}
+                  className={`w-5 h-5 rounded-full border transition-transform hover:scale-110 flex items-center justify-center text-[10px] ${currentHighlight === swatch.value
+                    ? "ring-2 ring-accent ring-offset-1 border-accent"
+                    : "border-border-primary"
+                    }`}
                   style={{
                     backgroundColor: swatch.value || "transparent",
                   }}
@@ -332,19 +328,19 @@ export function EditorToolbar({
         <List size={14} />,
         editor.isActive("bulletList"),
         () => editor.chain().focus().toggleBulletList().run(),
-        "Bulleted list",
+        t("editor.bulletList"),
       )}
       {iconBtn(
         <ListOrdered size={14} />,
         editor.isActive("orderedList"),
         () => editor.chain().focus().toggleOrderedList().run(),
-        "Numbered list",
+        t("editor.orderedList"),
       )}
       {iconBtn(
         <Quote size={14} />,
         editor.isActive("blockquote"),
         () => editor.chain().focus().toggleBlockquote().run(),
-        "Quote",
+        t("editor.quote"),
       )}
       {!compact && (
         <>
@@ -352,13 +348,13 @@ export function EditorToolbar({
             <Code size={14} />,
             editor.isActive("codeBlock"),
             () => editor.chain().focus().toggleCodeBlock().run(),
-            "Code block",
+            t("editor.codeBlock"),
           )}
           {iconBtn(
             <Minus size={14} />,
             false,
             () => editor.chain().focus().setHorizontalRule().run(),
-            "Horizontal divider",
+            t("editor.divider"),
           )}
         </>
       )}
@@ -371,19 +367,19 @@ export function EditorToolbar({
             <AlignLeft size={14} />,
             editor.isActive({ textAlign: "left" }),
             () => editor.chain().focus().setTextAlign("left").run(),
-            "Align left",
+            t("editor.alignLeft"),
           )}
           {iconBtn(
             <AlignCenter size={14} />,
             editor.isActive({ textAlign: "center" }),
             () => editor.chain().focus().setTextAlign("center").run(),
-            "Align center",
+            t("editor.alignCenter"),
           )}
           {iconBtn(
             <AlignRight size={14} />,
             editor.isActive({ textAlign: "right" }),
             () => editor.chain().focus().setTextAlign("right").run(),
-            "Align right",
+            t("editor.alignRight"),
           )}
         </>
       )}
@@ -401,7 +397,7 @@ export function EditorToolbar({
             setShowLinkDialog(true);
           }
         },
-        editor.isActive("link") ? "Remove link" : "Insert link",
+        editor.isActive("link") ? t("editor.removeLink") : t("editor.insertLink"),
       )}
 
       <input
@@ -416,14 +412,14 @@ export function EditorToolbar({
         <ImagePlus size={14} />,
         false,
         () => imageInputRef.current?.click(),
-        "Insert image",
+        t("editor.insertImage"),
       )}
 
       {iconBtn(
         <RemoveFormatting size={14} />,
         false,
         () => editor.chain().focus().unsetAllMarks().clearNodes().run(),
-        "Clear formatting",
+        t("editor.clearFormatting"),
       )}
 
       <div className="flex-1" />
@@ -433,12 +429,11 @@ export function EditorToolbar({
           type="button"
           onMouseDown={(e) => e.preventDefault()}
           onClick={onToggleAiAssist}
-          title="AI Assist"
-          className={`px-2 py-1 text-xs rounded hover:bg-bg-hover transition-colors flex items-center gap-1 ${
-            aiAssistOpen
-              ? "bg-accent/15 text-accent font-medium"
-              : "text-text-secondary hover:text-text-primary"
-          }`}
+          title={t("editor.aiAssist")}
+          className={`px-2 py-1 text-xs rounded hover:bg-bg-hover transition-colors flex items-center gap-1 ${aiAssistOpen
+            ? "bg-accent/15 text-accent font-medium"
+            : "text-text-secondary hover:text-text-primary"
+            }`}
         >
           <Sparkles size={13} />
           <span>AI</span>
@@ -451,14 +446,14 @@ export function EditorToolbar({
             <Undo2 size={14} />,
             false,
             () => editor.chain().focus().undo().run(),
-            "Undo (Ctrl+Z)",
+            t("editor.undo"),
             !editor.can().undo(),
           )}
           {iconBtn(
             <Redo2 size={14} />,
             false,
             () => editor.chain().focus().redo().run(),
-            "Redo (Ctrl+Y)",
+            t("editor.redo"),
             !editor.can().redo(),
           )}
         </>
@@ -473,9 +468,9 @@ export function EditorToolbar({
             editor.chain().focus().setLink({ href: normalized }).run();
           }
         }}
-        title="Insert Link"
+        title={t("editor.linkDialogTitle")}
         fields={[{ key: "url", label: "URL", placeholder: "https://example.com" }]}
-        submitLabel="Insert"
+        submitLabel={t("editor.linkDialogSubmit")}
       />
     </div>
   );

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Minus,
@@ -12,6 +12,8 @@ import {
   UserPlus,
   Calendar,
   RefreshCw,
+  ChevronLeft,
+  ChevronRight,
 } from "lucide-react";
 import { useAccountStore, type Account, type AccountSyncState } from "@/stores/accountStore";
 import { getActiveLabel, getSelectedThreadId, navigateBack, navigateToLabel } from "@/router/navigate";
@@ -43,11 +45,10 @@ function AccountTabAvatar({ account, isActive }: { account: Account; isActive?: 
 
   return (
     <div
-      className={`w-4 h-4 rounded-full flex items-center justify-center shrink-0 text-[10px] font-semibold overflow-hidden transition-colors ${
-        isActive
+      className={`w-4 h-4 rounded-full flex items-center justify-center shrink-0 text-[10px] font-semibold overflow-hidden transition-colors ${isActive
           ? "bg-accent text-white ring-1 ring-accent/40"
           : "bg-sidebar-text/15 text-sidebar-text/70"
-      }`}
+        }`}
     >
       {showImg ? (
         <img
@@ -101,7 +102,11 @@ function AccountTabSyncBadge({
         ) : (
           <Loader2 size={10} className="shrink-0 animate-spin" />
         )}
-        {!isDone && <span className="tabular-nums">{sync.text}</span>}
+        {!isDone && (
+          <span className="tabular-nums">
+            {isSyncing && sync.text === "+0" ? t("titlebar.syncingShort") : sync.text}
+          </span>
+        )}
       </button>
       {isSyncing && onStop && (
         <button
@@ -138,6 +143,9 @@ export function TitleBar({ onAddAccount, onDismissAccountSync }: TitleBarProps) 
   const [inspectSyncAccountId, setInspectSyncAccountId] = useState<string | null>(null);
   const [draggedAccountId, setDraggedAccountId] = useState<string | null>(null);
   const [dragOverAccountId, setDragOverAccountId] = useState<string | null>(null);
+  const [canScrollLeft, setCanScrollLeft] = useState(false);
+  const [canScrollRight, setCanScrollRight] = useState(false);
+  const tabListRef = useRef<HTMLDivElement | null>(null);
   const accounts = useAccountStore((s) => s.accounts);
   const activeAccountId = useAccountStore((s) => s.activeAccountId);
   const setActiveAccount = useAccountStore((s) => s.setActiveAccount);
@@ -153,17 +161,17 @@ export function TitleBar({ onAddAccount, onDismissAccountSync }: TitleBarProps) 
       const appWindow = getCurrentWindow();
       appWindow.isMaximized().then((v) => {
         if (mounted) setMaximized(v);
-      }).catch(() => {});
+      }).catch(() => { });
 
       let unlisten: (() => void) | undefined;
       appWindow.onResized(() => {
         appWindow.isMaximized().then((v) => {
           if (mounted) setMaximized(v);
-        }).catch(() => {});
+        }).catch(() => { });
       }).then((fn) => {
         if (mounted) unlisten = fn;
         else fn();
-      }).catch(() => {});
+      }).catch(() => { });
 
       return () => {
         mounted = false;
@@ -245,6 +253,25 @@ export function TitleBar({ onAddAccount, onDismissAccountSync }: TitleBarProps) 
   const handleMaximize = () => getCurrentWindow().toggleMaximize();
   const handleClose = () => getCurrentWindow().close();
 
+  const updateScrollState = useCallback(() => {
+    const el = tabListRef.current;
+    if (!el) return;
+    setCanScrollLeft(el.scrollLeft > 2);
+    setCanScrollRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 2);
+  }, []);
+
+  useEffect(() => {
+    updateScrollState();
+    window.addEventListener("resize", updateScrollState);
+    return () => window.removeEventListener("resize", updateScrollState);
+  }, [accounts.length, updateScrollState]);
+
+  const scrollTabs = (dir: -1 | 1) => {
+    const el = tabListRef.current;
+    if (!el) return;
+    el.scrollBy({ left: dir * 160, behavior: "smooth" });
+  };
+
   return (
     <div
       className="flex items-center justify-between h-10 bg-sidebar-bg border-b border-border-primary select-none shrink-0"
@@ -258,10 +285,29 @@ export function TitleBar({ onAddAccount, onDismissAccountSync }: TitleBarProps) 
           Velo
         </span>
 
+        {canScrollLeft && (
+          <button
+            type="button"
+            onClick={() => scrollTabs(-1)}
+            title={t("titlebar.scrollLeft")}
+            aria-label={t("titlebar.scrollLeft")}
+            className="p-1 mr-0.5 rounded text-sidebar-text/70 hover:text-sidebar-text hover:bg-sidebar-hover shrink-0"
+          >
+            <ChevronLeft size={13} />
+          </button>
+        )}
+
         {/* Account tabs container (no drag-region so clicks switch tabs reliably) */}
         <div
+          ref={tabListRef}
           role="tablist"
           aria-label={t("titlebar.accountsAria")}
+          onScroll={updateScrollState}
+          onWheel={(e) => {
+            if (tabListRef.current && Math.abs(e.deltaY) > 0) {
+              tabListRef.current.scrollLeft += e.deltaY;
+            }
+          }}
           className="flex items-end gap-1 h-full min-w-0 overflow-x-auto hide-scrollbar pt-1.5"
         >
           {accounts.length === 0 ? (
@@ -297,13 +343,11 @@ export function TitleBar({ onAddAccount, onDismissAccountSync }: TitleBarProps) 
                     onDrop={(e) => handleTabDrop(e, account.id)}
                     onDragEnd={handleTabDragEnd}
                     data-active-tab={isActive ? "true" : "false"}
-                    className={`group relative flex items-center gap-1 h-[31px] pl-2.5 pr-1.5 rounded-t-md text-xs transition-all shrink-0 max-w-[280px] ${
-                      isActive
+                    className={`group relative flex items-center gap-1 h-[31px] pl-2.5 pr-1.5 rounded-t-md text-xs transition-all shrink-0 max-w-[280px] ${isActive
                         ? "bg-accent/15 text-accent font-semibold border-t-2 border-t-accent border-x border-x-accent/35 border-b border-b-transparent -mb-px z-10 shadow-xs"
                         : "border border-transparent text-sidebar-text/60 opacity-75 hover:opacity-100 hover:text-sidebar-text hover:bg-sidebar-hover/60"
-                    } ${isDragging ? "opacity-40" : ""} ${
-                      isDragOver ? "ring-1 ring-accent bg-accent/10" : ""
-                    }`}
+                      } ${isDragging ? "opacity-40" : ""} ${isDragOver ? "ring-1 ring-accent bg-accent/10" : ""
+                      }`}
                   >
                     <button
                       type="button"
@@ -366,6 +410,18 @@ export function TitleBar({ onAddAccount, onDismissAccountSync }: TitleBarProps) 
             </>
           )}
         </div>
+
+        {canScrollRight && (
+          <button
+            type="button"
+            onClick={() => scrollTabs(1)}
+            title={t("titlebar.scrollRight")}
+            aria-label={t("titlebar.scrollRight")}
+            className="p-1 ml-0.5 rounded text-sidebar-text/70 hover:text-sidebar-text hover:bg-sidebar-hover shrink-0"
+          >
+            <ChevronRight size={13} />
+          </button>
+        )}
 
         {/* Flexible drag region to move window */}
         <div data-tauri-drag-region className="flex-1 h-full min-w-[24px]" />

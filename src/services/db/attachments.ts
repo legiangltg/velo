@@ -8,6 +8,7 @@ export interface DbAttachment {
   mime_type: string | null;
   size: number | null;
   gmail_attachment_id: string | null;
+  imap_part_id?: string | null;
   content_id: string | null;
   is_inline: number;
   local_path: string | null;
@@ -53,6 +54,7 @@ export interface AttachmentWithContext {
   mime_type: string | null;
   size: number | null;
   gmail_attachment_id: string | null;
+  imap_part_id?: string | null;
   content_id: string | null;
   is_inline: number;
   local_path: string | null;
@@ -107,8 +109,13 @@ export async function getAttachmentsForMessage(
   messageId: string,
 ): Promise<DbAttachment[]> {
   const db = await getDb();
-  return db.select<DbAttachment[]>(
-    "SELECT * FROM attachments WHERE account_id = $1 AND message_id = $2 ORDER BY filename ASC",
-    [accountId, messageId],
-  );
+  return db.selectPriority
+    ? db.selectPriority<DbAttachment[]>(
+        "SELECT * FROM attachments WHERE account_id = $1 AND message_id = $2 ORDER BY filename ASC",
+        [accountId, messageId],
+      )
+    : db.select<DbAttachment[]>(
+        "SELECT * FROM attachments WHERE account_id = $1 AND message_id = $2 ORDER BY filename ASC",
+        [accountId, messageId],
+      );
 }

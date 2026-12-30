@@ -1,4 +1,5 @@
 import { useEffect, useCallback, useMemo, useRef, useState } from "react";
+import { useClickOutside } from "@/hooks/useClickOutside";
 import { CSSTransition } from "react-transition-group";
 import { ThreadCard } from "../email/ThreadCard";
 import { CategoryTabs } from "../email/CategoryTabs";
@@ -51,7 +52,7 @@ import {
 } from "@/services/db/search";
 import { getSmartFolderSearchQuery, mapSmartFolderRows, type SmartFolderRow } from "@/services/search/smartFolderQuery";
 import { getDb } from "@/services/db/connection";
-import { Archive, Trash2, RotateCcw, RefreshCw, X, Ban, Filter, ChevronRight, Package, FolderSearch, Columns2, Square, Merge, CopyMinus, Loader2 } from "lucide-react";
+import { Archive, Trash2, RotateCcw, RefreshCw, X, Ban, Filter, ChevronRight, Package, FolderSearch, Columns2, Merge, CopyMinus, Loader2 } from "lucide-react";
 import { Modal } from "../ui/Modal";
 import {
   scanDuplicateEmails,
@@ -90,7 +91,15 @@ function formatRecipientPreview(toAddresses: string | null | undefined): string 
   return toAddresses.includes(",") ? `${label}, ...` : label;
 }
 
-export function EmailList({ width, listRef }: { width?: number; listRef?: React.Ref<HTMLDivElement> }) {
+export function EmailList({
+  width,
+  heightPct,
+  listRef,
+}: {
+  width?: number;
+  heightPct?: number;
+  listRef?: React.Ref<HTMLDivElement>;
+}) {
   const { t } = useTranslation();
   const threads = useThreadStore((s) => s.threads);
   const selectedThreadId = useSelectedThreadId();
@@ -194,6 +203,24 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
   const [heldThreadIds, setHeldThreadIds] = useState<Set<string>>(() => new Set());
   const [expandedBundles, setExpandedBundles] = useState<Set<string>>(() => new Set());
   const [bundleSummaries, setBundleSummaries] = useState<Map<string, { count: number; latestSubject: string | null; latestSender: string | null }>>(() => new Map());
+  const [filterOpen, setFilterOpen] = useState(false);
+  const filterRef = useRef<HTMLDivElement | null>(null);
+  const closeFilter = useCallback(() => setFilterOpen(false), []);
+  useClickOutside(filterRef, closeFilter);
+
+  useEffect(() => {
+    if (!filterOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setFilterOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [filterOpen]);
+
+  const activeFilterCount =
+    (readFilter !== "all" ? 1 : 0) +
+    (yearFilter !== null ? 1 : 0) +
+    (monthFilter !== null ? 1 : 0);
 
   const openMenu = useContextMenuStore((s) => s.openMenu);
   const multiSelectCount = selectedThreadIds.size;
@@ -497,7 +524,12 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
   const mapDbThreads = useCallback(async (dbThreads: Awaited<ReturnType<typeof getThreadsForAccount>>): Promise<Thread[]> => {
     return Promise.all(
       dbThreads.map(async (t) => {
-        const labelIds = await getThreadLabelIds(t.account_id, t.id);
+        const labelIds =
+          t.label_ids_raw !== undefined
+            ? t.label_ids_raw
+              ? Array.from(new Set(t.label_ids_raw.split("\x1f").filter(Boolean)))
+              : []
+            : await getThreadLabelIds(t.account_id, t.id);
         let fromName = t.from_name;
         const fromAddress = t.from_address;
 
@@ -552,18 +584,42 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
   const loadedSearchSetRef = useRef<Set<string> | null>(null);
   const prevSearchThreadIdsRef = useRef<Set<string> | null>(null);
   const prevContextKeyRef = useRef<string>("");
+  const viewCacheRef = useRef<Map<string, { threads: Thread[]; hasMore: boolean }>>(new Map());
+  const loadReqIdRef = useRef(0);
+  const lastLoadContextRef = useRef<string>("");
+  const availableYearsCacheRef = useRef<Map<string, number[]>>(new Map());
 
   const loadThreads = useCallback(async (opts?: { silent?: boolean }) => {
+    const reqId = ++loadReqIdRef.current;
+
     if (!activeAccountId) {
+      lastLoadContextRef.current = "";
       setThreads([]);
+      setLoading(false);
       return;
     }
 
     const silent = opts?.silent ?? false;
-    if (!silent) {
+    const viewKey = `${activeAccountId}|${activeLabel}|${activeCategory}|${yearFilter ?? ""}|${monthFilter ?? ""}|${readFilter}`;
+    const contextSwitched = lastLoadContextRef.current !== viewKey;
+    lastLoadContextRef.current = viewKey;
+
+    const activeSearch = useThreadStore.getState().searchQuery;
+    const isSearchActive = activeSearch.trim().length >= 2;
+    const cached = !silent && !isSearchActive ? viewCacheRef.current.get(viewKey) : undefined;
+
+    if (cached) {
+      setThreads(cached.threads);
+      setHasMore(cached.hasMore);
+      setLoading(false);
+    } else if (!silent) {
+      if (contextSwitched && !isSearchActive) {
+        setThreads([]);
+      }
       setLoading(true);
+      setHasMore(true);
     }
-    setHasMore(true);
+
     try {
       const dateFilter =
         yearFilter !== null || monthFilter !== null
@@ -572,8 +628,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
 
       // If user is currently viewing search results (e.g. filter change or sync completion),
       // fetch matching hits and load all matching threads directly from SQLite.
-      const activeSearch = useThreadStore.getState().searchQuery;
-      if (activeSearch.trim().length >= 2) {
+      if (isSearchActive) {
         const scopeLabelId = resolveSidebarLabelId(activeLabel);
         const hits = await searchMessages(
           activeSearch,
@@ -583,7 +638,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
           readFilter,
           scopeLabelId,
         );
-        if (useThreadStore.getState().searchQuery !== activeSearch) return;
+        if (loadReqIdRef.current !== reqId || useThreadStore.getState().searchQuery !== activeSearch) return;
         const hitThreadIds = new Set<string>();
         const hitMessageIds = new Map<string, string>();
         for (const hit of hits) {
@@ -597,9 +652,9 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
           [...hitThreadIds],
           { labelId: scopeLabelId || undefined, readFilter },
         );
-        if (useThreadStore.getState().searchQuery !== activeSearch) return;
+        if (loadReqIdRef.current !== reqId || useThreadStore.getState().searchQuery !== activeSearch) return;
         const mapped = await mapDbThreads(dbThreads);
-        if (useThreadStore.getState().searchQuery !== activeSearch) return;
+        if (loadReqIdRef.current !== reqId || useThreadStore.getState().searchQuery !== activeSearch) return;
         loadedSearchSetRef.current = hitThreadIds;
         setThreads(mapped);
         setHasMore(false);
@@ -623,10 +678,14 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
         );
         const db = await getDb();
         const rows = await db.select<SmartFolderRow[]>(sql, params);
+        if (loadReqIdRef.current !== reqId) return;
         smartFolderOffsetRef.current = rows.length;
         const mapped = await mapSmartFolderRows(rows);
+        if (loadReqIdRef.current !== reqId) return;
+        const nextHasMore = rows.length === PAGE_SIZE;
+        viewCacheRef.current.set(viewKey, { threads: mapped, hasMore: nextHasMore });
         setThreads(mapped);
-        setHasMore(rows.length === PAGE_SIZE);
+        setHasMore(nextHasMore);
       } else {
         let dbThreads;
         // Server-side category filtering for inbox
@@ -650,15 +709,19 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
             readFilter,
           );
         }
+        if (loadReqIdRef.current !== reqId) return;
 
         const mapped = await mapDbThreads(dbThreads);
+        if (loadReqIdRef.current !== reqId) return;
+        const nextHasMore = dbThreads.length === PAGE_SIZE;
+        viewCacheRef.current.set(viewKey, { threads: mapped, hasMore: nextHasMore });
         setThreads(mapped);
-        setHasMore(dbThreads.length === PAGE_SIZE);
+        setHasMore(nextHasMore);
       }
     } catch (err) {
       console.error("Failed to load threads:", err);
     } finally {
-      if (!silent) {
+      if (!silent && !cached && loadReqIdRef.current === reqId) {
         setLoading(false);
       }
     }
@@ -667,6 +730,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
   const loadMore = useCallback(async () => {
     if (!activeAccountId || loadingMore || !hasMore || searchThreadIds !== null) return;
 
+    const reqId = loadReqIdRef.current;
     setLoadingMore(true);
     try {
       const dateFilter =
@@ -685,8 +749,10 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
         );
         const db = await getDb();
         const rows = await db.select<SmartFolderRow[]>(sql, params);
+        if (loadReqIdRef.current !== reqId) return;
         smartFolderOffsetRef.current += rows.length;
         const mapped = await mapSmartFolderRows(rows);
+        if (loadReqIdRef.current !== reqId) return;
         if (mapped.length > 0) {
           const existingIds = new Set(threads.map((t) => t.id));
           setThreads([...threads, ...mapped.filter((t) => !existingIds.has(t.id))]);
@@ -715,8 +781,10 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
             readFilter,
           );
         }
+        if (loadReqIdRef.current !== reqId) return;
 
         const mapped = await mapDbThreads(dbThreads);
+        if (loadReqIdRef.current !== reqId) return;
         if (mapped.length > 0) {
           setThreads([...threads, ...mapped]);
         }
@@ -725,7 +793,9 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
     } catch (err) {
       console.error("Failed to load more threads:", err);
     } finally {
-      setLoadingMore(false);
+      if (loadReqIdRef.current === reqId) {
+        setLoadingMore(false);
+      }
     }
   }, [activeAccountId, activeLabel, activeCategory, yearFilter, monthFilter, readFilter, isSmartFolder, activeSmartFolder, threads, loadingMore, hasMore, searchThreadIds, setThreads, mapDbThreads]);
 
@@ -801,11 +871,17 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
       setAvailableYears(fallbackYears);
       return;
     }
+    const cachedYears = availableYearsCacheRef.current.get(activeAccountId);
+    if (cachedYears) {
+      setAvailableYears(cachedYears);
+      return;
+    }
     let cancelled = false;
     getAvailableThreadYears(activeAccountId)
       .then((years) => {
         if (!cancelled) {
           const merged = Array.from(new Set([...years, ...fallbackYears])).sort((a, b) => b - a);
+          availableYearsCacheRef.current.set(activeAccountId, merged);
           setAvailableYears(merged);
         }
       })
@@ -815,7 +891,7 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
     return () => {
       cancelled = true;
     };
-  }, [activeAccountId, threads.length]);
+  }, [activeAccountId]);
 
   // Stable thread ID key — only changes when the actual set of thread IDs changes, not on every array reference
   const threadIdKey = useMemo(() => threads.map((t) => t.id).join(","), [threads]);
@@ -973,6 +1049,15 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | null = null;
     const handler = () => {
+      if (activeAccountId) {
+        const prefix = `${activeAccountId}|`;
+        for (const key of viewCacheRef.current.keys()) {
+          if (key.startsWith(prefix)) {
+            viewCacheRef.current.delete(key);
+          }
+        }
+        availableYearsCacheRef.current.delete(activeAccountId);
+      }
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => loadThreads({ silent: true }), 500);
     };
@@ -1003,12 +1088,18 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
     <div
       ref={listRef}
       className={`flex flex-col bg-bg-secondary/50 glass-panel ${readingPanePosition === "right"
-        ? "min-w-[240px] shrink-0"
+        ? "min-w-[240px] max-w-[calc(100%-320px)] shrink-0"
         : readingPanePosition === "bottom"
-          ? "w-full border-b border-border-primary h-[40%] min-h-[200px]"
+          ? "w-full border-b border-border-primary min-h-[160px] shrink-0"
           : "w-full flex-1"
         }`}
-      style={readingPanePosition === "right" && width ? { width } : undefined}
+      style={
+        readingPanePosition === "right" && width
+          ? { width }
+          : readingPanePosition === "bottom"
+            ? { height: `${heightPct ?? 40}%` }
+            : undefined
+      }
     >
       {/* Search */}
       <div className="px-3 py-2 border-b border-border-secondary">
@@ -1038,45 +1129,100 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
           </span>
         </div>
         <div className="flex items-center gap-1 shrink-0">
-          <select
-            aria-label="Read filter"
-            value={readFilter}
-            onChange={(e) => setReadFilter(e.target.value as "all" | "read" | "unread")}
-            className="text-xs bg-bg-tertiary text-text-secondary px-1.5 py-1 rounded border border-border-primary"
-          >
-            <option value="all">{t("emailList.filterAll")}</option>
-            <option value="unread">{t("emailList.filterUnread")}</option>
-            <option value="read">{t("emailList.filterRead")}</option>
-          </select>
-          <select
-            aria-label={t("emailList.filterYearAria")}
-            value={yearFilter ?? ""}
-            onChange={(e) => setYearFilter(e.target.value ? Number(e.target.value) : null)}
-            className="text-xs bg-bg-tertiary text-text-secondary px-1.5 py-1 rounded border border-border-primary"
-          >
-            <option value="">{t("emailList.filterYear")}</option>
-            {(yearFilter !== null && !availableYears.includes(yearFilter)
-              ? [yearFilter, ...availableYears]
-              : availableYears
-            ).map((yr) => (
-              <option key={yr} value={yr}>
-                {yr}
-              </option>
-            ))}
-          </select>
-          <select
-            aria-label={t("emailList.filterMonthAria")}
-            value={monthFilter ?? ""}
-            onChange={(e) => setMonthFilter(e.target.value ? Number(e.target.value) : null)}
-            className="text-xs bg-bg-tertiary text-text-secondary px-1.5 py-1 rounded border border-border-primary"
-          >
-            <option value="">{t("emailList.filterMonth")}</option>
-            {Array.from({ length: 12 }, (_, idx) => idx + 1).map((m) => (
-              <option key={m} value={m}>
-                {String(m).padStart(2, "0")}
-              </option>
-            ))}
-          </select>
+          <div ref={filterRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setFilterOpen((v) => !v)}
+              title={t("emailList.filter")}
+              aria-label={t("emailList.filter")}
+              aria-expanded={filterOpen}
+              className={`inline-flex items-center gap-1 px-2 py-1 text-xs rounded border transition-colors ${activeFilterCount > 0 || filterOpen
+                ? "bg-accent/15 text-accent border-accent/30 font-medium"
+                : "bg-bg-tertiary text-text-secondary hover:text-text-primary hover:bg-bg-hover border-border-primary"
+                }`}
+            >
+              <Filter size={12} />
+              <span>{t("emailList.filter")}</span>
+              {activeFilterCount > 0 && (
+                <span className="inline-flex items-center justify-center min-w-[1rem] h-4 px-1 text-[10px] font-semibold rounded-full bg-accent text-white tabular-nums">
+                  {activeFilterCount}
+                </span>
+              )}
+            </button>
+            {filterOpen && (
+              <div className="absolute right-0 top-full mt-1.5 w-60 p-3 rounded-lg bg-bg-primary border border-border-primary shadow-xl z-40 glass-modal space-y-2.5">
+                <div className="space-y-1">
+                  <label className="block text-[11px] font-medium text-text-secondary">
+                    {t("emailList.filterReadLabel")}
+                  </label>
+                  <select
+                    aria-label="Read filter"
+                    value={readFilter}
+                    onChange={(e) => setReadFilter(e.target.value as "all" | "read" | "unread")}
+                    className="w-full text-xs bg-bg-tertiary text-text-primary px-2 py-1.5 rounded border border-border-primary focus:border-accent outline-none"
+                  >
+                    <option value="all">{t("emailList.filterAll")}</option>
+                    <option value="unread">{t("emailList.filterUnread")}</option>
+                    <option value="read">{t("emailList.filterRead")}</option>
+                  </select>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-medium text-text-secondary">
+                      {t("emailList.filterYear")}
+                    </label>
+                    <select
+                      aria-label={t("emailList.filterYearAria")}
+                      value={yearFilter ?? ""}
+                      onChange={(e) => setYearFilter(e.target.value ? Number(e.target.value) : null)}
+                      className="w-full text-xs bg-bg-tertiary text-text-primary px-2 py-1.5 rounded border border-border-primary focus:border-accent outline-none"
+                    >
+                      <option value="">{t("emailList.filterYear")}</option>
+                      {(yearFilter !== null && !availableYears.includes(yearFilter)
+                        ? [yearFilter, ...availableYears]
+                        : availableYears
+                      ).map((yr) => (
+                        <option key={yr} value={yr}>
+                          {yr}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-medium text-text-secondary">
+                      {t("emailList.filterMonth")}
+                    </label>
+                    <select
+                      aria-label={t("emailList.filterMonthAria")}
+                      value={monthFilter ?? ""}
+                      onChange={(e) => setMonthFilter(e.target.value ? Number(e.target.value) : null)}
+                      className="w-full text-xs bg-bg-tertiary text-text-primary px-2 py-1.5 rounded border border-border-primary focus:border-accent outline-none"
+                    >
+                      <option value="">{t("emailList.filterMonth")}</option>
+                      {Array.from({ length: 12 }, (_, idx) => idx + 1).map((m) => (
+                        <option key={m} value={m}>
+                          {String(m).padStart(2, "0")}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                {activeFilterCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReadFilter("all");
+                      setYearFilter(null);
+                      setMonthFilter(null);
+                    }}
+                    className="w-full py-1 text-xs font-medium text-accent hover:bg-accent/10 rounded transition-colors"
+                  >
+                    {t("emailList.filterReset")}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
           <button
             type="button"
             onClick={handleScanDuplicates}
@@ -1113,34 +1259,61 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
           >
             <RefreshCw size={13} className={isAccountSyncing ? "animate-spin text-accent" : ""} />
           </button>
-          {activeAccountId && activeAccountSync?.status === "syncing" && (
-            <div className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-medium rounded bg-accent/15 text-accent border border-accent/25 shrink-0">
-              <span className="tabular-nums">{activeAccountSync.text}</span>
-              <button
-                type="button"
-                onClick={() => {
-                  void import("@/services/gmail/syncManager").then(({ cancelAccountSync }) =>
-                    cancelAccountSync?.(activeAccountId),
-                  );
-                }}
-                title={t("syncModal.stopSync")}
-                aria-label={t("syncModal.stopSync")}
-                className="p-0.5 rounded hover:bg-danger/20 hover:text-danger transition-colors cursor-pointer"
-              >
-                <Square size={9} className="fill-current" />
-              </button>
-            </div>
-          )}
         </div>
       </div>
 
+      {activeFilterCount > 0 && (
+        <div className="px-3 py-1.5 border-b border-border-secondary bg-bg-tertiary/40 flex items-center flex-wrap gap-1.5">
+          {readFilter !== "all" && (
+            <button
+              type="button"
+              onClick={() => setReadFilter("all")}
+              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded-full bg-accent/15 text-accent border border-accent/25 hover:bg-accent/25 transition-colors"
+            >
+              <span>{readFilter === "unread" ? t("emailList.filterUnread") : t("emailList.filterRead")}</span>
+              <X size={10} />
+            </button>
+          )}
+          {yearFilter !== null && (
+            <button
+              type="button"
+              onClick={() => setYearFilter(null)}
+              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded-full bg-accent/15 text-accent border border-accent/25 hover:bg-accent/25 transition-colors"
+            >
+              <span>{yearFilter}</span>
+              <X size={10} />
+            </button>
+          )}
+          {monthFilter !== null && (
+            <button
+              type="button"
+              onClick={() => setMonthFilter(null)}
+              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded-full bg-accent/15 text-accent border border-accent/25 hover:bg-accent/25 transition-colors"
+            >
+              <span>{t("emailList.filterMonthValue", { month: String(monthFilter).padStart(2, "0") })}</span>
+              <X size={10} />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setReadFilter("all");
+              setYearFilter(null);
+              setMonthFilter(null);
+            }}
+            className="ml-auto text-[11px] text-text-tertiary hover:text-text-primary transition-colors"
+          >
+            {t("emailList.filterReset")}
+          </button>
+        </div>
+      )}
+
       {dedupeNotice && (
         <div
-          className={`px-3 py-1.5 text-xs border-b flex items-center justify-between gap-2 ${
-            dedupeNotice.type === "error"
-              ? "bg-danger/10 border-danger/25 text-danger"
-              : "bg-accent/10 border-accent/20 text-accent"
-          }`}
+          className={`px-3 py-1.5 text-xs border-b flex items-center justify-between gap-2 ${dedupeNotice.type === "error"
+            ? "bg-danger/10 border-danger/25 text-danger"
+            : "bg-accent/10 border-accent/20 text-accent"
+            }`}
         >
           <span className="truncate">{dedupeNotice.text}</span>
           <button
@@ -1262,6 +1435,13 @@ export function EmailList({ width, listRef }: { width?: number; listRef?: React.
                 {t("emailList.selectAll")}
               </button>
             )}
+            <button
+              type="button"
+              onClick={clearMultiSelect}
+              className="text-xs text-text-secondary hover:text-text-primary transition-colors"
+            >
+              {t("emailList.clearSelection")}
+            </button>
           </div>
           <div className="flex items-center gap-1">
             {multiSelectCount >= 2 && (

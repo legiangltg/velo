@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useCallback, useRef, useState } from "react";
-import { Inbox, Bell, Tag, Users, Newspaper, type LucideIcon } from "lucide-react";
+import { Inbox, Bell, Tag, Users, Newspaper, ChevronLeft, ChevronRight, type LucideIcon } from "lucide-react";
 import { ALL_CATEGORIES } from "@/services/db/threadCategories";
 import { useTranslation, type TranslationKey } from "@/i18n";
 
@@ -53,19 +53,42 @@ export function CategoryTabs({ activeCategory, onCategoryChange, unreadCounts }:
     }
   }, [activeCategory]);
 
+  const scrollCategories = useCallback((direction: -1 | 1) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollBy({ left: direction * 140, behavior: "smooth" });
+  }, []);
+
   return (
-    <div className="relative border-b border-border-secondary shrink-0">
-      {/* Left fade */}
+    <div className="relative border-b border-border-secondary shrink-0 flex items-center">
       {canScrollLeft && (
-        <div className="absolute left-0 top-0 bottom-0 w-6 bg-gradient-to-r from-bg-secondary to-transparent z-10 pointer-events-none" />
+        <button
+          type="button"
+          onClick={() => scrollCategories(-1)}
+          aria-label={t("titlebar.scrollLeft")}
+          className="absolute left-0 top-0 bottom-0 px-1 bg-gradient-to-r from-bg-secondary via-bg-secondary/90 to-transparent z-10 text-text-tertiary hover:text-text-primary flex items-center cursor-pointer"
+        >
+          <ChevronLeft size={13} />
+        </button>
       )}
-      {/* Right fade */}
       {canScrollRight && (
-        <div className="absolute right-0 top-0 bottom-0 w-6 bg-gradient-to-l from-bg-secondary to-transparent z-10 pointer-events-none" />
+        <button
+          type="button"
+          onClick={() => scrollCategories(1)}
+          aria-label={t("titlebar.scrollRight")}
+          className="absolute right-0 top-0 bottom-0 px-1 bg-gradient-to-l from-bg-secondary via-bg-secondary/90 to-transparent z-10 text-text-tertiary hover:text-text-primary flex items-center cursor-pointer"
+        >
+          <ChevronRight size={13} />
+        </button>
       )}
       <div
         ref={scrollRef}
-        className="flex px-2 overflow-x-auto hide-scrollbar relative"
+        onWheel={(e) => {
+          if (scrollRef.current && Math.abs(e.deltaY) > 0) {
+            scrollRef.current.scrollLeft += e.deltaY;
+          }
+        }}
+        className="flex px-2 overflow-x-auto hide-scrollbar relative w-full"
       >
         {ALL_CATEGORIES.map((cat) => {
           const Icon = CATEGORY_ICONS[cat];

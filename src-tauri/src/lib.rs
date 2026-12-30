@@ -7,6 +7,7 @@ use tauri::{Emitter, Manager};
 use tauri_plugin_autostart::MacosLauncher;
 
 mod commands;
+mod db;
 mod imap;
 mod notifications;
 mod oauth;
@@ -89,7 +90,6 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .plugin(tauri_plugin_sql::Builder::default().build())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -104,7 +104,17 @@ pub fn run() {
         .manage(commands::ImapSessionPoolState(std::sync::Arc::new(
             imap::client::ImapSessionPool::new(),
         )))
+        .manage(db::DbState::default())
         .invoke_handler(tauri::generate_handler![
+            db::db_status,
+            db::db_init_unencrypted,
+            db::db_unlock,
+            db::db_set_password,
+            db::db_remove_password,
+            db::db_select,
+            db::db_execute,
+            db::db_storage_stats,
+            db::db_compact,
             oauth::start_oauth_server,
             oauth::start_oauth_webview,
             oauth::oauth_exchange_token,

@@ -247,4 +247,18 @@ describe("TitleBar account tabs & per-account sync status", () => {
       expect(mockCancelAccountSync).toHaveBeenCalledWith("acc-1");
     });
   });
+
+  it("displays 'Syncing' instead of '+0' when scanning with zero new emails yet", () => {
+    useAccountStore.setState({
+      syncStatusByAccount: {
+        "acc-1": { status: "syncing", text: "+0", detail: "Scanning folders..." },
+      },
+    });
+
+    render(<TitleBar onAddAccount={vi.fn()} />);
+
+    const tab1 = screen.getByRole("tab", { name: /Admin Hilo/i });
+    expect(within(tab1.parentElement!).getByText("Syncing")).toBeInTheDocument();
+    expect(within(tab1.parentElement!).queryByText("+0")).not.toBeInTheDocument();
+  });
 });

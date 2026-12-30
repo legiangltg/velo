@@ -169,6 +169,7 @@ export function useKeyboardShortcuts() {
           clearTimeout(pendingTimerRef.current);
           pendingTimerRef.current = null;
         }
+        window.dispatchEvent(new CustomEvent("velo-shortcut-pending", { detail: { prefix: null } }));
         const actionId = twoKeySequences.get(key);
         if (actionId) {
           e.preventDefault();
@@ -180,8 +181,10 @@ export function useKeyboardShortcuts() {
       // Check if "g" starts a two-key sequence
       if (key === "g" && twoKeySequences.size > 0) {
         pendingKeyRef.current = "g";
+        window.dispatchEvent(new CustomEvent("velo-shortcut-pending", { detail: { prefix: "g" } }));
         pendingTimerRef.current = setTimeout(() => {
           pendingKeyRef.current = null;
+          window.dispatchEvent(new CustomEvent("velo-shortcut-pending", { detail: { prefix: null } }));
         }, 1000);
         return;
       }

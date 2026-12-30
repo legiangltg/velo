@@ -336,4 +336,39 @@ describe("EmailRenderer", () => {
     sigToggle.click();
     expect(sigContent.hidden).toBe(false);
   });
+
+  it("resolves cid: inline images for IMAP attachments using imap_part_id and normalized Content-ID", async () => {
+    mockFetchAttachment.mockResolvedValueOnce({ data: btoa("pngbytes"), size: 8 });
+
+    const { container } = render(
+      <EmailRenderer
+        html={'<p>Logo: <img src="cid:LOGO01@domain.com"></p>'}
+        text={null}
+        accountId="acc-imap"
+        messageId="msg-imap-9"
+        inlineAttachments={[
+          {
+            id: "att-inline-1",
+            message_id: "msg-imap-9",
+            account_id: "acc-imap",
+            filename: "logo.png",
+            mime_type: "image/png",
+            size: 8,
+            gmail_attachment_id: null,
+            imap_part_id: "1.1.2",
+            content_id: "<logo01@domain.com>",
+            is_inline: 1,
+            local_path: null,
+          },
+        ]}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(mockFetchAttachment).toHaveBeenCalledWith("msg-imap-9", "1.1.2");
+      const doc = container.querySelector("iframe")!.contentDocument!;
+      const img = doc.querySelector("img")!;
+      expect(img.getAttribute("src")).toMatch(/^data:image\/png;base64,/);
+    });
+  });
 });

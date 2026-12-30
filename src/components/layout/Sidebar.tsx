@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback, useMemo } from "react";
+import { useEffect, useState, useCallback, useMemo, useRef } from "react";
 import { useDroppable } from "@dnd-kit/core";
 import { LabelForm } from "../labels/LabelForm";
 import { InputDialog } from "../ui/InputDialog";
@@ -102,15 +102,13 @@ function DroppableNavItem({
       onClick={onClick}
       onContextMenu={onContextMenu}
       title={title}
-      className={`flex items-center w-full py-2 text-sm transition-colors press-scale ${
-        collapsed ? "justify-center px-0" : "gap-3 px-3 text-left"
-      } ${
-        isOver
+      className={`flex items-center w-full py-2 text-sm transition-colors press-scale ${collapsed ? "justify-center px-0" : "gap-3 px-3 text-left"
+        } ${isOver
           ? "bg-accent/20 ring-1 ring-accent"
           : isActive
             ? "bg-accent/10 text-accent font-medium"
             : "hover:bg-sidebar-hover text-sidebar-text"
-      }`}
+        }`}
     >
       {children(isOver)}
     </button>
@@ -145,15 +143,13 @@ function DroppableLabelItem({
       onClick={onClick}
       onContextMenu={onContextMenu}
       title={collapsed ? label.name : undefined}
-      className={`group flex items-center w-full py-2 text-sm transition-colors ${
-        collapsed ? "justify-center px-0" : "gap-3 px-3 text-left"
-      } ${
-        isOver
+      className={`group flex items-center w-full py-2 text-sm transition-colors ${collapsed ? "justify-center px-0" : "gap-3 px-3 text-left"
+        } ${isOver
           ? "bg-accent/20 ring-1 ring-accent"
           : isActive
             ? "bg-accent/10 text-accent font-medium"
             : "hover:bg-sidebar-hover text-sidebar-text"
-      }`}
+        }`}
     >
       {collapsed ? (
         <span
@@ -182,11 +178,10 @@ function DroppableLabelItem({
           <span className="flex-1 truncate">{label.name}</span>
           {count !== undefined && count > 0 && (
             <span
-              className={`text-[0.625rem] px-1.5 rounded-full leading-normal shrink-0 tabular-nums ${
-                isActive
-                  ? "bg-accent/15 text-accent"
-                  : "bg-sidebar-hover text-sidebar-text/70"
-              }`}
+              className={`text-[0.625rem] px-1.5 rounded-full leading-normal shrink-0 tabular-nums ${isActive
+                ? "bg-accent/15 text-accent"
+                : "bg-sidebar-hover text-sidebar-text/70"
+                }`}
             >
               {count.toLocaleString()}
             </span>
@@ -278,11 +273,18 @@ export function Sidebar({ collapsed }: SidebarProps) {
     labelCounts: {},
     categoryCounts: {},
   });
+  const sidebarCountsCacheRef = useRef<Map<string, AccountSidebarCounts>>(new Map());
+  const countsReqIdRef = useRef(0);
+  const prevAccountIdRef = useRef<string | null | undefined>(undefined);
 
   const refreshSidebarCounts = useCallback(async (accountId: string) => {
+    const reqId = ++countsReqIdRef.current;
     try {
       const counts = await getSidebarFolderCounts(accountId);
-      setSidebarCounts(counts);
+      sidebarCountsCacheRef.current.set(accountId, counts);
+      if (countsReqIdRef.current === reqId) {
+        setSidebarCounts(counts);
+      }
     } catch (err) {
       console.error("Failed to load folder counts:", err);
     }
@@ -302,10 +304,16 @@ export function Sidebar({ collapsed }: SidebarProps) {
 
   // Load labels and folder counts when active account changes
   useEffect(() => {
+    if (prevAccountIdRef.current === activeAccountId) return;
+    prevAccountIdRef.current = activeAccountId;
+
     if (activeAccountId) {
+      const cached = sidebarCountsCacheRef.current.get(activeAccountId);
+      setSidebarCounts(cached ?? { navCounts: {}, labelCounts: {}, categoryCounts: {} });
       loadLabels(activeAccountId);
       refreshSidebarCounts(activeAccountId);
     } else {
+      countsReqIdRef.current++;
       setSidebarCounts({ navCounts: {}, labelCounts: {}, categoryCounts: {} });
     }
   }, [activeAccountId, loadLabels, refreshSidebarCounts]);
@@ -396,9 +404,8 @@ export function Sidebar({ collapsed }: SidebarProps) {
 
   return (
     <aside
-      className={`no-select flex flex-col bg-sidebar-bg text-sidebar-text border-r border-border-primary transition-all duration-200 glass-panel ${
-        collapsed ? "w-16" : "w-60"
-      }`}
+      className={`no-select flex flex-col bg-sidebar-bg text-sidebar-text border-r border-border-primary transition-all duration-200 glass-panel ${collapsed ? "w-16" : "w-60"
+        }`}
     >
 
       {/* Compose button */}
@@ -445,11 +452,10 @@ export function Sidebar({ collapsed }: SidebarProps) {
                     {item.id !== "tasks" && !collapsed && (sidebarCounts.navCounts[item.id] ?? 0) > 0 && (
                       <span
                         data-testid={`nav-count-${item.id}`}
-                        className={`text-[0.625rem] px-1.5 rounded-full leading-normal shrink-0 tabular-nums ${
-                          (isInbox ? (activeLabel === "inbox" && (inboxViewMode === "unified" || activeCategory === "Primary")) : activeLabel === item.id)
-                            ? "bg-accent/15 text-accent"
-                            : "bg-sidebar-hover text-sidebar-text/70"
-                        }`}
+                        className={`text-[0.625rem] px-1.5 rounded-full leading-normal shrink-0 tabular-nums ${(isInbox ? (activeLabel === "inbox" && (inboxViewMode === "unified" || activeCategory === "Primary")) : activeLabel === item.id)
+                          ? "bg-accent/15 text-accent"
+                          : "bg-sidebar-hover text-sidebar-text/70"
+                          }`}
                       >
                         {sidebarCounts.navCounts[item.id]!.toLocaleString(dateLocale)}
                       </span>
@@ -475,11 +481,10 @@ export function Sidebar({ collapsed }: SidebarProps) {
                           }
                         }}
                         title={inboxViewMode === "split" ? t("sidebar.switchToUnified") : t("sidebar.switchToSplit")}
-                        className={`p-1 rounded transition-colors ${
-                          inboxViewMode === "split"
-                            ? "text-accent hover:bg-accent/10"
-                            : "text-sidebar-text/40 hover:text-sidebar-text hover:bg-sidebar-hover"
-                        }`}
+                        className={`p-1 rounded transition-colors ${inboxViewMode === "split"
+                          ? "text-accent hover:bg-accent/10"
+                          : "text-sidebar-text/40 hover:text-sidebar-text hover:bg-sidebar-hover"
+                          }`}
                       >
                         <Columns2 size={14} />
                       </span>
@@ -499,11 +504,10 @@ export function Sidebar({ collapsed }: SidebarProps) {
                         onClick={() => {
                           navigateToLabel("inbox", { category: cat.id });
                         }}
-                        className={`flex items-center gap-2 w-full py-1.5 pl-7 pr-3 text-left text-[0.8125rem] transition-colors ${
-                          isCatActive
-                            ? "text-accent font-medium"
-                            : "text-sidebar-text/70 hover:text-sidebar-text hover:bg-sidebar-hover"
-                        }`}
+                        className={`flex items-center gap-2 w-full py-1.5 pl-7 pr-3 text-left text-[0.8125rem] transition-colors ${isCatActive
+                          ? "text-accent font-medium"
+                          : "text-sidebar-text/70 hover:text-sidebar-text hover:bg-sidebar-hover"
+                          }`}
                       >
                         <CatIcon size={14} className="shrink-0" />
                         <span className="flex-1 truncate">{t(`category.${cat.id}` as TranslationKey)}</span>
@@ -547,13 +551,11 @@ export function Sidebar({ collapsed }: SidebarProps) {
                   key={folder.id}
                   onClick={() => navigateToLabel(`smart-folder:${folder.id}`)}
                   title={collapsed ? folder.name : undefined}
-                  className={`flex items-center w-full py-2 text-sm transition-colors press-scale ${
-                    collapsed ? "justify-center px-0" : "gap-3 px-3 text-left"
-                  } ${
-                    isActive
+                  className={`flex items-center w-full py-2 text-sm transition-colors press-scale ${collapsed ? "justify-center px-0" : "gap-3 px-3 text-left"
+                    } ${isActive
                       ? "bg-accent/10 text-accent font-medium"
                       : "hover:bg-sidebar-hover text-sidebar-text"
-                  }`}
+                    }`}
                 >
                   <Icon
                     size={18}
@@ -679,13 +681,11 @@ export function Sidebar({ collapsed }: SidebarProps) {
       <div className={`py-2 border-t border-border-primary flex ${collapsed ? "flex-col items-center gap-1 px-2" : "items-center gap-1 px-3"}`}>
         <button
           onClick={() => navigateToLabel("settings")}
-          className={`flex items-center text-sm rounded-md transition-colors ${
-            collapsed ? "p-2 justify-center" : "gap-3 flex-1 px-3 py-2 text-left"
-          } ${
-            activeLabel === "settings"
+          className={`flex items-center text-sm rounded-md transition-colors ${collapsed ? "p-2 justify-center" : "gap-3 flex-1 px-3 py-2 text-left"
+            } ${activeLabel === "settings"
               ? "bg-accent/10 text-accent font-medium"
               : "text-sidebar-text hover:bg-sidebar-hover"
-          }`}
+            }`}
           title={t("sidebar.settings")}
         >
           <Settings size={18} className="shrink-0" />
@@ -693,13 +693,11 @@ export function Sidebar({ collapsed }: SidebarProps) {
         </button>
         <button
           onClick={() => navigateToLabel("help")}
-          className={`flex items-center text-sm rounded-md transition-colors ${
-            collapsed ? "p-2 justify-center" : "p-2"
-          } ${
-            activeLabel === "help"
+          className={`flex items-center text-sm rounded-md transition-colors ${collapsed ? "p-2 justify-center" : "p-2"
+            } ${activeLabel === "help"
               ? "bg-accent/10 text-accent font-medium"
               : "text-sidebar-text hover:bg-sidebar-hover"
-          }`}
+            }`}
           title={t("sidebar.help")}
         >
           <HelpCircle size={18} className="shrink-0" />

@@ -5,7 +5,13 @@ import { useThreadStore } from "@/stores/threadStore";
 import { useUIStore } from "@/stores/uiStore";
 import { useActiveLabel } from "@/hooks/useRouteNavigation";
 import { formatRelativeDate } from "@/utils/date";
-import { Paperclip, Star, Check, Pin, BellRing, StickyNote, VolumeX } from "lucide-react";
+import { Paperclip, Star, Check, Pin, BellRing, StickyNote, VolumeX, Archive, Trash2, Mail, MailOpen } from "lucide-react";
+import {
+  confirmGroupedThreadDelete,
+  confirmPermanentThreadDelete,
+  hasGroupedThreads,
+  resolveThreadsWithLiveCounts,
+} from "@/stores/confirmDialogStore";
 import type { DragData } from "@/components/dnd/DndProvider";
 import { useTranslation } from "@/i18n";
 
@@ -78,6 +84,71 @@ export const ThreadCard = memo(function ThreadCard({ thread, isSelected, onClick
     thread.fromAddress?.[0] ??
     "?"
   ).toUpperCase();
+  const senderLabel = thread.fromName ?? thread.fromAddress ?? t("common.unknown");
+  const subjectLabel = thread.subject ?? t("thread.noSubject");
+
+  const handleQuickArchive = async (e: React.SyntheticEvent) => {
+    e.stopPropagation();
+    e.preventDefault();
+    const { archiveThread } = await import("@/services/emailActions");
+    await archiveThread(thread.accountId, thread.id, []);
+  };
+
+  const handleQuickToggleRead = async (e: React.SyntheticEvent) => {
+    e.stopPropagation();
+    e.preventDefault();
+    const { markThreadRead } = await import("@/services/emailActions");
+    await markThreadRead(thread.accountId, thread.id, [], !thread.isRead);
+  };
+
+  const handleQuickToggleStar = async (e: React.SyntheticEvent) => {
+    e.stopPropagation();
+    e.preventDefault();
+    const { starThread } = await import("@/services/emailActions");
+    await starThread(thread.accountId, thread.id, [], !thread.isStarred);
+  };
+
+  const handleQuickDelete = async (e: React.SyntheticEvent) => {
+    e.stopPropagation();
+    e.preventDefault();
+    const isTrashView = activeLabel === "trash";
+    const isDraftsView = activeLabel === "drafts";
+    const resolved = await resolveThreadsWithLiveCounts(thread.accountId, [thread.id], [thread]);
+    if (isTrashView || isDraftsView) {
+      if (!(await confirmPermanentThreadDelete(resolved, 1, { draftsOnly: isDraftsView }))) {
+        return;
+      }
+      if (isTrashView) {
+        const [{ permanentDeleteThread }, { deleteThread }] = await Promise.all([
+          import("@/services/emailActions"),
+          import("@/services/db/threads"),
+        ]);
+        await permanentDeleteThread(thread.accountId, thread.id, []);
+        await deleteThread(thread.accountId, thread.id);
+      } else {
+        const [{ useAccountStore }, { deleteDraftsForThread, deleteDraftsForImapThread }, { getGmailClient }] =
+          await Promise.all([
+            import("@/stores/accountStore"),
+            import("@/services/gmail/draftDeletion"),
+            import("@/services/gmail/tokenManager"),
+          ]);
+        const account = useAccountStore.getState().accounts.find((a) => a.id === thread.accountId);
+        useThreadStore.getState().removeThread(thread.id);
+        if (account?.provider === "imap") {
+          await deleteDraftsForImapThread(thread.accountId, thread.id);
+        } else {
+          const client = await getGmailClient(thread.accountId);
+          await deleteDraftsForThread(client, thread.accountId, thread.id);
+        }
+      }
+      return;
+    }
+    if (hasGroupedThreads(resolved) && !(await confirmGroupedThreadDelete(resolved, false))) {
+      return;
+    }
+    const { trashThread } = await import("@/services/emailActions");
+    await trashThread(thread.accountId, thread.id, []);
+  };
 
   return (
     <button
@@ -86,7 +157,7 @@ export const ThreadCard = memo(function ThreadCard({ thread, isSelected, onClick
       {...listeners}
       onClick={handleClick}
       onContextMenu={handleContextMenu}
-      aria-label={`${thread.isRead ? "" : "Unread "}email from ${thread.fromName ?? thread.fromAddress ?? "Unknown"}: ${thread.subject ?? "(No subject)"}`}
+      aria-label={`${thread.isRead ? "" : `${t("emailList.unreadLabel")} `}${senderLabel}: ${subjectLabel}`}
       aria-selected={isSelected}
       className={`w-full text-left border-b border-border-secondary group hover-lift press-scale ${emailDensity === "compact" ? "px-3 py-1.5" : emailDensity === "spacious" ? "px-4 py-4" : "px-4 py-3"
         } ${isDragging
@@ -99,18 +170,57 @@ export const ThreadCard = memo(function ThreadCard({ thread, isSelected, onClick
         } ${isSpam ? "bg-red-500/8 dark:bg-red-500/10" : ""}`}
     >
       <div className="flex items-start gap-3">
-        {/* Avatar */}
+        {/* Avatar / hover multi-select checkbox */}
         <div
-          className={`rounded-full flex items-center justify-center shrink-0 font-medium text-white ${emailDensity === "compact" ? "w-7 h-7 text-xs" : emailDensity === "spacious" ? "w-10 h-10 text-sm" : "w-9 h-9 text-sm"
+          className={`relative rounded-full flex items-center justify-center shrink-0 font-medium text-white ${emailDensity === "compact" ? "w-7 h-7 text-xs" : emailDensity === "spacious" ? "w-10 h-10 text-sm" : "w-9 h-9 text-sm"
             } ${isMultiSelected ? "bg-accent" : thread.isRead ? "bg-text-tertiary" : "bg-accent"
             }`}
         >
-          {isMultiSelected ? <Check size={emailDensity === "compact" ? 14 : 16} /> : initial}
+          <span
+            className={
+              isMultiSelected || hasMultiSelect
+                ? "hidden"
+                : "group-hover:hidden"
+            }
+          >
+            {initial}
+          </span>
+          <span
+            role="checkbox"
+            tabIndex={0}
+            aria-checked={isMultiSelected}
+            aria-label={t("emailList.selectConversation")}
+            title={t("emailList.selectConversation")}
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              e.preventDefault();
+              toggleThreadSelection(thread.id);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.stopPropagation();
+                e.preventDefault();
+                toggleThreadSelection(thread.id);
+              }
+            }}
+            className={`items-center justify-center w-full h-full rounded-full cursor-pointer ${
+              isMultiSelected || hasMultiSelect
+                ? "flex"
+                : "hidden group-hover:flex bg-bg-tertiary text-text-primary border border-border-primary"
+            }`}
+          >
+            {isMultiSelected ? (
+              <Check size={emailDensity === "compact" ? 14 : 16} />
+            ) : (
+              <span className="w-3.5 h-3.5 rounded border border-text-tertiary" />
+            )}
+          </span>
         </div>
 
         {/* Content */}
         <div className="flex-1 min-w-0">
-          {/* First row: sender + date */}
+          {/* First row: sender + date / hover quick actions */}
           <div className="flex items-center justify-between gap-2">
             <span
               className={`text-sm truncate ${thread.isRead
@@ -118,10 +228,71 @@ export const ThreadCard = memo(function ThreadCard({ thread, isSelected, onClick
                 : "font-semibold text-text-primary"
                 }`}
             >
-              {thread.fromName ?? thread.fromAddress ?? "Unknown"}
+              {senderLabel}
             </span>
-            <span className="text-xs text-text-tertiary whitespace-nowrap shrink-0">
+            <span className="text-xs text-text-tertiary whitespace-nowrap shrink-0 group-hover:hidden">
               {formatRelativeDate(thread.lastMessageAt)}
+            </span>
+            <span
+              className="hidden group-hover:flex items-center gap-0.5 shrink-0"
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              {activeLabel !== "drafts" && (
+                <span
+                  role="button"
+                  tabIndex={0}
+                  onClick={handleQuickArchive}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") void handleQuickArchive(e);
+                  }}
+                  title={t("action.archive")}
+                  aria-label={t("action.archive")}
+                  className="p-1 rounded hover:bg-bg-tertiary text-text-tertiary hover:text-text-primary transition-colors cursor-pointer"
+                >
+                  <Archive size={13} />
+                </span>
+              )}
+              <span
+                role="button"
+                tabIndex={0}
+                onClick={handleQuickDelete}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") void handleQuickDelete(e);
+                }}
+                title={activeLabel === "trash" ? t("action.deletePermanent") : t("action.delete")}
+                aria-label={activeLabel === "trash" ? t("action.deletePermanent") : t("action.delete")}
+                className="p-1 rounded hover:bg-error/15 text-text-tertiary hover:text-error transition-colors cursor-pointer"
+              >
+                <Trash2 size={13} />
+              </span>
+              <span
+                role="button"
+                tabIndex={0}
+                onClick={handleQuickToggleRead}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") void handleQuickToggleRead(e);
+                }}
+                title={thread.isRead ? t("action.markUnread") : t("action.markRead")}
+                aria-label={thread.isRead ? t("action.markUnread") : t("action.markRead")}
+                className="p-1 rounded hover:bg-bg-tertiary text-text-tertiary hover:text-text-primary transition-colors cursor-pointer"
+              >
+                {thread.isRead ? <Mail size={13} /> : <MailOpen size={13} />}
+              </span>
+              <span
+                role="button"
+                tabIndex={0}
+                onClick={handleQuickToggleStar}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") void handleQuickToggleStar(e);
+                }}
+                title={thread.isStarred ? t("action.unstar") : t("action.star")}
+                aria-label={thread.isStarred ? t("action.unstar") : t("action.star")}
+                className={`p-1 rounded hover:bg-bg-tertiary transition-colors cursor-pointer ${
+                  thread.isStarred ? "text-warning" : "text-text-tertiary hover:text-warning"
+                }`}
+              >
+                <Star size={13} className={thread.isStarred ? "fill-current" : ""} />
+              </span>
             </span>
           </div>
 
@@ -130,7 +301,7 @@ export const ThreadCard = memo(function ThreadCard({ thread, isSelected, onClick
             className={`text-sm truncate mt-0.5 ${thread.isRead ? "text-text-secondary" : "text-text-primary"
               }`}
           >
-            {thread.subject ?? "(No subject)"}
+            {subjectLabel}
           </div>
 
           {/* Snippet + indicators */}
@@ -149,34 +320,34 @@ export const ThreadCard = memo(function ThreadCard({ thread, isSelected, onClick
               </span>
             )}
             {hasFollowUp && (
-              <span className="shrink-0 text-accent" title="Follow-up reminder set">
+              <span className="shrink-0 text-accent" title={t("emailList.followUpSet")}>
                 <BellRing size={12} />
               </span>
             )}
             {thread.isMuted && (
-              <span className="shrink-0 text-warning" title="Muted">
+              <span className="shrink-0 text-warning" title={t("emailList.muted")}>
                 <VolumeX size={12} />
               </span>
             )}
             {thread.isPinned && (
-              <span className="shrink-0 text-accent" title="Pinned">
+              <span className="shrink-0 text-accent" title={t("emailList.pinned")}>
                 <Pin size={12} className="fill-current" />
               </span>
             )}
             {thread.hasAttachments && (
-              <span className="shrink-0 text-text-tertiary" title="Has attachments">
+              <span className="shrink-0 text-text-tertiary" title={t("emailList.hasAttachments")}>
                 <Paperclip size={12} />
               </span>
             )}
             {thread.isStarred && (
-              <span className="shrink-0 text-warning star-animate" title="Starred">
+              <span className="shrink-0 text-warning star-animate" title={t("emailList.starred")}>
                 <Star size={12} className="fill-current" />
               </span>
             )}
             {thread.messageCount > 1 && (
               <span
                 className="inline-flex items-center justify-center min-w-[1.35rem] px-1.5 py-0.5 text-xs font-semibold leading-none tabular-nums text-accent bg-accent/15 border border-accent/30 rounded-full shrink-0"
-                title={`${thread.messageCount} messages`}
+                title={t("emailList.messagesCount", { count: thread.messageCount })}
               >
                 {thread.messageCount}
               </span>

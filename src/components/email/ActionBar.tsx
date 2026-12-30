@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import type { Thread } from "@/stores/threadStore";
 import { useThreadStore } from "@/stores/threadStore";
 import { useAccountStore } from "@/stores/accountStore";
@@ -10,7 +10,8 @@ import { snoozeThread } from "@/services/snooze/snoozeManager";
 import { getGmailClient } from "@/services/gmail/tokenManager";
 import { SnoozeDialog } from "./SnoozeDialog";
 import { FollowUpDialog } from "./FollowUpDialog";
-import { Archive, Trash2, RotateCcw, MailOpen, Mail, Star, Clock, Ban, Pin, MailMinus, BellRing, StickyNote, VolumeX, Reply, ReplyAll, Forward, FolderInput, Printer, Download, ExternalLink, PanelRightClose, PanelRightOpen, ListTodo, Split, X, Merge } from "lucide-react";
+import { Archive, Trash2, RotateCcw, MailOpen, Mail, Star, Clock, Ban, Pin, MailMinus, BellRing, StickyNote, VolumeX, Reply, ReplyAll, Forward, FolderInput, Printer, Download, ExternalLink, PanelRightClose, PanelRightOpen, ListTodo, Split, X, Merge, MoreVertical, ArrowLeft } from "lucide-react";
+import { useClickOutside } from "@/hooks/useClickOutside";
 import type { DbMessage } from "@/services/db/messages";
 import { insertFollowUpReminder, getFollowUpForThread, cancelFollowUpForThread } from "@/services/db/followUpReminders";
 import { Button } from "@/components/ui/Button";
@@ -40,13 +41,14 @@ interface ActionBarProps {
   onToggleTaskSidebar?: () => void;
   onToggleNote?: () => void;
   onSplit?: () => void;
+  onBack?: () => void;
 }
 
 function Separator() {
   return <div className="w-px h-5 bg-border-secondary mx-1 shrink-0" />;
 }
 
-export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply", contactSidebarVisible, taskSidebarVisible, hasNote, noteOpen, onReply, onReplyAll, onForward, onPrint, onExport, onPopOut, onToggleContactSidebar, onToggleTaskSidebar, onToggleNote, onSplit }: ActionBarProps) {
+export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply", contactSidebarVisible, taskSidebarVisible, hasNote, noteOpen, onReply, onReplyAll, onForward, onPrint, onExport, onPopOut, onToggleContactSidebar, onToggleTaskSidebar, onToggleNote, onSplit, onBack }: ActionBarProps) {
   const { t } = useTranslation();
   const updateThread = useThreadStore((s) => s.updateThread);
   const removeThread = useThreadStore((s) => s.removeThread);
@@ -58,6 +60,19 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
   const [showSnooze, setShowSnooze] = useState(false);
   const [showFollowUp, setShowFollowUp] = useState(false);
   const [hasFollowUp, setHasFollowUp] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const closeMoreMenu = useCallback(() => setMoreOpen(false), []);
+  useClickOutside(moreMenuRef, closeMoreMenu);
+
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMoreOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [moreOpen]);
   const isSpamView = activeLabel === "spam";
   const isTrashView = activeLabel === "trash";
   const isTrashed = isTrashView || thread.labelIds.includes("TRASH");
@@ -266,7 +281,21 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
 
   return (
     <>
-      <div className="flex items-center gap-1 px-3 py-3 border-b border-border-secondary bg-bg-secondary">
+      <div className="flex items-center flex-wrap gap-1 px-3 py-2.5 border-b border-border-secondary bg-bg-secondary">
+        {onBack && (
+          <>
+            <Button
+              variant="secondary"
+              size="xs"
+              icon={<ArrowLeft size={14} />}
+              onClick={onBack}
+              title={t("thread.backTooltip")}
+            >
+              {t("common.back")}
+            </Button>
+            <Separator />
+          </>
+        )}
         {/* Reply / Forward group */}
         {hasLastMessage && (
           <>
@@ -321,25 +350,6 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
           title={isTrashView ? `${t("action.deletePermanent")} (#)` : `${t("action.delete")} (#)`}
           className={isTrashView ? "text-error hover:text-error" : ""}
         />
-        {!isTrashView && activeLabel !== "drafts" && (
-          <Button
-            variant="secondary"
-            iconOnly
-            icon={
-              <span className="relative inline-flex items-center justify-center">
-                <Trash2 size={15} />
-                <X
-                  size={8}
-                  strokeWidth={3}
-                  className="absolute -top-1 -right-1 bg-bg-primary text-error rounded-full"
-                />
-              </span>
-            }
-            onClick={handlePermanentDelete}
-            title={t("action.deletePermanent")}
-            className="text-error hover:text-error"
-          />
-        )}
         <Button
           variant="secondary"
           iconOnly
@@ -359,13 +369,6 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
         <Button
           variant="secondary"
           iconOnly
-          icon={<Ban size={15} />}
-          onClick={handleSpam}
-          title={isSpamView ? `${t("action.notSpam")} (!)` : `${t("action.spam")} (!)`}
-        />
-        <Button
-          variant="secondary"
-          iconOnly
           icon={<FolderInput size={15} />}
           onClick={() => {
             if (!activeAccountId) return;
@@ -373,23 +376,19 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
           }}
           title={`${t("action.moveTo")} (v)`}
         />
-        <Button
-          variant="secondary"
-          iconOnly
-          icon={<Pin size={15} className={thread.isPinned ? "fill-current" : ""} />}
-          onClick={handleTogglePin}
-          title={thread.isPinned ? `${t("action.unpin")} (p)` : `${t("action.pin")} (p)`}
-          className={thread.isPinned ? "text-accent" : ""}
-        />
-        <Button
-          variant="secondary"
-          iconOnly
-          icon={<VolumeX size={15} className={thread.isMuted ? "fill-current" : ""} />}
-          onClick={handleToggleMute}
-          title={thread.isMuted ? `${t("action.unmute")} (m)` : `${t("action.mute")} (m)`}
-          className={thread.isMuted ? "text-warning" : ""}
-        />
-        {hasFollowUp ? (
+
+        {/* Quick indicators for active flags */}
+        {thread.isPinned && (
+          <Button
+            variant="secondary"
+            iconOnly
+            icon={<Pin size={15} className="fill-current" />}
+            onClick={handleTogglePin}
+            title={`${t("action.unpin")} (p)`}
+            className="text-accent"
+          />
+        )}
+        {hasFollowUp && (
           <Button
             variant="secondary"
             iconOnly
@@ -398,75 +397,184 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
             title={t("action.cancelFollowUp")}
             className="text-accent"
           />
-        ) : (
-          <Button
-            variant="secondary"
-            iconOnly
-            icon={<BellRing size={15} />}
-            onClick={() => setShowFollowUp(true)}
-            title={t("action.remindFollowUp")}
-          />
         )}
-        {onToggleNote && (
+        {hasNote && onToggleNote && (
           <Button
             variant="secondary"
             iconOnly
-            icon={<StickyNote size={15} className={hasNote ? "fill-current" : ""} />}
+            icon={<StickyNote size={15} className="fill-current" />}
             onClick={onToggleNote}
-            title={hasNote ? t("action.editNote") : t("action.addNote")}
-            className={hasNote || noteOpen ? "text-amber-500" : ""}
-          />
-        )}
-        {hasUnsubscribe && (
-          <Button
-            variant="secondary"
-            iconOnly
-            icon={<MailMinus size={15} />}
-            onClick={handleUnsubscribe}
-            title={unsubscribeStatus === "loading" ? t("action.unsubscribing") : unsubscribeStatus === "done" ? t("action.unsubscribed") : `${t("action.unsubscribe")} (u)`}
-            className={unsubscribeStatus === "done" ? "text-success" : ""}
+            title={t("action.editNote")}
+            className={noteOpen ? "text-amber-500 bg-amber-500/10" : "text-amber-500"}
           />
         )}
 
         {/* Spacer */}
         <div className="ml-auto" />
 
-        {/* Utility group */}
-        {activeAccountId && !isTrashView && (
-          mergeSession && mergeSession.accountId === activeAccountId && mergeSession.target.id !== thread.id ? (
-            <Button
-              variant="secondary"
-              iconOnly
-              icon={<Merge size={15} />}
-              onClick={() => toggleMergeSource(activeAccountId, thread)}
-              title={
-                mergeSession.sources.some((s) => s.id === thread.id)
-                  ? t("emailList.mergePickedToggle")
-                  : t("emailList.addToMergeSession")
-              }
-              className={
-                mergeSession.sources.some((s) => s.id === thread.id)
-                  ? "text-accent bg-accent/10"
-                  : ""
-              }
-            />
-          ) : (
-            <Button
-              variant="secondary"
-              iconOnly
-              icon={<Merge size={15} />}
-              onClick={() => startMergeSession(activeAccountId, thread)}
-              title={t("emailList.setAsMergeTarget")}
-              className={mergeSession?.target.id === thread.id ? "text-accent bg-accent/10" : ""}
-            />
-          )
-        )}
-        {(messages?.length ?? thread.messageCount) > 1 && !isTrashView && (
-          <Button variant="secondary" iconOnly icon={<Split size={15} />} onClick={handleSplit} title={t("action.splitThread")} />
-        )}
-        <Button variant="secondary" iconOnly icon={<Printer size={15} />} onClick={onPrint} title={t("action.print")} />
-        <Button variant="secondary" iconOnly icon={<Download size={15} />} onClick={onExport} title={t("action.exportEml")} />
-        <Button variant="secondary" iconOnly icon={<ExternalLink size={15} />} onClick={onPopOut} title={t("action.popOut")} />
+        {/* Overflow menu for secondary & destructive actions */}
+        <div ref={moreMenuRef} className="relative">
+          <Button
+            variant="secondary"
+            iconOnly
+            icon={<MoreVertical size={15} />}
+            onClick={() => setMoreOpen((v) => !v)}
+            title={t("action.moreActions")}
+            aria-label={t("action.moreActions")}
+            aria-expanded={moreOpen}
+          />
+          {moreOpen && (
+            <div
+              role="menu"
+              className="absolute right-0 top-full mt-1 w-56 py-1 rounded-lg bg-bg-primary border border-border-primary shadow-xl z-40 glass-modal"
+            >
+              <ActionMenuItem
+                icon={<Ban size={14} />}
+                label={isSpamView ? t("action.notSpam") : t("action.spam")}
+                shortcut="!"
+                onClick={() => {
+                  setMoreOpen(false);
+                  void handleSpam();
+                }}
+              />
+              <ActionMenuItem
+                icon={<Pin size={14} className={thread.isPinned ? "fill-current text-accent" : ""} />}
+                label={thread.isPinned ? t("action.unpin") : t("action.pin")}
+                shortcut="p"
+                onClick={() => {
+                  setMoreOpen(false);
+                  void handleTogglePin();
+                }}
+              />
+              <ActionMenuItem
+                icon={<VolumeX size={14} className={thread.isMuted ? "fill-current text-warning" : ""} />}
+                label={thread.isMuted ? t("action.unmute") : t("action.mute")}
+                shortcut="m"
+                onClick={() => {
+                  setMoreOpen(false);
+                  void handleToggleMute();
+                }}
+              />
+              <ActionMenuItem
+                icon={<BellRing size={14} className={hasFollowUp ? "fill-current text-accent" : ""} />}
+                label={hasFollowUp ? t("action.cancelFollowUp") : t("action.remindFollowUp")}
+                onClick={() => {
+                  setMoreOpen(false);
+                  if (hasFollowUp) {
+                    void handleCancelFollowUp();
+                  } else {
+                    setShowFollowUp(true);
+                  }
+                }}
+              />
+              {onToggleNote && (
+                <ActionMenuItem
+                  icon={<StickyNote size={14} className={hasNote ? "fill-current text-amber-500" : ""} />}
+                  label={hasNote ? t("action.editNote") : t("action.addNote")}
+                  onClick={() => {
+                    setMoreOpen(false);
+                    onToggleNote();
+                  }}
+                />
+              )}
+              {hasUnsubscribe && (
+                <ActionMenuItem
+                  icon={<MailMinus size={14} />}
+                  label={
+                    unsubscribeStatus === "loading"
+                      ? t("action.unsubscribing")
+                      : unsubscribeStatus === "done"
+                        ? t("action.unsubscribed")
+                        : t("action.unsubscribe")
+                  }
+                  shortcut="u"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    void handleUnsubscribe();
+                  }}
+                />
+              )}
+
+              <div className="my-1 border-t border-border-secondary" />
+
+              {activeAccountId && !isTrashView && (
+                mergeSession && mergeSession.accountId === activeAccountId && mergeSession.target.id !== thread.id ? (
+                  <ActionMenuItem
+                    icon={<Merge size={14} className="text-accent" />}
+                    label={
+                      mergeSession.sources.some((s) => s.id === thread.id)
+                        ? t("emailList.mergePickedToggle")
+                        : t("emailList.addToMergeSession")
+                    }
+                    onClick={() => {
+                      setMoreOpen(false);
+                      toggleMergeSource(activeAccountId, thread);
+                    }}
+                  />
+                ) : (
+                  <ActionMenuItem
+                    icon={<Merge size={14} />}
+                    label={t("emailList.setAsMergeTarget")}
+                    onClick={() => {
+                      setMoreOpen(false);
+                      startMergeSession(activeAccountId, thread);
+                    }}
+                  />
+                )
+              )}
+              {(messages?.length ?? thread.messageCount) > 1 && !isTrashView && (
+                <ActionMenuItem
+                  icon={<Split size={14} />}
+                  label={t("action.splitThread")}
+                  onClick={() => {
+                    setMoreOpen(false);
+                    void handleSplit();
+                  }}
+                />
+              )}
+              <ActionMenuItem
+                icon={<Printer size={14} />}
+                label={t("action.print")}
+                onClick={() => {
+                  setMoreOpen(false);
+                  onPrint?.();
+                }}
+              />
+              <ActionMenuItem
+                icon={<Download size={14} />}
+                label={t("action.exportEml")}
+                onClick={() => {
+                  setMoreOpen(false);
+                  onExport?.();
+                }}
+              />
+              <ActionMenuItem
+                icon={<ExternalLink size={14} />}
+                label={t("action.popOut")}
+                onClick={() => {
+                  setMoreOpen(false);
+                  onPopOut?.();
+                }}
+              />
+
+              {!isTrashView && activeLabel !== "drafts" && (
+                <>
+                  <div className="my-1 border-t border-border-secondary" />
+                  <ActionMenuItem
+                    icon={<X size={14} />}
+                    label={t("action.deletePermanent")}
+                    danger
+                    onClick={() => {
+                      setMoreOpen(false);
+                      void handlePermanentDelete();
+                    }}
+                  />
+                </>
+              )}
+            </div>
+          )}
+        </div>
+
         <Button
           variant="secondary"
           iconOnly
@@ -494,5 +602,41 @@ export function ActionBar({ thread, messages, noReply, defaultReplyMode = "reply
         onClose={() => setShowFollowUp(false)}
       />
     </>
+  );
+}
+
+function ActionMenuItem({
+  icon,
+  label,
+  shortcut,
+  danger,
+  onClick,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  shortcut?: string;
+  danger?: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      onClick={onClick}
+      className={`w-full flex items-center justify-between gap-2 px-3 py-1.5 text-xs text-left transition-colors ${danger
+        ? "text-error hover:bg-error/10"
+        : "text-text-primary hover:bg-bg-hover"
+        }`}
+    >
+      <span className="flex items-center gap-2 min-w-0">
+        <span className="shrink-0 opacity-80">{icon}</span>
+        <span className="truncate">{label}</span>
+      </span>
+      {shortcut && (
+        <kbd className="text-[10px] font-mono text-text-tertiary bg-bg-tertiary px-1.5 py-0.5 rounded border border-border-secondary shrink-0">
+          {shortcut}
+        </kbd>
+      )}
+    </button>
   );
 }

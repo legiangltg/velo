@@ -4,6 +4,7 @@ import { useUIStore } from "@/stores/uiStore";
 import { navigateToLabel, navigateToSettings } from "@/router/navigate";
 import { useAccountStore } from "@/stores/accountStore";
 import { getSetting, setSetting, getSecureSetting, setSecureSetting } from "@/services/db/settings";
+import { getDbStatus, setDatabasePassword, removeDatabasePassword, getDbStorageStats, compactDatabase } from "@/services/security/dbLock";
 import {
   BASE_URL_SETTINGS,
   DEFAULT_BASE_URLS,
@@ -64,6 +65,8 @@ import {
   RotateCcw,
   Eye,
   EyeOff,
+  Search,
+  X,
   type LucideIcon,
 } from "lucide-react";
 import { SignatureEditor } from "./SignatureEditor";
@@ -144,16 +147,16 @@ function SecretTextField({
   );
 }
 
-const tabs: { id: SettingsTab; labelKey: TranslationKey; icon: LucideIcon }[] = [
-  { id: "general", labelKey: "settings.tab.general", icon: Settings },
-  { id: "notifications", labelKey: "settings.tab.notifications", icon: Bell },
-  { id: "composing", labelKey: "settings.tab.composing", icon: PenLine },
-  { id: "mail-rules", labelKey: "settings.tab.mail-rules", icon: Filter },
-  { id: "people", labelKey: "settings.tab.people", icon: Users },
-  { id: "accounts", labelKey: "settings.tab.accounts", icon: UserCircle },
-  { id: "shortcuts", labelKey: "settings.tab.shortcuts", icon: Keyboard },
-  { id: "ai", labelKey: "settings.tab.ai", icon: Sparkles },
-  { id: "about", labelKey: "settings.tab.about", icon: Info },
+const tabs: { id: SettingsTab; labelKey: TranslationKey; icon: LucideIcon; keywords: string }[] = [
+  { id: "general", labelKey: "settings.tab.general", icon: Settings, keywords: "language theme dark light reading pane density font accent color quote signature image phishing cache lock pin sidebar startup ngôn ngữ giao diện cỡ chữ trích dẫn chữ ký ảnh khóa" },
+  { id: "notifications", labelKey: "settings.tab.notifications", icon: Bell, keywords: "notifications alert smart vip category thông báo cảnh báo" },
+  { id: "composing", labelKey: "settings.tab.composing", icon: PenLine, keywords: "reply send archive mark read undo delay alias signature template soạn thư trả lời hoàn tác chữ ký mẫu thư" },
+  { id: "mail-rules", labelKey: "settings.tab.mail-rules", icon: Filter, keywords: "filter rule label smart folder quick step bundle bộ lọc nhãn thư mục thông minh" },
+  { id: "people", labelKey: "settings.tab.people", icon: Users, keywords: "contact people subscription unsubscribe danh bạ liên hệ hủy đăng ký" },
+  { id: "accounts", labelKey: "settings.tab.accounts", icon: UserCircle, keywords: "account gmail imap smtp oauth sync audit caldav tài khoản đồng bộ" },
+  { id: "shortcuts", labelKey: "settings.tab.shortcuts", icon: Keyboard, keywords: "keyboard shortcut keybind global hotkey phím tắt" },
+  { id: "ai", labelKey: "settings.tab.ai", icon: Sparkles, keywords: "ai claude openai gemini ollama copilot model api key writing style trí tuệ nhân tạo" },
+  { id: "about", labelKey: "settings.tab.about", icon: Info, keywords: "about version update license github giới thiệu phiên bản cập nhật" },
 ];
 
 export function SettingsPage() {
@@ -179,15 +182,28 @@ export function SettingsPage() {
   const setInboxViewMode = useUIStore((s) => s.setInboxViewMode);
   const reduceMotion = useUIStore((s) => s.reduceMotion);
   const setReduceMotion = useUIStore((s) => s.setReduceMotion);
+  const autoCollapseQuotes = useUIStore((s) => s.autoCollapseQuotes);
+  const setAutoCollapseQuotes = useUIStore((s) => s.setAutoCollapseQuotes);
+  const autoCollapseSignatures = useUIStore((s) => s.autoCollapseSignatures);
+  const setAutoCollapseSignatures = useUIStore((s) => s.setAutoCollapseSignatures);
   const accounts = useAccountStore((s) => s.accounts);
   const activeAccountId = useAccountStore((s) => s.activeAccountId);
   const syncStatusByAccount = useAccountStore((s) => s.syncStatusByAccount) ?? {};
   const setActiveAccount = useAccountStore((s) => s.setActiveAccount);
   const removeAccountFromStore = useAccountStore((s) => s.removeAccount);
   const [selectedDbAccount, setSelectedDbAccount] = useState<DbAccount | null>(null);
+  const [settingsSearch, setSettingsSearch] = useState("");
   const { tab } = useParams({ strict: false }) as { tab?: string };
   const activeTab = (tab && tabs.some((t) => t.id === tab) ? tab : "general") as SettingsTab;
   const setActiveTab = (t: SettingsTab) => navigateToSettings(t);
+  const normalizedSearch = settingsSearch.trim().toLowerCase();
+  const visibleTabs = normalizedSearch
+    ? tabs.filter(
+      (item) =>
+        t(item.labelKey).toLowerCase().includes(normalizedSearch) ||
+        item.keywords.includes(normalizedSearch),
+    )
+    : tabs;
   const [notificationsEnabled, setNotificationsEnabled] = useState(true);
   const [notifTestStatus, setNotifTestStatus] = useState<"idle" | "sent" | "error">("idle");
   const [notifTestError, setNotifTestError] = useState<string | null>(null);
@@ -245,6 +261,9 @@ export function SettingsPage() {
   const [cacheMaxMb, setCacheMaxMb] = useState("500");
   const [cacheSizeMb, setCacheSizeMb] = useState<number | null>(null);
   const [clearingCache, setClearingCache] = useState(false);
+  const [dbSizeLabel, setDbSizeLabel] = useState<string | null>(null);
+  const [compactingDb, setCompactingDb] = useState(false);
+  const [compactDbNotice, setCompactDbNotice] = useState<string | null>(null);
   const [reauthStatus, setReauthStatus] = useState<Record<string, "idle" | "authorizing" | "done" | "error">>({});
   const [reauthError, setReauthError] = useState<Record<string, string | null>>({});
   const [resyncStatus, setResyncStatus] = useState<Record<string, "idle" | "syncing" | "done" | "error">>({});
@@ -263,6 +282,14 @@ export function SettingsPage() {
   const [confirmPinValue, setConfirmPinValue] = useState("");
   const [pinFormError, setPinFormError] = useState<string | null>(null);
   const [pinSavedNotice, setPinSavedNotice] = useState(false);
+  const [dbEncrypted, setDbEncrypted] = useState(false);
+  const [dbFormMode, setDbFormMode] = useState<"none" | "set" | "change" | "remove">("none");
+  const [dbCurrentPassword, setDbCurrentPassword] = useState("");
+  const [dbNewPassword, setDbNewPassword] = useState("");
+  const [dbConfirmPassword, setDbConfirmPassword] = useState("");
+  const [dbBusy, setDbBusy] = useState(false);
+  const [dbFormError, setDbFormError] = useState<string | null>(null);
+  const [dbNotice, setDbNotice] = useState<string | null>(null);
 
   // Load settings from DB
   useEffect(() => {
@@ -380,6 +407,16 @@ export function SettingsPage() {
         setAppLockHelloAvailable(helloAvail);
       } catch {
         // ignore if appLock unavailable in tests
+      }
+
+      // Load Database Password status & storage size
+      try {
+        const [st, stats] = await Promise.all([getDbStatus(), getDbStorageStats()]);
+        setDbEncrypted(st.isEncrypted);
+        const totalMb = stats.totalBytes / (1024 * 1024);
+        setDbSizeLabel(totalMb >= 1024 ? `${(totalMb / 1024).toFixed(2)} GB` : `${totalMb.toFixed(1)} MB`);
+      } catch {
+        // ignore if dbLock unavailable in tests
       }
     }
     load();
@@ -641,25 +678,70 @@ export function SettingsPage() {
       {/* Body: sidebar nav + content */}
       <div className="flex flex-1 min-h-0">
         {/* Vertical tab sidebar */}
-        <nav className="w-48 border-r border-border-primary py-2 overflow-y-auto shrink-0 bg-bg-primary/30">
-          {tabs.map((tab) => {
-            const Icon = tab.icon;
-            const isActive = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                onClick={() => setActiveTab(tab.id)}
-                className={`flex items-center gap-2.5 w-full px-4 py-2 text-[0.8125rem] transition-colors ${
-                  isActive
+        <nav className="w-52 border-r border-border-primary py-2 overflow-y-auto shrink-0 bg-bg-primary/30 flex flex-col">
+          <div className="px-3 pb-2">
+            <div className="relative">
+              <Search
+                size={13}
+                className="absolute left-2.5 top-1/2 -translate-y-1/2 text-text-tertiary pointer-events-none"
+              />
+              <input
+                type="text"
+                value={settingsSearch}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setSettingsSearch(val);
+                  const q = val.trim().toLowerCase();
+                  if (q) {
+                    const firstMatch = tabs.find(
+                      (item) =>
+                        t(item.labelKey).toLowerCase().includes(q) ||
+                        item.keywords.includes(q),
+                    );
+                    if (firstMatch && firstMatch.id !== activeTab) {
+                      setActiveTab(firstMatch.id);
+                    }
+                  }
+                }}
+                placeholder={t("settings.searchPlaceholder")}
+                aria-label={t("settings.searchPlaceholder")}
+                className="w-full bg-bg-tertiary text-text-primary text-xs pl-7 pr-6 py-1.5 rounded-md border border-border-primary focus:border-accent outline-none placeholder:text-text-tertiary"
+              />
+              {settingsSearch && (
+                <button
+                  type="button"
+                  onClick={() => setSettingsSearch("")}
+                  aria-label={t("common.close")}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-text-tertiary hover:text-text-primary"
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+          </div>
+          {visibleTabs.length === 0 ? (
+            <div className="px-4 py-3 text-xs text-text-tertiary">
+              {t("settings.searchNoMatch")}
+            </div>
+          ) : (
+            visibleTabs.map((tab) => {
+              const Icon = tab.icon;
+              const isActive = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`flex items-center gap-2.5 w-full px-4 py-2 text-[0.8125rem] transition-colors text-left ${isActive
                     ? "bg-bg-selected text-accent font-medium"
                     : "text-text-secondary hover:bg-bg-hover hover:text-text-primary"
-                }`}
-              >
-                <Icon size={15} className="shrink-0" />
-                {t(tab.labelKey)}
-              </button>
-            );
-          })}
+                    }`}
+                >
+                  <Icon size={15} className="shrink-0" />
+                  {t(tab.labelKey)}
+                </button>
+              );
+            })
+          )}
         </nav>
 
         {/* Scrollable content */}
@@ -756,11 +838,10 @@ export function SettingsPage() {
                               key={t.id}
                               onClick={() => setColorTheme(t.id)}
                               title={t.name}
-                              className={`relative w-7 h-7 rounded-full transition-all ${
-                                isSelected
-                                  ? "ring-2 ring-offset-2 ring-offset-bg-primary scale-110"
-                                  : "hover:scale-105"
-                              }`}
+                              className={`relative w-7 h-7 rounded-full transition-all ${isSelected
+                                ? "ring-2 ring-offset-2 ring-offset-bg-primary scale-110"
+                                : "hover:scale-105"
+                                }`}
                               style={{
                                 backgroundColor: t.swatch,
                                 boxShadow: isSelected
@@ -793,6 +874,18 @@ export function SettingsPage() {
                       description={t("settings.general.reduceMotionDesc")}
                       checked={reduceMotion}
                       onToggle={() => setReduceMotion(!reduceMotion)}
+                    />
+                    <ToggleRow
+                      label={t("settings.general.autoCollapseQuotes")}
+                      description={t("settings.general.autoCollapseQuotesDesc")}
+                      checked={autoCollapseQuotes}
+                      onToggle={() => setAutoCollapseQuotes(!autoCollapseQuotes)}
+                    />
+                    <ToggleRow
+                      label={t("settings.general.autoCollapseSignatures")}
+                      description={t("settings.general.autoCollapseSignaturesDesc")}
+                      checked={autoCollapseSignatures}
+                      onToggle={() => setAutoCollapseSignatures(!autoCollapseSignatures)}
                     />
                   </Section>
 
@@ -1030,6 +1123,199 @@ export function SettingsPage() {
                     )}
                   </Section>
 
+                  <Section title={t("dbLock.section")}>
+                    <div className="flex items-start justify-between gap-4">
+                      <div>
+                        <span className="text-sm text-text-primary font-medium">
+                          {dbEncrypted ? t("dbLock.protectedLabel") : t("dbLock.notProtectedLabel")}
+                        </span>
+                        <p className="text-xs text-text-tertiary mt-0.5">
+                          {dbEncrypted ? t("dbLock.protectedDesc") : t("dbLock.notProtectedDesc")}
+                        </p>
+                      </div>
+                    </div>
+
+                    {dbFormMode === "none" && (
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        {!dbEncrypted ? (
+                          <Button
+                            variant="secondary"
+                            onClick={() => {
+                              setDbFormMode("set");
+                              setDbCurrentPassword("");
+                              setDbNewPassword("");
+                              setDbConfirmPassword("");
+                              setDbFormError(null);
+                              setDbNotice(null);
+                            }}
+                            className="bg-bg-tertiary text-text-primary border border-border-primary"
+                          >
+                            {t("dbLock.setPasswordBtn")}
+                          </Button>
+                        ) : (
+                          <>
+                            <Button
+                              variant="secondary"
+                              onClick={() => {
+                                setDbFormMode("change");
+                                setDbCurrentPassword("");
+                                setDbNewPassword("");
+                                setDbConfirmPassword("");
+                                setDbFormError(null);
+                                setDbNotice(null);
+                              }}
+                              className="bg-bg-tertiary text-text-primary border border-border-primary"
+                            >
+                              {t("dbLock.changePasswordBtn")}
+                            </Button>
+                            <Button
+                              variant="secondary"
+                              onClick={() => {
+                                setDbFormMode("remove");
+                                setDbCurrentPassword("");
+                                setDbNewPassword("");
+                                setDbConfirmPassword("");
+                                setDbFormError(null);
+                                setDbNotice(null);
+                              }}
+                              className="bg-bg-tertiary text-danger border border-border-primary"
+                            >
+                              {t("dbLock.removePasswordBtn")}
+                            </Button>
+                          </>
+                        )}
+                      </div>
+                    )}
+
+                    {dbFormMode !== "none" && (
+                      <div className="p-3 rounded-lg bg-bg-tertiary/60 border border-border-primary space-y-2.5">
+                        {(dbFormMode === "change" || dbFormMode === "remove") && (
+                          <input
+                            type="password"
+                            autoComplete="off"
+                            placeholder={t("dbLock.currentPassword")}
+                            aria-label={t("dbLock.currentPassword")}
+                            value={dbCurrentPassword}
+                            disabled={dbBusy}
+                            onChange={(e) => {
+                              setDbCurrentPassword(e.target.value);
+                              setDbFormError(null);
+                            }}
+                            className="w-full bg-bg-tertiary text-text-primary text-sm px-3 py-1.5 rounded-md border border-border-primary focus:border-accent outline-none"
+                          />
+                        )}
+                        {(dbFormMode === "set" || dbFormMode === "change") && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <input
+                              type="password"
+                              autoComplete="off"
+                              placeholder={t("dbLock.newPassword")}
+                              aria-label={t("dbLock.newPassword")}
+                              value={dbNewPassword}
+                              disabled={dbBusy}
+                              onChange={(e) => {
+                                setDbNewPassword(e.target.value);
+                                setDbFormError(null);
+                              }}
+                              className="bg-bg-tertiary text-text-primary text-sm px-3 py-1.5 rounded-md border border-border-primary focus:border-accent outline-none"
+                            />
+                            <input
+                              type="password"
+                              autoComplete="off"
+                              placeholder={t("dbLock.confirmPassword")}
+                              aria-label={t("dbLock.confirmPassword")}
+                              value={dbConfirmPassword}
+                              disabled={dbBusy}
+                              onChange={(e) => {
+                                setDbConfirmPassword(e.target.value);
+                                setDbFormError(null);
+                              }}
+                              className="bg-bg-tertiary text-text-primary text-sm px-3 py-1.5 rounded-md border border-border-primary focus:border-accent outline-none"
+                            />
+                          </div>
+                        )}
+                        {dbFormError && (
+                          <p role="alert" className="text-xs text-danger">{dbFormError}</p>
+                        )}
+                        {dbBusy && (
+                          <p className="text-xs text-text-secondary">{t("dbLock.processingNotice")}</p>
+                        )}
+                        <div className="flex items-center gap-2">
+                          <Button
+                            disabled={dbBusy}
+                            onClick={async () => {
+                              setDbFormError(null);
+                              if ((dbFormMode === "change" || dbFormMode === "remove") && !dbCurrentPassword) {
+                                setDbFormError(t("dbLock.currentRequired"));
+                                return;
+                              }
+                              if (dbFormMode === "set" || dbFormMode === "change") {
+                                if (dbNewPassword.length < 4) {
+                                  setDbFormError(t("dbLock.passwordTooShort"));
+                                  return;
+                                }
+                                if (dbNewPassword !== dbConfirmPassword) {
+                                  setDbFormError(t("dbLock.passwordMismatch"));
+                                  return;
+                                }
+                              }
+                              setDbBusy(true);
+                              try {
+                                if (dbFormMode === "remove") {
+                                  const st = await removeDatabasePassword(dbCurrentPassword);
+                                  setDbEncrypted(st.isEncrypted);
+                                  setDbNotice(t("dbLock.removedNotice"));
+                                } else {
+                                  const st = await setDatabasePassword(
+                                    dbFormMode === "change" ? dbCurrentPassword : null,
+                                    dbNewPassword,
+                                  );
+                                  setDbEncrypted(st.isEncrypted);
+                                  setDbNotice(t("dbLock.savedNotice"));
+                                }
+                                setDbFormMode("none");
+                                setDbCurrentPassword("");
+                                setDbNewPassword("");
+                                setDbConfirmPassword("");
+                                setTimeout(() => setDbNotice(null), 3000);
+                              } catch (err) {
+                                const msg =
+                                  typeof err === "string" && err.trim()
+                                    ? err
+                                    : err instanceof Error && err.message
+                                      ? err.message
+                                      : t("dbLock.actionFailed");
+                                setDbFormError(msg);
+                              } finally {
+                                setDbBusy(false);
+                              }
+                            }}
+                          >
+                            {dbFormMode === "remove" ? t("dbLock.confirmRemove") : t("dbLock.savePassword")}
+                          </Button>
+                          <Button
+                            variant="secondary"
+                            disabled={dbBusy}
+                            onClick={() => {
+                              setDbFormMode("none");
+                              setDbCurrentPassword("");
+                              setDbNewPassword("");
+                              setDbConfirmPassword("");
+                              setDbFormError(null);
+                            }}
+                            className="bg-bg-tertiary text-text-primary border border-border-primary"
+                          >
+                            {t("dbLock.cancel")}
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+
+                    {dbNotice && (
+                      <p className="text-xs text-accent">{dbNotice}</p>
+                    )}
+                  </Section>
+
                   <Section title={t("settings.general.storage")}>
                     <div className="flex items-center justify-between">
                       <div>
@@ -1077,6 +1363,41 @@ export function SettingsPage() {
                         <option value="10000">10 GB</option>
                       </select>
                     </SettingRow>
+                    <div className="flex items-center justify-between pt-2 border-t border-border-secondary">
+                      <div>
+                        <span className="text-sm text-text-secondary">{t("settings.general.databaseStorage")}</span>
+                        <p className="text-xs text-text-tertiary mt-0.5">
+                          {dbSizeLabel !== null
+                            ? t("settings.general.databaseSize", { size: dbSizeLabel })
+                            : t("settings.general.calculating")}
+                        </p>
+                        {compactDbNotice && (
+                          <p className="text-xs text-accent mt-1">{compactDbNotice}</p>
+                        )}
+                      </div>
+                      <Button
+                        variant="secondary"
+                        onClick={async () => {
+                          setCompactingDb(true);
+                          setCompactDbNotice(null);
+                          try {
+                            const stats = await compactDatabase();
+                            const totalMb = stats.totalBytes / (1024 * 1024);
+                            setDbSizeLabel(totalMb >= 1024 ? `${(totalMb / 1024).toFixed(2)} GB` : `${totalMb.toFixed(1)} MB`);
+                            setCompactDbNotice(t("settings.general.compactDbDone"));
+                            setTimeout(() => setCompactDbNotice(null), 3000);
+                          } catch (err) {
+                            console.error("Failed to compact DB:", err);
+                          } finally {
+                            setCompactingDb(false);
+                          }
+                        }}
+                        disabled={compactingDb}
+                        className="bg-bg-tertiary text-text-primary border border-border-primary"
+                      >
+                        {compactingDb ? t("settings.general.compactingDb") : t("settings.general.compactDb")}
+                      </Button>
+                    </div>
                   </Section>
                 </>
               )}
@@ -1146,11 +1467,10 @@ export function SettingsPage() {
                                   setNotifyCategories(next);
                                   await setSetting("notify_categories", [...next].join(","));
                                 }}
-                                className={`px-2.5 py-1 text-xs rounded-full transition-colors border ${
-                                  notifyCategories.has(cat)
-                                    ? "bg-accent/15 text-accent border-accent/30"
-                                    : "bg-bg-tertiary text-text-tertiary border-border-primary hover:text-text-primary"
-                                }`}
+                                className={`px-2.5 py-1 text-xs rounded-full transition-colors border ${notifyCategories.has(cat)
+                                  ? "bg-accent/15 text-accent border-accent/30"
+                                  : "bg-bg-tertiary text-text-tertiary border-border-primary hover:text-text-primary"
+                                  }`}
                               >
                                 {t(`category.${cat}`)}
                               </button>
@@ -1357,11 +1677,10 @@ export function SettingsPage() {
                             <div
                               key={account.id}
                               onClick={() => setActiveAccount(account.id)}
-                              className={`flex items-center justify-between py-2.5 px-4 rounded-lg cursor-pointer border transition-colors ${
-                                isSelected
-                                  ? "bg-accent/5 border-accent/40"
-                                  : "bg-bg-secondary border-transparent hover:bg-bg-hover/60"
-                              }`}
+                              className={`flex items-center justify-between py-2.5 px-4 rounded-lg cursor-pointer border transition-colors ${isSelected
+                                ? "bg-accent/5 border-accent/40"
+                                : "bg-bg-secondary border-transparent hover:bg-bg-hover/60"
+                                }`}
                             >
                               <div>
                                 <div className="text-sm font-medium text-text-primary flex items-center gap-2">
@@ -1428,11 +1747,10 @@ export function SettingsPage() {
                             <div
                               key={account.id}
                               onClick={() => setActiveAccount(account.id)}
-                              className={`flex items-center justify-between py-2.5 px-4 rounded-lg cursor-pointer border transition-colors ${
-                                isSelected
-                                  ? "bg-accent/5 border-accent/40"
-                                  : "bg-bg-secondary border-transparent hover:bg-bg-hover/60"
-                              }`}
+                              className={`flex items-center justify-between py-2.5 px-4 rounded-lg cursor-pointer border transition-colors ${isSelected
+                                ? "bg-accent/5 border-accent/40"
+                                : "bg-bg-secondary border-transparent hover:bg-bg-hover/60"
+                                }`}
                             >
                               <div>
                                 <div className="text-sm font-medium text-text-primary flex items-center gap-2">
@@ -1774,11 +2092,10 @@ export function SettingsPage() {
                                   onClick={() =>
                                     setAiModels((prev) => ({ ...prev, [aiProvider]: m.id }))
                                   }
-                                  className={`px-2 py-0.5 rounded text-[11px] border transition-colors ${
-                                    aiModels[aiProvider] === m.id
-                                      ? "bg-accent/15 text-accent border-accent/40 font-medium"
-                                      : "bg-bg-tertiary text-text-secondary border-border-primary hover:text-text-primary"
-                                  }`}
+                                  className={`px-2 py-0.5 rounded text-[11px] border transition-colors ${aiModels[aiProvider] === m.id
+                                    ? "bg-accent/15 text-accent border-accent/40 font-medium"
+                                    : "bg-bg-tertiary text-text-secondary border-border-primary hover:text-text-primary"
+                                    }`}
                                 >
                                   {m.label}
                                 </button>
@@ -2622,11 +2939,10 @@ function ShortcutsTab() {
               onClick={() => setRecordingGlobal(true)}
               onKeyDown={handleGlobalRecord}
               onBlur={() => setRecordingGlobal(false)}
-              className={`text-xs px-2.5 py-1 rounded-md transition-colors ${
-                recordingGlobal
-                  ? "bg-accent text-white"
-                  : "bg-bg-tertiary text-text-secondary hover:text-text-primary border border-border-primary"
-              }`}
+              className={`text-xs px-2.5 py-1 rounded-md transition-colors ${recordingGlobal
+                ? "bg-accent text-white"
+                : "bg-bg-tertiary text-text-secondary hover:text-text-primary border border-border-primary"
+                }`}
             >
               {recordingGlobal ? t("settings.shortcuts.pressKeys") : t("settings.shortcuts.change")}
             </button>
@@ -2670,11 +2986,10 @@ function ShortcutsTab() {
                         if (isRecording) handleKeyRecord(e, item.id);
                       }}
                       onBlur={() => { if (isRecording) setRecordingId(null); }}
-                      className={`text-xs px-2.5 py-1 rounded-md font-mono transition-colors ${
-                        isRecording
-                          ? "bg-accent text-white"
-                          : "bg-bg-tertiary text-text-tertiary hover:text-text-primary border border-border-primary"
-                      }`}
+                      className={`text-xs px-2.5 py-1 rounded-md font-mono transition-colors ${isRecording
+                        ? "bg-accent text-white"
+                        : "bg-bg-tertiary text-text-tertiary hover:text-text-primary border border-border-primary"
+                        }`}
                     >
                       {isRecording ? t("settings.shortcuts.pressKey") : currentKey}
                     </button>
@@ -2786,9 +3101,8 @@ function SidebarNavEditor() {
           return (
             <div
               key={item.id}
-              className={`flex items-center gap-2 rounded-md px-2 py-1.5 text-sm transition-colors ${
-                item.visible ? "text-text-primary" : "text-text-tertiary"
-              }`}
+              className={`flex items-center gap-2 rounded-md px-2 py-1.5 text-sm transition-colors ${item.visible ? "text-text-primary" : "text-text-tertiary"
+                }`}
             >
               <button
                 onClick={() => moveItem(index, -1)}
@@ -2811,19 +3125,17 @@ function SidebarNavEditor() {
               <button
                 onClick={() => toggleItem(index)}
                 disabled={isInbox}
-                className={`relative w-10 h-5 rounded-full transition-colors shrink-0 ${
-                  isInbox
-                    ? "bg-accent/40 cursor-not-allowed"
-                    : item.visible
-                      ? "bg-accent cursor-pointer"
-                      : "bg-bg-tertiary cursor-pointer"
-                }`}
+                className={`relative w-10 h-5 rounded-full transition-colors shrink-0 ${isInbox
+                  ? "bg-accent/40 cursor-not-allowed"
+                  : item.visible
+                    ? "bg-accent cursor-pointer"
+                    : "bg-bg-tertiary cursor-pointer"
+                  }`}
                 title={isInbox ? t("settings.sidebar.inboxAlwaysVisible") : item.visible ? t("common.hide") : t("common.show")}
               >
                 <span
-                  className={`absolute top-0.5 left-0.5 w-4 h-4 bg-white rounded-full shadow transition-transform ${
-                    item.visible ? "translate-x-5" : ""
-                  }`}
+                  className={`absolute top-0.5 left-0.5 w-4 h-4 bg-white rounded-full shadow transition-transform ${item.visible ? "translate-x-5" : ""
+                    }`}
                 />
               </button>
             </div>
@@ -2970,11 +3282,10 @@ function BundleSettings() {
                           : [...rule.days, idx].sort();
                         saveRule(cat, { days });
                       }}
-                      className={`w-8 h-7 text-[0.625rem] rounded transition-colors ${
-                        rule.days.includes(idx)
-                          ? "bg-accent text-white"
-                          : "bg-bg-tertiary text-text-tertiary border border-border-primary"
-                      }`}
+                      className={`w-8 h-7 text-[0.625rem] rounded transition-colors ${rule.days.includes(idx)
+                        ? "bg-accent text-white"
+                        : "bg-bg-tertiary text-text-tertiary border border-border-primary"
+                        }`}
                     >
                       {name}
                     </button>
@@ -3026,14 +3337,12 @@ function ToggleRow({
         aria-checked={checked}
         aria-label={label}
         onClick={onToggle}
-        className={`w-10 h-5 rounded-full transition-colors relative shrink-0 ml-4 ${
-          checked ? "bg-accent" : "bg-bg-tertiary"
-        }`}
+        className={`w-10 h-5 rounded-full transition-colors relative shrink-0 ml-4 ${checked ? "bg-accent" : "bg-bg-tertiary"
+          }`}
       >
         <span
-          className={`absolute top-0.5 left-0.5 w-4 h-4 bg-white rounded-full transition-transform shadow ${
-            checked ? "translate-x-5" : ""
-          }`}
+          className={`absolute top-0.5 left-0.5 w-4 h-4 bg-white rounded-full transition-transform shadow ${checked ? "translate-x-5" : ""
+            }`}
         />
       </button>
     </div>

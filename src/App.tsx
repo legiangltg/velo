@@ -2,6 +2,8 @@ import { useEffect, useState, useCallback, useRef, lazy, Suspense } from "react"
 import { Outlet } from "@tanstack/react-router";
 import { Sidebar } from "./components/layout/Sidebar";
 import { UndoSendToast } from "./components/composer/UndoSendToast";
+import { ActionToastHost } from "./components/ui/ActionToastHost";
+import { ShortcutSequenceHint } from "./components/ui/ShortcutSequenceHint";
 import { SelectionTranslator } from "./components/ai/SelectionTranslator";
 import { GroupedDeleteConfirmHost } from "./components/ui/GroupedDeleteConfirmHost";
 import { useUIStore } from "./stores/uiStore";
@@ -69,6 +71,8 @@ import { OfflineBanner } from "./components/ui/OfflineBanner";
 import { UpdateToast } from "./components/ui/UpdateToast";
 import { ErrorBoundary } from "./components/ui/ErrorBoundary";
 import { AppLockScreen } from "./components/security/AppLockScreen";
+import { DbLockScreen } from "./components/security/DbLockScreen";
+import { getDbStatus } from "./services/security/dbLock";
 import {
   getAppLockConfig,
   shouldLockAfterHidden,
@@ -126,6 +130,8 @@ export default function App() {
   const [moveToFolderState, setMoveToFolderState] = useState<{ open: boolean; threadIds: string[] }>({ open: false, threadIds: [] });
   const [isAppLocked, setIsAppLocked] = useState(false);
   const [appLockConfig, setAppLockConfig] = useState<AppLockConfig | null>(null);
+  const [dbUnlockRequired, setDbUnlockRequired] = useState(false);
+  const [dbUnlockNonce, setDbUnlockNonce] = useState(0);
   const appLockConfigRef = useRef<AppLockConfig | null>(null);
   const hiddenAtRef = useRef<number | null>(null);
   const deepLinkCleanupRef = useRef<(() => void) | undefined>(undefined);
@@ -237,6 +243,14 @@ export default function App() {
       let gmailAccountIds: string[] = [];
 
       try {
+        const dbStatus = await getDbStatus().catch(() => null);
+        if (dbStatus?.isEncrypted && !dbStatus.isUnlocked) {
+          if (cancelled) return;
+          setDbUnlockRequired(true);
+          invoke("close_splashscreen").catch(() => { });
+          return;
+        }
+
         await runMigrations();
 
         const [settings, dbAccounts] = await Promise.all([
@@ -277,6 +291,19 @@ export default function App() {
         if (savedListWidth) {
           const w = parseInt(savedListWidth, 10);
           if (w >= 240 && w <= 800) ui.setEmailListWidth(w);
+        }
+
+        const savedListHeight = settings["email_list_height"];
+        if (savedListHeight) {
+          const h = parseInt(savedListHeight, 10);
+          if (h >= 20 && h <= 75) ui.setEmailListHeight(h);
+        }
+
+        if (settings["auto_collapse_quotes"] === "false") {
+          ui.setAutoCollapseQuotes(false);
+        }
+        if (settings["auto_collapse_signatures"] === "false") {
+          ui.setAutoCollapseSignatures(false);
         }
 
         const savedDensity = settings["email_density"];
@@ -447,7 +474,7 @@ export default function App() {
       deepLinkCleanupRef.current?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- store setters are stable references
-  }, []);
+  }, [dbUnlockNonce]);
 
   // App Lock: listen for config changes, manual lock requests, and minimize/tray inactivity
   useEffect(() => {
@@ -777,6 +804,17 @@ export default function App() {
   }, []);
 
   if (!initialized) {
+    if (dbUnlockRequired) {
+      return (
+        <DbLockScreen
+          onUnlocked={() => {
+            setDbUnlockRequired(false);
+            setDbUnlockNonce((n) => n + 1);
+          }}
+        />
+      );
+    }
+
     return (
       <div className="flex h-screen items-center justify-center bg-bg-primary">
         <div className="flex flex-col items-center gap-4">
@@ -784,7 +822,7 @@ export default function App() {
             <div className="absolute inset-0 rounded-full border-2 border-accent/20" />
             <div className="absolute inset-0 rounded-full border-2 border-transparent border-t-accent animate-spin" />
           </div>
-          <span className="text-xs text-text-tertiary animate-pulse">Loading your inbox...</span>
+          <span className="text-xs text-text-tertiary animate-pulse">{translate("app.loadingInbox")}</span>
         </div>
       </div>
     );
@@ -817,7 +855,7 @@ export default function App() {
       </div>
 
       {showAddAccount && (
-        <Suspense fallback={null}>
+        <Suspense fallback={<LazyModalFallback />}>
           <AddAccount
             onClose={() => setShowAddAccount(false)}
             onSuccess={handleAddAccountSuccess}
@@ -827,16 +865,18 @@ export default function App() {
 
       {composerMounted && (
         <ErrorBoundary name="Composer">
-          <Suspense fallback={null}>
+          <Suspense fallback={<LazyModalFallback />}>
             <Composer />
           </Suspense>
         </ErrorBoundary>
       )}
       <UndoSendToast />
+      <ActionToastHost />
+      <ShortcutSequenceHint />
       <UpdateToast />
       {showCommandPalette && (
         <ErrorBoundary name="CommandPalette">
-          <Suspense fallback={null}>
+          <Suspense fallback={<LazyModalFallback />}>
             <CommandPalette
               isOpen={showCommandPalette}
               onClose={() => setShowCommandPalette(false)}
@@ -845,7 +885,7 @@ export default function App() {
         </ErrorBoundary>
       )}
       {showShortcutsHelp && (
-        <Suspense fallback={null}>
+        <Suspense fallback={<LazyModalFallback />}>
           <ShortcutsHelp
             isOpen={showShortcutsHelp}
             onClose={() => setShowShortcutsHelp(false)}
@@ -854,7 +894,7 @@ export default function App() {
       )}
       {showAskInbox && (
         <ErrorBoundary name="AskInbox">
-          <Suspense fallback={null}>
+          <Suspense fallback={<LazyModalFallback />}>
             <AskInbox
               isOpen={showAskInbox}
               onClose={() => setShowAskInbox(false)}
@@ -881,6 +921,17 @@ export default function App() {
           }}
         />
       )}
+    </div>
+  );
+}
+
+function LazyModalFallback() {
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/20 backdrop-blur-[1px] pointer-events-none"
+      aria-busy="true"
+    >
+      <div className="w-7 h-7 rounded-full border-2 border-accent/25 border-t-accent animate-spin" />
     </div>
   );
 }

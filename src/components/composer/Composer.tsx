@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CSSTransition } from "react-transition-group";
 import { useEditor, EditorContent } from "@tiptap/react";
-import { Clock, Maximize2, Minimize2, Minus, ExternalLink, Trash2, Sparkles, Loader2 } from "lucide-react";
+import { Clock, Maximize2, Minimize2, Minus, ExternalLink, Trash2, Sparkles, Loader2, X, ChevronDown, ChevronUp, AlertTriangle } from "lucide-react";
 
 import { Button } from "@/components/ui/Button";
 import { AddressInput, type DraggedAddressPayload } from "./AddressInput";
@@ -19,6 +19,7 @@ import { SignatureSelector } from "./SignatureSelector";
 import { TemplatePicker } from "./TemplatePicker";
 import { FromSelector } from "./FromSelector";
 import { useComposerStore } from "@/stores/composerStore";
+import { useActionToastStore } from "@/stores/actionToastStore";
 import { useAccountStore } from "@/stores/accountStore";
 import { useUIStore } from "@/stores/uiStore";
 import { sendEmail, archiveThread, deleteDraft as deleteDraftAction, permanentDeleteThread } from "@/services/emailActions";
@@ -86,6 +87,8 @@ export function Composer() {
   const [hasAiDraft, setHasAiDraft] = useState(false);
   const [aiDraftError, setAiDraftError] = useState<string | null>(null);
   const [draggedAddress, setDraggedAddress] = useState<DraggedAddressPayload | null>(null);
+  const [signatureCollapsed, setSignatureCollapsed] = useState(false);
+  const [sendWarning, setSendWarning] = useState<{ missingAttachment: boolean; missingSubject: boolean } | null>(null);
   const autoExpandedCcBccForDragRef = useRef(false);
   const templateShortcutsRef = useRef<DbTemplate[]>([]);
   const dragCounterRef = useRef(0);
@@ -421,10 +424,48 @@ export function Composer() {
     return `${editorHtml}<div class="velo-signature" style="margin-top:16px;border-top:1px solid #e5e5e5;padding-top:12px">${sanitizeHtml(signatureHtml)}</div>`;
   }, [editor, signatureHtml]);
 
-  const handleSend = useCallback(async () => {
+  const detectComposerSendWarnings = useCallback(
+    (editorHtml: string, currentSubject: string, attachmentCount: number) => {
+      // Parse DOM so nested <blockquote> and wrapper divs are stripped completely
+      let withoutQuotes = "";
+      if (typeof DOMParser !== "undefined") {
+        const doc = new DOMParser().parseFromString(editorHtml, "text/html");
+        doc.querySelectorAll(
+          "blockquote, .velo-quote, .velo-signature, .gmail_quote, .gmail_quote_container, .yahoo_quoted",
+        ).forEach((el) => el.remove());
+        withoutQuotes = doc.body.textContent ?? "";
+      } else {
+        withoutQuotes = editorHtml.replace(/<[^>]+>/g, " ");
+      }
+
+      // Also exclude forwarded message bodies appended after the forward divider
+      const forwardMarkerIdx = withoutQuotes.search(/-{5,}\s*Forwarded message\s*-{5,}/i);
+      if (forwardMarkerIdx >= 0) {
+        withoutQuotes = withoutQuotes.slice(0, forwardMarkerIdx);
+      }
+
+      withoutQuotes = withoutQuotes.replace(/\s+/g, " ").trim();
+
+      const mentionsAttachment =
+        /(?:^|[\s,.;:!?()[\]"'])(?:attach(?:ed|ment|ing|ments)?|đính\s*kèm|gửi\s*kèm|tệp\s*đính\s*kèm|file\s*đính\s*kèm)(?=$|[\s,.;:!?()[\]"'])/i.test(
+          withoutQuotes,
+        );
+
+      return {
+        missingAttachment: attachmentCount === 0 && mentionsAttachment,
+        missingSubject: currentSubject.trim().length === 0,
+      };
+    },
+    [],
+  );
+
+  const performSend = useCallback(async () => {
     if (!activeAccountId || !activeAccount || sendingRef.current) return;
     const state = useComposerStore.getState();
-    if (state.to.length === 0) return;
+    if (state.to.length === 0) {
+      useActionToastStore.getState().showNotice(t("composer.recipientRequired"));
+      return;
+    }
 
     sendingRef.current = true;
     stopAutoSave();
@@ -495,6 +536,27 @@ export function Composer() {
     state.setUndoSendTimer(timer);
     closeComposer();
   }, [activeAccountId, activeAccount, closeComposer, getFullHtml]);
+
+  const handleSend = useCallback(async () => {
+    if (!activeAccountId || !activeAccount || sendingRef.current) return;
+    const state = useComposerStore.getState();
+    if (state.to.length === 0) {
+      useActionToastStore.getState().showNotice(t("composer.recipientRequired"));
+      return;
+    }
+
+    const warnings = detectComposerSendWarnings(
+      editor?.getHTML() ?? "",
+      state.subject,
+      state.attachments.length,
+    );
+    if (warnings.missingAttachment || warnings.missingSubject) {
+      setSendWarning(warnings);
+      return;
+    }
+
+    await performSend();
+  }, [activeAccountId, activeAccount, editor, detectComposerSendWarnings, performSend, t]);
 
   // Ctrl+Enter / Cmd+Enter to send when composer is open
   useEffect(() => {
@@ -870,9 +932,11 @@ export function Composer() {
             <button
               type="button"
               onClick={closeComposer}
-              className="text-text-tertiary hover:text-text-primary text-lg leading-none p-1"
+              className="text-text-tertiary hover:text-text-primary p-1 rounded transition-colors"
+              title={t("common.close")}
+              aria-label={t("common.close")}
             >
-              ×
+              <X size={15} />
             </button>
           </div>
         </div>
@@ -977,17 +1041,36 @@ export function Composer() {
 
         {/* Editor */}
         <div
-          className="flex-1 min-h-0 overflow-y-auto cursor-text"
+          className="flex-1 min-h-0 overflow-y-auto cursor-text bg-white dark:bg-transparent"
           onClick={() => {
             if (editor && !editor.isFocused) editor.commands.focus();
           }}
         >
           <EditorContent editor={editor} />
           {signatureHtml && (
-            <div
-              className="prose prose-sm max-w-none px-5 py-2.5 border-t border-border-secondary text-xs text-text-primary overflow-x-auto"
-              dangerouslySetInnerHTML={{ __html: sanitizeHtml(signatureHtml) }}
-            />
+            <div className="border-t border-border-secondary bg-bg-secondary/40">
+              <div className="flex items-center justify-between px-5 py-1.5">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSignatureCollapsed((prev) => !prev);
+                  }}
+                  aria-label={signatureCollapsed ? t("composer.showSignaturePreview") : t("composer.hideSignaturePreview")}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-text-tertiary hover:text-text-primary transition-colors cursor-pointer"
+                >
+                  {signatureCollapsed ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
+                  <span>{t("composer.signatureLabel")}</span>
+                </button>
+              </div>
+              {!signatureCollapsed && (
+                <div
+                  data-testid="composer-signature-preview"
+                  className="prose prose-sm max-w-none px-5 pb-2.5 text-xs text-text-primary max-h-36 overflow-y-auto overflow-x-auto"
+                  dangerouslySetInnerHTML={{ __html: sanitizeHtml(signatureHtml) }}
+                />
+              )}
+            </div>
           )}
         </div>
 
@@ -997,8 +1080,8 @@ export function Composer() {
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-between px-4 py-2.5 border-t border-border-primary bg-bg-secondary rounded-b-lg">
-          <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-t border-border-primary bg-bg-secondary rounded-b-lg">
+          <div className="flex flex-wrap items-center gap-3 min-w-0">
             <div className="text-xs text-text-tertiary">
               {fromEmail ?? activeAccount?.email ?? t("composer.noAccount")}
             </div>
@@ -1058,6 +1141,7 @@ export function Composer() {
               <button
                 onClick={handleSend}
                 disabled={to.length === 0}
+                title={to.length === 0 ? t("composer.recipientRequired") : `${t("composer.send")} (Ctrl+Enter)`}
                 className="px-4 py-1.5 text-xs font-medium text-white bg-accent hover:bg-accent-hover rounded-l-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 {t("composer.send")}
@@ -1081,6 +1165,54 @@ export function Composer() {
           onSchedule={handleSchedule}
           onClose={() => setShowSchedule(false)}
         />
+      )}
+
+      {sendWarning && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          data-testid="composer-send-confirm"
+          onClick={() => setSendWarning(null)}
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/40 p-4 pointer-events-auto"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-xl border border-border-primary bg-white dark:bg-bg-secondary p-4 shadow-2xl space-y-3"
+          >
+            <div className="flex items-center gap-2 text-warning">
+              <AlertTriangle size={18} className="shrink-0" />
+              <h2 className="text-sm font-semibold text-text-primary">
+                {t("composer.sendWarningTitle")}
+              </h2>
+            </div>
+            <div className="space-y-1 text-xs text-text-secondary">
+              {sendWarning.missingAttachment && (
+                <p>{t("composer.missingAttachmentDesc")}</p>
+              )}
+              {sendWarning.missingSubject && (
+                <p>{t("composer.missingSubjectDesc")}</p>
+              )}
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <Button
+                variant="secondary"
+                className="border border-border-primary"
+                onClick={() => setSendWarning(null)}
+              >
+                {t("composer.sendConfirmBack")}
+              </Button>
+              <Button
+                variant="primary"
+                onClick={() => {
+                  setSendWarning(null);
+                  void performSend();
+                }}
+              >
+                {t("composer.sendConfirmAnyway")}
+              </Button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
     </CSSTransition>

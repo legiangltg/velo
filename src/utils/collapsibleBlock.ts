@@ -60,7 +60,7 @@ export function createCollapsibleWrapper(
   const content = doc.createElement("div");
   content.className = config.contentClass;
   if (!isExpanded) {
-    content.hidden = true;
+    content.setAttribute("hidden", "until-found");
   }
 
   container.appendChild(button);
@@ -104,7 +104,11 @@ export function toggleCollapsibleWrapper(
   if (labelEl) {
     labelEl.textContent = nextExpanded ? config.hideLabel : config.showLabel;
   }
-  content.hidden = !nextExpanded;
+  if (nextExpanded) {
+    content.removeAttribute("hidden");
+  } else {
+    content.setAttribute("hidden", "until-found");
+  }
 
   const indexStr = container.dataset[config.indexDatasetKey];
   if (indexStr !== undefined && config.expandedIndices) {
@@ -119,4 +123,42 @@ export function toggleCollapsibleWrapper(
   }
 
   return nextExpanded;
+}
+
+/**
+ * Sync toggle button and expanded index state when browser find-in-page (`beforematch`)
+ * automatically reveals a `hidden="until-found"` collapsible container.
+ */
+export function syncCollapsibleOnBeforeMatch(
+  target: Element,
+  config: Pick<
+    CollapsibleBlockConfig,
+    | "containerClass"
+    | "toggleClass"
+    | "labelClass"
+    | "indexDatasetKey"
+    | "hideLabel"
+    | "expandedIndices"
+  >,
+): boolean {
+  const container = target.closest<HTMLElement>(`.${config.containerClass}`);
+  if (!container) return false;
+  const button = container.querySelector<HTMLButtonElement>(`:scope > .${config.toggleClass}`);
+  if (!button) return false;
+
+  button.setAttribute("aria-expanded", "true");
+  button.title = config.hideLabel;
+  const labelEl = button.querySelector(`.${config.labelClass}`);
+  if (labelEl) {
+    labelEl.textContent = config.hideLabel;
+  }
+
+  const indexStr = container.dataset[config.indexDatasetKey];
+  if (indexStr !== undefined && config.expandedIndices) {
+    const idx = Number(indexStr);
+    if (!Number.isNaN(idx)) {
+      config.expandedIndices.add(idx);
+    }
+  }
+  return true;
 }

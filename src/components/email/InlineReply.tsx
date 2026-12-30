@@ -71,7 +71,7 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
 
   const editor = useEditor({
     extensions: createComposerExtensions({
-      placeholder: "Write your reply...",
+      placeholder: t("composer.replyPlaceholder"),
       allowImages: true,
     }),
     content: "",
@@ -506,9 +506,8 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
       onDragLeave={handleDragLeave}
       onDragOver={handleDragOver}
       onDrop={handleDropFiles}
-      className={`relative mx-4 my-3 border rounded-lg overflow-hidden bg-bg-primary ${
-        isDraggingFiles ? "border-accent border-2" : "border-border-primary"
-      }`}
+      className={`relative mx-4 my-3 border rounded-lg overflow-hidden bg-white dark:bg-bg-primary ${isDraggingFiles ? "border-accent border-2" : "border-border-primary"
+        }`}
     >
       {isDraggingFiles && (
         <div className="absolute inset-0 z-10 flex items-center justify-center bg-accent/10 pointer-events-none">
@@ -533,11 +532,10 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
               <button
                 key={m}
                 onClick={() => setMode(m)}
-                className={`px-2 py-1 text-[0.6875rem] rounded transition-colors ${
-                  mode === m
-                    ? "bg-accent/10 text-accent font-medium"
-                    : "text-text-tertiary hover:text-text-primary"
-                }`}
+                className={`px-2 py-1 text-[0.6875rem] rounded transition-colors ${mode === m
+                  ? "bg-accent/10 text-accent font-medium"
+                  : "text-text-tertiary hover:text-text-primary"
+                  }`}
               >
                 {m === "reply" ? "Reply" : m === "replyAll" ? "Reply All" : "Forward"}
               </button>
@@ -626,11 +624,10 @@ export function InlineReply({ thread, messages, accountId, noReply, onSent }: In
             type="button"
             onClick={() => setShowToolbar((v) => !v)}
             title={showToolbar ? "Hide formatting" : "Show formatting"}
-            className={`flex items-center gap-1 px-2 py-1 text-xs rounded transition-colors ${
-              showToolbar
-                ? "bg-accent/10 text-accent"
-                : "text-text-tertiary hover:text-text-primary"
-            }`}
+            className={`flex items-center gap-1 px-2 py-1 text-xs rounded transition-colors ${showToolbar
+              ? "bg-accent/10 text-accent"
+              : "text-text-tertiary hover:text-text-primary"
+              }`}
           >
             <Baseline size={12} />
             Format

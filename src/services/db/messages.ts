@@ -28,6 +28,8 @@ export interface DbMessage {
   in_reply_to_header: string | null;
   imap_uid: number | null;
   imap_folder: string | null;
+  attachment_count?: number | null;
+  attachment_names?: string | null;
 }
 
 export function normalizeMessageIdHeader(raw: string | null | undefined): string {
@@ -120,10 +122,30 @@ export async function getMessagesForThread(
   threadId: string,
 ): Promise<DbMessage[]> {
   const db = await getDb();
-  const rows = await db.select<DbMessage[]>(
-    "SELECT * FROM messages WHERE account_id = $1 AND thread_id = $2 ORDER BY date ASC",
-    [accountId, threadId],
-  );
+  const sql = `SELECT m.*,
+       (
+         SELECT COUNT(DISTINCT COALESCE(NULLIF(a.filename, ''), a.id) || ':' || COALESCE(a.size, -1))
+         FROM attachments a
+         WHERE a.account_id = m.account_id
+           AND a.message_id = m.id
+           AND NOT (a.is_inline = 1 AND (a.filename IS NULL OR a.filename = ''))
+           AND (a.content_id IS NULL OR a.content_id = '' OR m.body_html IS NULL OR instr(lower(m.body_html), 'cid:' || lower(a.content_id)) = 0)
+       ) AS attachment_count,
+       (
+         SELECT GROUP_CONCAT(a2.filename, char(31))
+         FROM attachments a2
+         WHERE a2.account_id = m.account_id
+           AND a2.message_id = m.id
+           AND a2.filename IS NOT NULL
+           AND a2.filename != ''
+           AND (a2.content_id IS NULL OR a2.content_id = '' OR m.body_html IS NULL OR instr(lower(m.body_html), 'cid:' || lower(a2.content_id)) = 0)
+       ) AS attachment_names
+     FROM messages m
+     WHERE m.account_id = $1 AND m.thread_id = $2
+     ORDER BY m.date ASC`;
+  const rows = db.selectPriority
+    ? await db.selectPriority<DbMessage[]>(sql, [accountId, threadId])
+    : await db.select<DbMessage[]>(sql, [accountId, threadId]);
   return deduplicateThreadMessages(rows);
 }
 

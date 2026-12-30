@@ -147,6 +147,36 @@ vi.mock("@/services/security/appLock", () => ({
   checkWindowsHelloAvailable: vi.fn().mockResolvedValue(false),
 }));
 
+vi.mock("@/services/security/dbLock", () => ({
+  getDbStatus: vi.fn().mockResolvedValue({
+    exists: true,
+    isEncrypted: false,
+    isUnlocked: true,
+  }),
+  setDatabasePassword: vi.fn().mockResolvedValue({
+    exists: true,
+    isEncrypted: true,
+    isUnlocked: true,
+  }),
+  removeDatabasePassword: vi.fn().mockResolvedValue({
+    exists: true,
+    isEncrypted: false,
+    isUnlocked: true,
+  }),
+  getDbStorageStats: vi.fn().mockResolvedValue({
+    dbBytes: 1024 * 1024 * 50,
+    walBytes: 0,
+    shmBytes: 0,
+    totalBytes: 1024 * 1024 * 50,
+  }),
+  compactDatabase: vi.fn().mockResolvedValue({
+    dbBytes: 1024 * 1024 * 35,
+    walBytes: 0,
+    shmBytes: 0,
+    totalBytes: 1024 * 1024 * 35,
+  }),
+}));
+
 import { SettingsPage, getAccountOAuthKind } from "./SettingsPage";
 import { useUIStore } from "@/stores/uiStore";
 
@@ -463,6 +493,60 @@ describe("SettingsPage Accounts OAuth visibility per account", () => {
     fireEvent.change(select, { target: { value: "10000" } });
     await vi.waitFor(() => {
       expect(mockSetSetting).toHaveBeenCalledWith("attachment_cache_max_mb", "10000");
+    });
+  });
+
+  it("filters settings tabs and jumps to first matching tab via search box", async () => {
+    mockTab = "general";
+    mockGetAccount.mockResolvedValue(null);
+    const { navigateToSettings } = await import("@/router/navigate");
+
+    render(<SettingsPage />);
+
+    const searchInput = await screen.findByPlaceholderText("Search settings...");
+    fireEvent.change(searchInput, { target: { value: "ollama" } });
+
+    expect(navigateToSettings).toHaveBeenCalledWith("ai");
+    expect(screen.getByRole("button", { name: "AI" })).toBeInTheDocument();
+  });
+
+  it("sets and validates a database password in General settings", async () => {
+    mockTab = "general";
+    mockGetAccount.mockResolvedValue(null);
+    const { setDatabasePassword } = await import("@/services/security/dbLock");
+
+    render(<SettingsPage />);
+
+    const setBtn = await screen.findByRole("button", { name: "Set database password" });
+    fireEvent.click(setBtn);
+
+    const newPwInput = screen.getByLabelText("New password (min 4 characters)");
+    const confirmInput = screen.getByLabelText("Confirm new password");
+
+    fireEvent.change(newPwInput, { target: { value: "secret123" } });
+    fireEvent.change(confirmInput, { target: { value: "secret123" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save password" }));
+
+    await vi.waitFor(() => {
+      expect(setDatabasePassword).toHaveBeenCalledWith(null, "secret123");
+      expect(screen.getByText("Database password updated.")).toBeInTheDocument();
+    });
+  });
+
+  it("displays database disk usage and compacts database in General Storage settings", async () => {
+    mockTab = "general";
+    mockGetAccount.mockResolvedValue(null);
+    const { compactDatabase } = await import("@/services/security/dbLock");
+
+    render(<SettingsPage />);
+
+    expect(await screen.findByText("50.0 MB used on disk")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Compact DB" }));
+
+    await vi.waitFor(() => {
+      expect(compactDatabase).toHaveBeenCalled();
+      expect(screen.getByText("35.0 MB used on disk")).toBeInTheDocument();
+      expect(screen.getByText("Database compacted.")).toBeInTheDocument();
     });
   });
 });

@@ -11,8 +11,10 @@ import { markThreadRead, ungroupMessageFromThread, deleteSingleMessage } from "@
 import { getSetting } from "@/services/db/settings";
 import { getAllowlistedSenders } from "@/services/db/imageAllowlist";
 import { getThreadNote, getMessageNotesForThread } from "@/services/db/threadNotes";
-import { VolumeX } from "lucide-react";
+import { VolumeX, ChevronsUpDown, ChevronsDownUp, ArrowUp, ArrowDown } from "lucide-react";
 import { escapeHtml, sanitizeHtml } from "@/utils/sanitize";
+import { resolveCidImagesInHtml } from "@/utils/quoteHydration";
+import { getAttachmentsForMessage } from "@/services/db/attachments";
 import { isNoReplyAddress } from "@/utils/noReply";
 import { buildReplyAllRecipients, resolveRelatedContactForMessage } from "@/utils/emailUtils";
 import { ThreadNoteBanner, THREAD_NOTE_CHANGED_EVENT } from "./ThreadNoteBanner";
@@ -30,6 +32,7 @@ import { useTranslation } from "@/i18n";
 
 interface ThreadViewProps {
   thread: Thread;
+  onBack?: () => void;
 }
 
 async function handlePopOut(thread: Thread) {
@@ -62,7 +65,7 @@ async function handlePopOut(thread: Thread) {
   }
 }
 
-export function ThreadView({ thread }: ThreadViewProps) {
+export function ThreadView({ thread, onBack }: ThreadViewProps) {
   const { t } = useTranslation();
   const activeAccountId = useAccountStore((s) => s.activeAccountId);
   const accounts = useAccountStore((s) => s.accounts);
@@ -82,9 +85,13 @@ export function ThreadView({ thread }: ThreadViewProps) {
   const [messages, setMessages] = useState<DbMessage[]>([]);
   const [loading, setLoading] = useState(true);
   const markedReadRef = useRef<string | null>(null);
+  const threadCacheRef = useRef<Map<string, DbMessage[]>>(new Map());
+  const loadReqIdRef = useRef(0);
   // null = not yet loaded; defer iframe rendering until setting is known
   const [blockImages, setBlockImages] = useState<boolean | null>(null);
   const [allowlistedSenders, setAllowlistedSenders] = useState<Set<string>>(new Set());
+  const [expandCommand, setExpandCommand] = useState<{ expanded: boolean; version: number } | null>(null);
+  const [showAllJumpPills, setShowAllJumpPills] = useState(false);
 
   // Preload settings eagerly on mount (parallel with message loading)
   useEffect(() => {
@@ -93,34 +100,74 @@ export function ThreadView({ thread }: ThreadViewProps) {
 
   const reloadMessages = useCallback(() => {
     if (!activeAccountId) return;
+    const key = `${activeAccountId}|${thread.id}`;
+    const reqId = ++loadReqIdRef.current;
     getMessagesForThread(activeAccountId, thread.id)
-      .then(setMessages)
+      .then((rows) => {
+        if (loadReqIdRef.current !== reqId) return;
+        if (threadCacheRef.current.size >= 40) {
+          const oldestKey = threadCacheRef.current.keys().next().value;
+          if (oldestKey) threadCacheRef.current.delete(oldestKey);
+        }
+        threadCacheRef.current.set(key, rows);
+        setMessages(rows);
+      })
       .catch(console.error);
   }, [activeAccountId, thread.id]);
 
   // Load messages
   useEffect(() => {
     if (!activeAccountId) return;
-    setLoading(true);
+    const key = `${activeAccountId}|${thread.id}`;
+    const reqId = ++loadReqIdRef.current;
+    let cancelled = false;
+
+    const cached = threadCacheRef.current.get(key);
+    if (cached) {
+      setMessages(cached);
+      setLoading(false);
+    } else {
+      setMessages([]);
+      setLoading(true);
+    }
+
     getMessagesForThread(activeAccountId, thread.id)
-      .then(setMessages)
+      .then((rows) => {
+        if (cancelled || loadReqIdRef.current !== reqId) return;
+        if (threadCacheRef.current.size >= 40) {
+          const oldestKey = threadCacheRef.current.keys().next().value;
+          if (oldestKey) threadCacheRef.current.delete(oldestKey);
+        }
+        threadCacheRef.current.set(key, rows);
+        setMessages(rows);
+      })
       .catch(console.error)
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (!cancelled && loadReqIdRef.current === reqId) {
+          setLoading(false);
+        }
+      });
 
     const onMerged = (e: Event) => {
       const detail = (e as CustomEvent).detail as
         | { accountId?: string; threadId?: string }
         | undefined;
       if (detail?.accountId === activeAccountId && detail?.threadId === thread.id) {
+        threadCacheRef.current.delete(key);
         reloadMessages();
       }
     };
     const onSyncDone = () => {
+      const prefix = `${activeAccountId}|`;
+      for (const k of threadCacheRef.current.keys()) {
+        if (k.startsWith(prefix)) threadCacheRef.current.delete(k);
+      }
       reloadMessages();
     };
     window.addEventListener("velo-thread-merged", onMerged);
     window.addEventListener("velo-sync-done", onSyncDone);
     return () => {
+      cancelled = true;
       window.removeEventListener("velo-thread-merged", onMerged);
       window.removeEventListener("velo-sync-done", onSyncDone);
     };
@@ -225,8 +272,27 @@ export function ThreadView({ thread }: ThreadViewProps) {
     });
   }, [lastMessage, openComposer]);
 
-  const handlePrint = useCallback(() => {
+  const handlePrint = useCallback(async () => {
     if (messages.length === 0) return;
+
+    const resolvedBodies = await Promise.all(
+      messages.map(async (msg) => {
+        if (!msg.body_html) return escapeHtml(msg.body_text ?? "");
+        let sanitized = sanitizeHtml(msg.body_html);
+        if (activeAccountId && /\bcid:/i.test(sanitized)) {
+          try {
+            const atts = await getAttachmentsForMessage(activeAccountId, msg.id);
+            if (atts.length > 0) {
+              sanitized = await resolveCidImagesInHtml(activeAccountId, msg.id, sanitized, atts);
+            }
+          } catch {
+            // Non-critical — print with unresolved cid if fetch fails
+          }
+        }
+        return sanitized;
+      }),
+    );
+
     const iframe = document.createElement("iframe");
     iframe.style.position = "fixed";
     iframe.style.left = "-9999px";
@@ -238,13 +304,13 @@ export function ThreadView({ thread }: ThreadViewProps) {
     const doc = iframe.contentDocument ?? iframe.contentWindow?.document;
     if (!doc) { document.body.removeChild(iframe); return; }
 
-    const messagesHtml = messages.map((msg) => {
+    const messagesHtml = messages.map((msg, idx) => {
       const date = new Date(msg.date).toLocaleString();
       const from = msg.from_name
         ? `${escapeHtml(msg.from_name)} &lt;${escapeHtml(msg.from_address ?? "")}&gt;`
         : escapeHtml(msg.from_address ?? "Unknown");
       const to = escapeHtml(msg.to_addresses ?? "");
-      const body = msg.body_html ? sanitizeHtml(msg.body_html) : escapeHtml(msg.body_text ?? "");
+      const body = resolvedBodies[idx] ?? "";
       return `
         <div style="margin-bottom:24px;padding-bottom:16px;border-bottom:1px solid #e5e5e5">
           <div style="margin-bottom:8px;color:#666;font-size:12px">
@@ -267,17 +333,37 @@ export function ThreadView({ thread }: ThreadViewProps) {
     iframe.contentWindow?.focus();
     iframe.contentWindow?.print();
     setTimeout(() => document.body.removeChild(iframe), 1000);
-  }, [messages, thread.subject]);
+  }, [activeAccountId, messages, thread.subject]);
 
   // Message-level keyboard navigation (ArrowUp / ArrowDown) & quick-jump index
   const [focusedMsgIdx, setFocusedMsgIdx] = useState(-1);
   const messageRefs = useRef<(HTMLDivElement | null)[]>([]);
+  const messagesContainerRef = useRef<HTMLDivElement | null>(null);
+  const [scrollNav, setScrollNav] = useState<{ top: boolean; bottom: boolean }>({
+    top: false,
+    bottom: false,
+  });
   const scrollBlockRef = useRef<"nearest" | "start">("nearest");
   const skipNextScrollRef = useRef(false);
 
-  // Reset focused index when thread changes
+  const updateScrollNav = useCallback(() => {
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    setScrollNav({
+      top: el.scrollTop > 180,
+      bottom: el.scrollHeight - el.scrollTop - el.clientHeight > 180,
+    });
+  }, []);
+
+  useEffect(() => {
+    updateScrollNav();
+  }, [messages.length, loading, updateScrollNav]);
+
+  // Reset focused index and expand state when thread changes
   useEffect(() => {
     setFocusedMsgIdx(-1);
+    setExpandCommand(null);
+    setShowAllJumpPills(false);
     scrollBlockRef.current = "nearest";
     skipNextScrollRef.current = false;
   }, [thread.id]);
@@ -506,6 +592,9 @@ export function ThreadView({ thread }: ThreadViewProps) {
     if (!activeAccountId) return;
     const res = await ungroupMessageFromThread(activeAccountId, thread.id, messageId);
     if (res.success) {
+      if (activeAccountId) {
+        threadCacheRef.current.delete(`${activeAccountId}|${thread.id}`);
+      }
       setMessages((prev) => prev.filter((m) => m.id !== messageId));
     }
   }, [activeAccountId, thread.id]);
@@ -515,6 +604,7 @@ export function ThreadView({ thread }: ThreadViewProps) {
     const isTrash = thread.labelIds.includes("TRASH");
     const res = await deleteSingleMessage(activeAccountId, thread.id, messageId, isTrash);
     if (res.success) {
+      threadCacheRef.current.delete(`${activeAccountId}|${thread.id}`);
       setMessages((prev) => prev.filter((m) => m.id !== messageId));
     }
   }, [activeAccountId, thread.id, thread.labelIds]);
@@ -543,7 +633,8 @@ export function ThreadView({ thread }: ThreadViewProps) {
     activeMessage,
     activeAccountEmail,
   );
-  const visibleIndexCount = Math.min(messages.length, 15);
+  const visibleIndexCount = showAllJumpPills ? messages.length : Math.min(messages.length, 15);
+  const allExpanded = expandCommand?.expanded === true;
 
   return (
     <div className="flex h-full @container relative">
@@ -568,6 +659,7 @@ export function ThreadView({ thread }: ThreadViewProps) {
           onToggleTaskSidebar={() => useUIStore.getState().toggleTaskSidebar()}
           onToggleNote={() => setIsEditingNote((v) => !v)}
           onSplit={reloadMessages}
+          onBack={onBack}
         />
 
         {/* Thread subject */}
@@ -612,6 +704,29 @@ export function ThreadView({ thread }: ThreadViewProps) {
                     );
                   })}
                 </div>
+                {messages.length > 15 && !showAllJumpPills && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllJumpPills(true)}
+                    className="h-6 px-2 text-xs rounded-md bg-bg-secondary text-accent hover:bg-bg-hover border border-border-primary font-medium transition-colors"
+                  >
+                    {t("thread.showAllMessages", { count: messages.length - 15 })}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    setExpandCommand((prev) => ({
+                      expanded: !(prev?.expanded ?? false),
+                      version: (prev?.version ?? 0) + 1,
+                    }))
+                  }
+                  className="ml-auto inline-flex items-center gap-1 h-6 px-2 text-xs rounded-md bg-bg-secondary text-text-secondary hover:bg-bg-hover hover:text-text-primary border border-border-primary font-medium transition-colors"
+                  title={allExpanded ? t("thread.collapseAll") : t("thread.expandAll")}
+                >
+                  {allExpanded ? <ChevronsDownUp size={13} /> : <ChevronsUpDown size={13} />}
+                  <span>{allExpanded ? t("thread.collapseAll") : t("thread.expandAll")}</span>
+                </button>
               </>
             ) : (
               <span className="text-xs text-text-tertiary">
@@ -643,7 +758,11 @@ export function ThreadView({ thread }: ThreadViewProps) {
         )}
 
         {/* Messages */}
-        <div className="flex-1 overflow-y-auto">
+        <div
+          ref={messagesContainerRef}
+          onScroll={updateScrollNav}
+          className="flex-1 overflow-y-auto relative"
+        >
           <ErrorBoundary name="MessageList">
             {messages.map((msg, i) => (
               <MessageItem
@@ -652,6 +771,7 @@ export function ThreadView({ thread }: ThreadViewProps) {
                 message={msg}
                 isLast={i === messages.length - 1}
                 defaultExpanded={i === defaultExpandedIdx}
+                expandCommand={expandCommand}
                 focused={i === focusedMsgIdx}
                 blockImages={blockImages}
                 senderAllowlisted={msg.from_address ? allowlistedSenders.has(msg.from_address) : false}
@@ -711,6 +831,38 @@ export function ThreadView({ thread }: ThreadViewProps) {
                   .catch(console.error);
               }}
             />
+          )}
+
+          {(scrollNav.top || scrollNav.bottom) && (
+            <div className="sticky bottom-3 float-right mr-4 mb-2 z-10 inline-flex items-center gap-1 rounded-full bg-bg-secondary/95 border border-border-primary shadow-md backdrop-blur px-1.5 py-1">
+              {scrollNav.top && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    messagesContainerRef.current?.scrollTo({ top: 0, behavior: "smooth" })
+                  }
+                  title={t("thread.scrollToTop")}
+                  aria-label={t("thread.scrollToTop")}
+                  className="p-1.5 rounded-full text-text-secondary hover:text-text-primary hover:bg-bg-hover transition-colors cursor-pointer"
+                >
+                  <ArrowUp size={13} />
+                </button>
+              )}
+              {scrollNav.bottom && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const el = messagesContainerRef.current;
+                    if (el) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+                  }}
+                  title={t("thread.scrollToBottom")}
+                  aria-label={t("thread.scrollToBottom")}
+                  className="p-1.5 rounded-full text-text-secondary hover:text-text-primary hover:bg-bg-hover transition-colors cursor-pointer"
+                >
+                  <ArrowDown size={13} />
+                </button>
+              )}
+            </div>
           )}
         </div>
       </div>

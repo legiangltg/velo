@@ -1146,6 +1146,7 @@ export async function runStartupMaintenance(): Promise<void> {
     "imap_draft_and_sent_repair_v1",
     "threads_distinct_count_repair_v1",
     "drop_legacy_null_uid_idx_v1",
+    "perf_indexes_imap_att_v1",
   ];
   const placeholders = repairKeys.map((_, i) => `$${i + 1}`).join(", ");
   const flagRows = await db.select<{ key: string }[]>(
@@ -1336,6 +1337,19 @@ export async function runStartupMaintenance(): Promise<void> {
     );
     await db.execute(
       "INSERT OR REPLACE INTO settings (key, value) VALUES ('drop_legacy_null_uid_idx_v1', '1')",
+    );
+  }
+
+  // Add covering partial indexes for IMAP folder flag reconciliation and uncached attachment lookup
+  if (!doneFlags.has("perf_indexes_imap_att_v1")) {
+    await db.execute(
+      "CREATE INDEX IF NOT EXISTS idx_messages_folder_date ON messages(account_id, imap_folder, date DESC) WHERE imap_uid IS NOT NULL",
+    );
+    await db.execute(
+      "CREATE INDEX IF NOT EXISTS idx_attachments_account_cached ON attachments(account_id, cached_at, size) WHERE cached_at IS NULL",
+    );
+    await db.execute(
+      "INSERT OR REPLACE INTO settings (key, value) VALUES ('perf_indexes_imap_att_v1', '1')",
     );
   }
 

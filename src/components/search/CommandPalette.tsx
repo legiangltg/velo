@@ -4,10 +4,12 @@ import { useUIStore } from "@/stores/uiStore";
 import { useComposerStore } from "@/stores/composerStore";
 import { useThreadStore } from "@/stores/threadStore";
 import { useAccountStore } from "@/stores/accountStore";
-import { getGmailClient } from "@/services/gmail/tokenManager";
+import { archiveThread, spamThread, starThread } from "@/services/emailActions";
+import { triggerSync } from "@/services/gmail/syncManager";
 import { getTemplatesForAccount, type DbTemplate } from "@/services/db/templates";
 import { useActiveLabel } from "@/hooks/useRouteNavigation";
 import { navigateToLabel, navigateBack, getSelectedThreadId } from "@/router/navigate";
+import { useTranslation } from "@/i18n";
 
 interface Command {
   id: string;
@@ -23,11 +25,14 @@ interface CommandPaletteProps {
 }
 
 export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
+  const { t } = useTranslation();
   const [query, setQuery] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
+  const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const toggleSidebar = useUIStore((s) => s.toggleSidebar);
+  const toggleContactSidebar = useUIStore((s) => s.toggleContactSidebar);
   const setTheme = useUIStore((s) => s.setTheme);
   const openComposer = useComposerStore((s) => s.openComposer);
   const activeLabel = useActiveLabel();
@@ -35,81 +40,109 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
   const [templates, setTemplates] = useState<DbTemplate[]>([]);
 
   useEffect(() => {
-    if (!isOpen || !activeAccountId) return;
-    getTemplatesForAccount(activeAccountId).then(setTemplates);
+    if (!isOpen) return;
+    setQuery("");
+    setSelectedIdx(0);
+    if (activeAccountId) {
+      getTemplatesForAccount(activeAccountId).then(setTemplates);
+    }
   }, [isOpen, activeAccountId]);
 
-  const commands: Command[] = useMemo(() => [
-    // Navigation
-    { id: "go-inbox", label: "Go to Inbox", shortcut: "g i", category: "Navigation", action: () => { navigateToLabel("inbox"); onClose(); } },
-    { id: "go-starred", label: "Go to Starred", shortcut: "g s", category: "Navigation", action: () => { navigateToLabel("starred"); onClose(); } },
-    { id: "go-sent", label: "Go to Sent", shortcut: "g t", category: "Navigation", action: () => { navigateToLabel("sent"); onClose(); } },
-    { id: "go-drafts", label: "Go to Drafts", shortcut: "g d", category: "Navigation", action: () => { navigateToLabel("drafts"); onClose(); } },
-    { id: "go-snoozed", label: "Go to Snoozed", category: "Navigation", action: () => { navigateToLabel("snoozed"); onClose(); } },
-    { id: "go-trash", label: "Go to Trash", category: "Navigation", action: () => { navigateToLabel("trash"); onClose(); } },
-    { id: "go-all", label: "Go to All Mail", category: "Navigation", action: () => { navigateToLabel("all"); onClose(); } },
+  const commands: Command[] = useMemo(() => {
+    const navCat = t("palette.catNavigation");
+    const actCat = t("palette.catActions");
+    const taskCat = t("palette.catTasks");
+    const aiCat = t("palette.catAi");
+    const setCat = t("palette.catSettings");
+    const tmplCat = t("palette.catTemplates");
 
-    // Actions
-    { id: "compose", label: "Compose New Email", shortcut: "c", category: "Actions", action: () => { openComposer(); onClose(); } },
-    { id: "deselect", label: "Close Thread", shortcut: "Esc", category: "Actions", action: () => { navigateBack(); onClose(); } },
-    { id: "spam", label: activeLabel === "spam" ? "Not Spam" : "Report Spam", shortcut: "!", category: "Actions", action: async () => {
-      onClose();
-      const selectedId = getSelectedThreadId();
-      const accountId = useAccountStore.getState().activeAccountId;
-      if (!selectedId || !accountId) return;
-      try {
-        const client = await getGmailClient(accountId);
-        if (activeLabel === "spam") {
-          await client.modifyThread(selectedId, ["INBOX"], ["SPAM"]);
-        } else {
-          await client.modifyThread(selectedId, ["SPAM"], ["INBOX"]);
-        }
-        useThreadStore.getState().removeThread(selectedId);
-      } catch (err) {
-        console.error("Spam action failed:", err);
-      }
-    } },
+    return [
+      // Navigation
+      { id: "go-inbox", label: t("palette.goInbox"), shortcut: "g i", category: navCat, action: () => { navigateToLabel("inbox"); onClose(); } },
+      { id: "go-starred", label: t("palette.goStarred"), shortcut: "g s", category: navCat, action: () => { navigateToLabel("starred"); onClose(); } },
+      { id: "go-sent", label: t("palette.goSent"), shortcut: "g t", category: navCat, action: () => { navigateToLabel("sent"); onClose(); } },
+      { id: "go-drafts", label: t("palette.goDrafts"), shortcut: "g d", category: navCat, action: () => { navigateToLabel("drafts"); onClose(); } },
+      { id: "go-snoozed", label: t("palette.goSnoozed"), category: navCat, action: () => { navigateToLabel("snoozed"); onClose(); } },
+      { id: "go-trash", label: t("palette.goTrash"), category: navCat, action: () => { navigateToLabel("trash"); onClose(); } },
+      { id: "go-all", label: t("palette.goAll"), category: navCat, action: () => { navigateToLabel("all"); onClose(); } },
+      { id: "go-calendar", label: t("palette.goCalendar"), category: navCat, action: () => { navigateToLabel("calendar"); onClose(); } },
+      { id: "go-attachments", label: t("palette.goAttachments"), shortcut: "g a", category: navCat, action: () => { navigateToLabel("attachments"); onClose(); } },
+      { id: "go-notes", label: t("palette.goNotes"), category: navCat, action: () => { navigateToLabel("notes"); onClose(); } },
+      { id: "go-settings", label: t("palette.goSettings"), category: navCat, action: () => { navigateToLabel("settings"); onClose(); } },
+      { id: "go-help", label: t("palette.goHelp"), category: navCat, action: () => { navigateToLabel("help"); onClose(); } },
 
-    // Tasks
-    { id: "task-create", label: "Create Task", category: "Tasks", action: () => {
-      onClose();
-      useUIStore.getState().setTaskSidebarVisible(true);
-    } },
-    { id: "task-extract", label: "Create Task from Email (AI)", shortcut: "t", category: "Tasks", action: () => {
-      onClose();
-      const threadId = getSelectedThreadId();
-      if (threadId) {
-        window.dispatchEvent(new CustomEvent("velo-extract-task", { detail: { threadId } }));
-      }
-    } },
-    { id: "task-view", label: "View Tasks", shortcut: "g k", category: "Tasks", action: () => { navigateToLabel("tasks"); onClose(); } },
-    { id: "task-toggle-panel", label: "Toggle Task Panel", category: "Tasks", action: () => { useUIStore.getState().toggleTaskSidebar(); onClose(); } },
-
-    // AI
-    { id: "ask-ai", label: "Ask AI about your inbox", category: "AI", action: () => { onClose(); window.dispatchEvent(new Event("velo-toggle-ask-inbox")); } },
-
-    // Settings
-    { id: "toggle-sidebar", label: "Toggle Sidebar", shortcut: "Ctrl+Shift+E", category: "Settings", action: () => { toggleSidebar(); onClose(); } },
-    { id: "theme-light", label: "Switch to Light Theme", category: "Settings", action: () => { setTheme("light"); onClose(); } },
-    { id: "theme-dark", label: "Switch to Dark Theme", category: "Settings", action: () => { setTheme("dark"); onClose(); } },
-    { id: "theme-system", label: "Use System Theme", category: "Settings", action: () => { setTheme("system"); onClose(); } },
-
-    // Templates
-    ...templates.map((tmpl) => ({
-      id: `template-${tmpl.id}`,
-      label: `Insert: ${tmpl.name}`,
-      category: "Templates",
-      action: () => {
-        openComposer({
-          mode: "new" as const,
-          to: [],
-          subject: tmpl.subject ?? "",
-          bodyHtml: tmpl.body_html,
-        });
+      // Actions
+      { id: "compose", label: t("palette.compose"), shortcut: "c", category: actCat, action: () => { openComposer(); onClose(); } },
+      { id: "sync-now", label: t("palette.syncNow"), shortcut: "F5", category: actCat, action: () => {
         onClose();
-      },
-    })),
-  ], [onClose, openComposer, activeLabel, toggleSidebar, setTheme, templates]);
+        if (activeAccountId) void triggerSync([activeAccountId]);
+      } },
+      { id: "archive", label: t("palette.archive"), shortcut: "e", category: actCat, action: async () => {
+        onClose();
+        const selectedId = getSelectedThreadId();
+        const accountId = useAccountStore.getState().activeAccountId;
+        if (!selectedId || !accountId) return;
+        await archiveThread(accountId, selectedId, []);
+      } },
+      { id: "star", label: t("palette.star"), shortcut: "s", category: actCat, action: async () => {
+        onClose();
+        const selectedId = getSelectedThreadId();
+        const accountId = useAccountStore.getState().activeAccountId;
+        if (!selectedId || !accountId) return;
+        const thread = useThreadStore.getState().threadMap.get(selectedId);
+        await starThread(accountId, selectedId, [], !(thread?.isStarred ?? false));
+      } },
+      { id: "deselect", label: t("palette.closeThread"), shortcut: "Esc", category: actCat, action: () => { navigateBack(); onClose(); } },
+      { id: "spam", label: activeLabel === "spam" ? t("action.notSpam") : t("action.spam"), shortcut: "!", category: actCat, action: async () => {
+        onClose();
+        const selectedId = getSelectedThreadId();
+        const accountId = useAccountStore.getState().activeAccountId;
+        if (!selectedId || !accountId) return;
+        await spamThread(accountId, selectedId, [], activeLabel !== "spam");
+      } },
+
+      // Tasks
+      { id: "task-create", label: t("palette.createTask"), category: taskCat, action: () => {
+        onClose();
+        useUIStore.getState().setTaskSidebarVisible(true);
+      } },
+      { id: "task-extract", label: t("palette.extractTask"), shortcut: "t", category: taskCat, action: () => {
+        onClose();
+        const threadId = getSelectedThreadId();
+        if (threadId) {
+          window.dispatchEvent(new CustomEvent("velo-extract-task", { detail: { threadId } }));
+        }
+      } },
+      { id: "task-view", label: t("palette.viewTasks"), shortcut: "g k", category: taskCat, action: () => { navigateToLabel("tasks"); onClose(); } },
+      { id: "task-toggle-panel", label: t("palette.toggleTaskPanel"), category: taskCat, action: () => { useUIStore.getState().toggleTaskSidebar(); onClose(); } },
+
+      // AI
+      { id: "ask-ai", label: t("palette.askAi"), category: aiCat, action: () => { onClose(); window.dispatchEvent(new Event("velo-toggle-ask-inbox")); } },
+
+      // Settings / Panels
+      { id: "toggle-sidebar", label: t("palette.toggleSidebar"), shortcut: "Ctrl+Shift+E", category: setCat, action: () => { toggleSidebar(); onClose(); } },
+      { id: "toggle-contacts", label: t("palette.toggleContacts"), category: setCat, action: () => { toggleContactSidebar(); onClose(); } },
+      { id: "theme-light", label: t("palette.themeLight"), category: setCat, action: () => { setTheme("light"); onClose(); } },
+      { id: "theme-dark", label: t("palette.themeDark"), category: setCat, action: () => { setTheme("dark"); onClose(); } },
+      { id: "theme-system", label: t("palette.themeSystem"), category: setCat, action: () => { setTheme("system"); onClose(); } },
+
+      // Templates
+      ...templates.map((tmpl) => ({
+        id: `template-${tmpl.id}`,
+        label: t("palette.insertTemplate", { name: tmpl.name }),
+        category: tmplCat,
+        action: () => {
+          openComposer({
+            mode: "new" as const,
+            to: [],
+            subject: tmpl.subject ?? "",
+            bodyHtml: tmpl.body_html,
+          });
+          onClose();
+        },
+      })),
+    ];
+  }, [t, onClose, openComposer, activeLabel, activeAccountId, toggleSidebar, toggleContactSidebar, setTheme, templates]);
 
   const filtered = query
     ? commands.filter(
@@ -119,11 +152,15 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
       )
     : commands;
 
+  useEffect(() => {
+    itemRefs.current[selectedIdx]?.scrollIntoView({ block: "nearest" });
+  }, [selectedIdx]);
+
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
       if (e.key === "ArrowDown") {
         e.preventDefault();
-        setSelectedIdx((p) => Math.min(p + 1, filtered.length - 1));
+        setSelectedIdx((p) => Math.min(p + 1, Math.max(0, filtered.length - 1)));
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
         setSelectedIdx((p) => Math.max(p - 1, 0));
@@ -136,7 +173,6 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
     [filtered, selectedIdx, onClose],
   );
 
-  // Build index map and group by category
   const filteredIndexMap = useMemo(() => {
     const map = new Map<string, number>();
     filtered.forEach((cmd, idx) => map.set(cmd.id, idx));
@@ -161,7 +197,7 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
               setSelectedIdx(0);
             }}
             onKeyDown={handleKeyDown}
-            placeholder="Type a command..."
+            placeholder={t("palette.placeholder")}
             className="w-full bg-transparent text-sm text-text-primary outline-none placeholder:text-text-tertiary"
           />
         </div>
@@ -170,7 +206,7 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
         <div className="max-h-80 overflow-y-auto py-1">
           {filtered.length === 0 ? (
             <div className="px-4 py-6 text-center text-sm text-text-tertiary">
-              No commands found
+              {t("palette.noResults")}
             </div>
           ) : (
             categories.map((cat) => (
@@ -185,6 +221,9 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
                     return (
                       <button
                         key={cmd.id}
+                        ref={(el) => {
+                          if (globalIdx >= 0) itemRefs.current[globalIdx] = el;
+                        }}
                         onClick={cmd.action}
                         className={`w-full text-left px-4 py-2 flex items-center justify-between hover:bg-bg-hover text-sm ${
                           globalIdx === selectedIdx ? "bg-bg-hover" : ""

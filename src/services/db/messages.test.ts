@@ -287,6 +287,14 @@ describe("messages service", () => {
 
       expect(msgs).toHaveLength(1);
       expect(msgs[0]!.id).toBe("imap-acc-1-Sent-42");
+      expect(mockDb.select).toHaveBeenCalledWith(
+        expect.stringContaining("AS attachment_count"),
+        ["acc-1", "t-1"],
+      );
+      expect(mockDb.select).toHaveBeenCalledWith(
+        expect.stringContaining("AS attachment_names"),
+        ["acc-1", "t-1"],
+      );
     });
   });
 });

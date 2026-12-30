@@ -26,6 +26,7 @@ interface UIState {
   yearFilter: number | null;
   monthFilter: number | null;
   emailListWidth: number;
+  emailListHeight: number;
   emailDensity: EmailDensity;
   defaultReplyMode: DefaultReplyMode;
   markAsReadBehavior: MarkAsReadBehavior;
@@ -37,6 +38,8 @@ interface UIState {
   taskSidebarVisible: boolean;
   sidebarNavConfig: SidebarNavItem[] | null;
   reduceMotion: boolean;
+  autoCollapseQuotes: boolean;
+  autoCollapseSignatures: boolean;
   navigatorOnline: boolean;
   manualOffline: boolean;
   isOnline: boolean;
@@ -52,6 +55,7 @@ interface UIState {
   setYearFilter: (year: number | null) => void;
   setMonthFilter: (month: number | null) => void;
   setEmailListWidth: (width: number) => void;
+  setEmailListHeight: (heightPct: number) => void;
   setEmailDensity: (density: EmailDensity) => void;
   setDefaultReplyMode: (mode: DefaultReplyMode) => void;
   setMarkAsReadBehavior: (behavior: MarkAsReadBehavior) => void;
@@ -65,6 +69,8 @@ interface UIState {
   setSidebarNavConfig: (config: SidebarNavItem[]) => void;
   restoreSidebarNavConfig: (config: SidebarNavItem[]) => void;
   setReduceMotion: (reduce: boolean) => void;
+  setAutoCollapseQuotes: (enabled: boolean) => void;
+  setAutoCollapseSignatures: (enabled: boolean) => void;
   setManualOffline: (offline: boolean) => void;
   setOnline: (online: boolean) => void;
   setPendingOpsCount: (count: number) => void;
@@ -80,6 +86,7 @@ export const useUIStore = create<UIState>((set) => ({
   yearFilter: null,
   monthFilter: null,
   emailListWidth: 320,
+  emailListHeight: 40,
   emailDensity: "default",
   defaultReplyMode: "reply",
   markAsReadBehavior: "instant",
@@ -91,6 +98,8 @@ export const useUIStore = create<UIState>((set) => ({
   taskSidebarVisible: false,
   sidebarNavConfig: null,
   reduceMotion: false,
+  autoCollapseQuotes: true,
+  autoCollapseSignatures: true,
   navigatorOnline: true,
   manualOffline: false,
   isOnline: true,
@@ -125,6 +134,10 @@ export const useUIStore = create<UIState>((set) => ({
   setEmailListWidth: (emailListWidth) => {
     setSetting("email_list_width", String(emailListWidth)).catch(() => { });
     set({ emailListWidth });
+  },
+  setEmailListHeight: (emailListHeight) => {
+    setSetting("email_list_height", String(emailListHeight)).catch(() => { });
+    set({ emailListHeight });
   },
   setEmailDensity: (emailDensity) => {
     setSetting("email_density", emailDensity).catch(() => { });
@@ -177,6 +190,14 @@ export const useUIStore = create<UIState>((set) => ({
   setReduceMotion: (reduceMotion) => {
     setSetting("reduce_motion", String(reduceMotion)).catch(() => { });
     set({ reduceMotion });
+  },
+  setAutoCollapseQuotes: (autoCollapseQuotes) => {
+    setSetting("auto_collapse_quotes", String(autoCollapseQuotes)).catch(() => { });
+    set({ autoCollapseQuotes });
+  },
+  setAutoCollapseSignatures: (autoCollapseSignatures) => {
+    setSetting("auto_collapse_signatures", String(autoCollapseSignatures)).catch(() => { });
+    set({ autoCollapseSignatures });
   },
   setManualOffline: (manualOffline) => {
     Promise.resolve(setSetting("offline_mode", String(manualOffline))).catch(() => { });

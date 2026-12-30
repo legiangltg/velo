@@ -184,6 +184,14 @@ vi.mock("@/services/db/signatures", () => ({
   getDefaultSignature: vi.fn(() => Promise.resolve(null)),
 }));
 
+vi.mock("@/services/db/settings", () => ({
+  getSetting: vi.fn(() => Promise.resolve("5")),
+}));
+
+vi.mock("@/utils/replyHeaders", () => ({
+  resolveReplyHeaders: vi.fn(() => Promise.resolve({ inReplyTo: undefined, references: undefined })),
+}));
+
 vi.mock("@/services/db/sendAsAliases", () => ({
   getAliasesForAccount: vi.fn(() => Promise.resolve([])),
   mapDbAlias: vi.fn(),
@@ -569,5 +577,83 @@ describe("Composer AI Draft Reply button", () => {
 
     render(<Composer />);
     expect(screen.getByTestId("composer-panel")).toHaveAttribute("data-native-context-menu");
+  });
+
+  it("prompts confirmation when body mentions attachment without files and sends when confirmed", async () => {
+    mockEditorHtml = "<p>Em gửi anh file đính kèm ạ.</p>";
+    mockComposerState = {
+      ...mockComposerState,
+      isOpen: true,
+      to: ["alice@example.com"],
+      subject: "Báo giá",
+      attachments: [],
+      sessionNonce: 133,
+    };
+
+    render(<Composer />);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    const dialog = await screen.findByTestId("composer-send-confirm");
+    expect(dialog.className).toContain("pointer-events-auto");
+    expect(dialog).toHaveTextContent("Your message mentions an attachment, but no files are attached.");
+
+    // Go back cancels sending
+    fireEvent.click(screen.getByRole("button", { name: "Go back" }));
+    expect(screen.queryByTestId("composer-send-confirm")).not.toBeInTheDocument();
+
+    // Send anyway triggers send flow
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await screen.findByTestId("composer-send-confirm");
+    fireEvent.click(screen.getByRole("button", { name: "Send anyway" }));
+
+    await vi.waitFor(() => {
+      expect(mockComposerState.setUndoSendVisible).toHaveBeenCalledWith(true);
+    });
+    const timerArg = vi.mocked(mockComposerState.setUndoSendTimer).mock.calls[0]?.[0];
+    if (timerArg) clearTimeout(timerArg);
+  });
+
+  it("ignores attachment keywords inside nested quoted blockquotes when sending", async () => {
+    mockEditorHtml =
+      '<p>Anh hỗ trợ tạo trên Production nhé.</p>' +
+      '<blockquote><p>On Tue wrote:</p>' +
+      '<blockquote><p>Inner reply</p></blockquote>' +
+      '<p>The information contained in this communication and attachment is confidential.</p></blockquote>';
+    mockComposerState = {
+      ...mockComposerState,
+      isOpen: true,
+      to: ["alice@example.com"],
+      subject: "Re: Deploy",
+      attachments: [],
+      sessionNonce: 135,
+    };
+
+    render(<Composer />);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    await vi.waitFor(() => {
+      expect(mockComposerState.setUndoSendVisible).toHaveBeenCalledWith(true);
+    });
+    expect(screen.queryByTestId("composer-send-confirm")).not.toBeInTheDocument();
+    const timerArg = vi.mocked(mockComposerState.setUndoSendTimer).mock.calls[0]?.[0];
+    if (timerArg) clearTimeout(timerArg);
+  });
+
+  it("allows collapsing and expanding signature preview inside Composer", () => {
+    mockComposerState = {
+      ...mockComposerState,
+      isOpen: true,
+      signatureHtml: "<p>Best regards, Giang</p>",
+      sessionNonce: 134,
+    };
+
+    render(<Composer />);
+    expect(screen.getByTestId("composer-signature-preview")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Hide signature" }));
+    expect(screen.queryByTestId("composer-signature-preview")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Show signature" }));
+    expect(screen.getByTestId("composer-signature-preview")).toBeInTheDocument();
   });
 });

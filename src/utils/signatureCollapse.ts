@@ -496,7 +496,7 @@ function normalizeNodeText(nodes: Node[]): string {
     .trim();
 }
 
-function collectHtmlUnits(root: Element): HtmlUnit[] {
+function collectHtmlUnits(root: Element): { units: HtmlUnit[]; stoppedAtQuote: boolean } {
   const units: HtmlUnit[] = [];
   let stopScanning = false;
 
@@ -600,7 +600,7 @@ function collectHtmlUnits(root: Element): HtmlUnit[] {
   };
 
   walk(root);
-  return units;
+  return { units, stoppedAtQuote: stopScanning };
 }
 
 function findLowestCommonAncestor(a: Node, b: Node): Element | null {
@@ -685,6 +685,9 @@ function liftNodeToAncestorEnd(doc: Document, endNode: Node, lca: Element): Node
       continue;
     }
     const afterClone = doc.createElement(parent.tagName.toLowerCase());
+    for (const attr of Array.from(parent.attributes)) {
+      afterClone.setAttribute(attr.name, attr.value);
+    }
     let move: ChildNode | null = cur.nextSibling;
     while (move) {
       const next: ChildNode | null = move.nextSibling;
@@ -702,7 +705,19 @@ function collapseHeuristicSignatureFallback(
   options: CollapseSignaturesOptions,
   startIndex: number,
 ): number {
-  const units = collectHtmlUnits(root);
+  const { units: rawUnits, stoppedAtQuote } = collectHtmlUnits(root);
+  const units = [...rawUnits];
+  if (stoppedAtQuote) {
+    while (units.length > 0) {
+      const tail = units[units.length - 1]!;
+      const txt = tail.text.trim();
+      if ((txt.length === 0 && !tail.hasImage && !tail.isTable) || QUOTE_ATTRIBUTION_LINE_RE.test(txt)) {
+        units.pop();
+      } else {
+        break;
+      }
+    }
+  }
   if (units.length < 2) return startIndex;
 
   const sigStartIdx = findSignatureStartLineIndex(units);

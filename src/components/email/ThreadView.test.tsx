@@ -334,6 +334,20 @@ describe("ThreadView target message expansion", () => {
     expect(buttons).toHaveLength(15);
     expect(buttons[0]!.textContent).toBe("1");
     expect(buttons[14]!.textContent).toBe("15");
+
+    // Clicking "+3 more" reveals remaining jump pills
+    const showMoreBtn = screen.getByRole("button", { name: "+3 more" });
+    fireEvent.click(showMoreBtn);
+    expect(nav.querySelectorAll("button")).toHaveLength(18);
+  });
+
+  it("toggles Expand all / Collapse all in multi-message thread header", async () => {
+    render(<ThreadView thread={makeThread({ messageCount: 2 })} />);
+
+    const expandAllBtn = await screen.findByRole("button", { name: "Expand all" });
+    fireEvent.click(expandAllBtn);
+
+    expect(await screen.findByRole("button", { name: "Collapse all" })).toBeInTheDocument();
   });
 
   it("loads existing email note and opens editor when ActionBar note button is clicked", async () => {
@@ -435,5 +449,52 @@ describe("ThreadView target message expansion", () => {
     fireEvent.click(screen.getByTestId("msg-m-sent-to-bob"));
     expect(screen.getByTestId("contact-sidebar")).toHaveAttribute("data-email", "bob@partner.com");
     expect(screen.getByTestId("contact-sidebar")).toHaveAttribute("data-name", "Bob");
+  });
+
+  it("ignores stale thread responses on rapid switch and renders cached thread immediately on switch back", async () => {
+    const { getMessagesForThread } = await import("@/services/db/messages");
+    let resolveT1!: (msgs: typeof mockMessages) => void;
+    let resolveT2!: (msgs: typeof mockMessages) => void;
+
+    vi.mocked(getMessagesForThread).mockImplementation((_acc, threadId) => {
+      if (threadId === "t-1") {
+        return new Promise((res) => {
+          resolveT1 = res;
+        });
+      }
+      return new Promise((res) => {
+        resolveT2 = res;
+      });
+    });
+
+    const { rerender } = render(<ThreadView thread={makeThread({ id: "t-1" })} />);
+    rerender(<ThreadView thread={makeThread({ id: "t-2" })} />);
+
+    await waitFor(() => {
+      expect(getMessagesForThread).toHaveBeenCalledWith("acct-1", "t-2");
+    });
+
+    resolveT2([{ ...mockMessages[1]!, id: "m-t2", from_name: "Bob T2" }]);
+    expect(await screen.findByTestId("msg-m-t2")).toBeInTheDocument();
+
+    // Stale t-1 response resolves late -> must NOT overwrite t-2
+    resolveT1([{ ...mockMessages[0]!, id: "m-t1-stale", from_name: "Alice Stale" }]);
+    await Promise.resolve();
+    expect(screen.getByTestId("msg-m-t2")).toBeInTheDocument();
+    expect(screen.queryByTestId("msg-m-t1-stale")).not.toBeInTheDocument();
+
+    // Switch back to t-1, resolve, then switch to cached t-2 while refresh stays pending
+    vi.mocked(getMessagesForThread).mockImplementation((_acc, threadId) => {
+      if (threadId === "t-1") {
+        return Promise.resolve([{ ...mockMessages[0]!, id: "m-t1-fresh", from_name: "Alice Fresh" }]);
+      }
+      return new Promise(() => {});
+    });
+
+    rerender(<ThreadView thread={makeThread({ id: "t-1" })} />);
+    expect(await screen.findByTestId("msg-m-t1-fresh")).toBeInTheDocument();
+
+    rerender(<ThreadView thread={makeThread({ id: "t-2" })} />);
+    expect(await screen.findByTestId("msg-m-t2")).toBeInTheDocument();
   });
 });

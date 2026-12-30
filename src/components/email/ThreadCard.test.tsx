@@ -138,4 +138,13 @@ describe("ThreadCard", () => {
 
     expect(screen.getByTitle("Follow up about invoice")).toBeInTheDocument();
   });
+
+  it("renders hover checkbox and quick actions while keeping root button intact", () => {
+    render(<ThreadCard thread={makeThread()} isSelected={false} onClick={onClick} />);
+    expect(screen.getByRole("checkbox", { name: "Select conversation" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Archive" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Delete" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Mark as read" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Star" })).toBeInTheDocument();
+  });
 });

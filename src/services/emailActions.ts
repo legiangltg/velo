@@ -1,5 +1,6 @@
 import { useUIStore } from "@/stores/uiStore";
 import { useThreadStore } from "@/stores/threadStore";
+import { useActionToastStore } from "@/stores/actionToastStore";
 import { getEmailProvider } from "@/services/email/providerFactory";
 import { enqueuePendingOperation } from "@/services/db/pendingOperations";
 import { classifyError } from "@/utils/networkErrors";
@@ -501,6 +502,24 @@ async function executeViaProvider(
   }
 }
 
+function notifyUndoableAction(accountId: string, action: EmailAction): void {
+  if (typeof window === "undefined") return;
+  const toastStore = useActionToastStore.getState();
+  if (action.type === "archive") {
+    toastStore.pushUndoable("archive", () =>
+      addThreadLabel(accountId, action.threadId, "INBOX"),
+    );
+  } else if (action.type === "trash") {
+    toastStore.pushUndoable("trash", () =>
+      untrashThread(accountId, action.threadId, []),
+    );
+  } else if (action.type === "spam" && action.isSpam) {
+    toastStore.pushUndoable("spam", () =>
+      spamThread(accountId, action.threadId, [], false),
+    );
+  }
+}
+
 export async function executeEmailAction(
   accountId: string,
   action: EmailAction,
@@ -526,12 +545,14 @@ export async function executeEmailAction(
       getResourceId(resolvedAction),
       actionToParams(resolvedAction),
     );
+    notifyUndoableAction(accountId, resolvedAction);
     return { success: true, queued: true };
   }
 
   // 4. Try online execution
   try {
     const data = await executeViaProvider(accountId, resolvedAction);
+    notifyUndoableAction(accountId, resolvedAction);
     return { success: true, data };
   } catch (err) {
     const classified = classifyError(err);
@@ -544,6 +565,7 @@ export async function executeEmailAction(
         getResourceId(resolvedAction),
         actionToParams(resolvedAction),
       );
+      notifyUndoableAction(accountId, resolvedAction);
       return { success: true, queued: true };
     }
 

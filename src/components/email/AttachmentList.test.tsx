@@ -412,4 +412,47 @@ describe("AttachmentList", () => {
       );
     });
   });
+
+  it("supports Download All for IMAP attachments using imap_part_id", async () => {
+    mockFetchAttachment
+      .mockResolvedValueOnce({ data: btoa("imap-1"), size: 6 })
+      .mockResolvedValueOnce({ data: btoa("imap-2"), size: 6 });
+    vi.mocked(open).mockResolvedValueOnce("C:\\Downloads\\ImapBatch" as never);
+    vi.mocked(writeFile).mockResolvedValue(undefined as never);
+
+    render(
+      <AttachmentList
+        accountId="acc-imap"
+        messageId="msg-imap-1"
+        attachments={[
+          makeAttachment({
+            id: "att-i1",
+            gmail_attachment_id: null,
+            imap_part_id: "1.2",
+            filename: "invoice.pdf",
+            mime_type: "application/pdf",
+          }),
+          makeAttachment({
+            id: "att-i2",
+            gmail_attachment_id: null,
+            imap_part_id: "1.3",
+            filename: "receipt.png",
+            mime_type: "image/png",
+          }),
+        ]}
+      />,
+    );
+
+    const downloadAllBtn = screen.getByRole("button", { name: "Download all" });
+    fireEvent.click(downloadAllBtn);
+
+    await waitFor(() => {
+      expect(open).toHaveBeenCalledWith({ directory: true, multiple: false });
+      expect(getEmailProvider).toHaveBeenCalledWith("acc-imap");
+      expect(mockFetchAttachment).toHaveBeenCalledWith("msg-imap-1", "1.2");
+      expect(mockFetchAttachment).toHaveBeenCalledWith("msg-imap-1", "1.3");
+      expect(writeFile).toHaveBeenCalledWith("C:\\Downloads\\ImapBatch\\invoice.pdf", expect.any(Uint8Array));
+      expect(writeFile).toHaveBeenCalledWith("C:\\Downloads\\ImapBatch\\receipt.png", expect.any(Uint8Array));
+    });
+  });
 });
